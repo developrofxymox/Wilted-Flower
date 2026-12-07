@@ -44,10 +44,20 @@ import {
 } from './LevelTheme';
 import type { CustomPngAsset, LevelData, PlacedEntity } from '../data/levelTypes';
 
-const HITSTOP_DURATION = 0.028;
+const HITSTOP_NORMAL = 0.050;
+const HITSTOP_HEAVY = 0.075;
+const HITSTOP_PARRY = 0.095;
 const SHAKE_DURATION = 0.22;
+const INPUT_BUFFER_DURATION = 0.14;
+const ATTACK_LUNGE_IMPULSE = 8.5;
+const ATTACK_LUNGE_DECAY = 18;
+const CAM_PUNCH_DECAY = 26;
+const CAM_PUNCH_MAX = 0.34;
+const PARRY_RECOIL_NUDGE = 3.8;
 const CAMERA_LEAN_STORAGE_KEY = 'ascii-engine.camera-lean';
 const PLAYTEST_TUNING_KEY = 'ascii-engine.playtest-tuning';
+
+type BufferedCombatAction = 'none' | 'slash' | 'dash' | 'parry';
 
 // Health Flask tuning.
 const POTION_COOLDOWN = 0.8;
@@ -202,13 +212,19 @@ export class Engine {
   private cameraLeanEnabled = this.loadCameraLeanEnabled();
   private leanAmount = 0;
 
-  // Combat feedback + respawn state.
+  // Combat feedback + respawn state (zero per-frame allocations).
   private hitstopTimer = 0;
   private shakeTimer = 0;
   private shakeIntensity = 0;
   private knockbackX = 0;
   private knockbackY = 0;
+  private lungeVx = 0;
+  private lungeVy = 0;
   private readonly spawnPoint = new THREE.Vector2(0, 0);
+
+  // 140ms single-slot combat input buffer.
+  private bufferedAction: BufferedCombatAction = 'none';
+  private bufferTimer = 0;
 
   // Dash + ability + dialogue state.
   private dashDirX = 0;
@@ -234,12 +250,13 @@ export class Engine {
   private parryCooldown = 0;
   private parryActiveTimer = 0;
   private parryFlashTimer = 0;
+  private parryJustSucceeded = false;
   public aimX = 0;
   public aimY = 1;
 
-  // Directional camera punch (decays quickly) + lazily-created clang synth.
-  private punchX = 0;
-  private punchZ = 0;
+  // Damped directional camera punch (decays cleanly in ~0.10s) + lazily-created clang synth.
+  private camPunchX = 0;
+  private camPunchZ = 0;
   private audioContext: AudioContext | null = null;
 
   constructor(container: HTMLElement) {
@@ -316,8 +333,8 @@ export class Engine {
     shadowCam.right = SHADOW_FRUSTUM_HALF;
     shadowCam.top = SHADOW_FRUSTUM_HALF;
     shadowCam.bottom = -SHADOW_FRUSTUM_HALF;
-    shadowCam.near = 1;
-    shadowCam.far = 90;
+    shadowCam.near = 2;
+    shadowCam.far = 128;
     shadowCam.updateProjectionMatrix();
     // Small negative depth bias + normal bias keeps PCF shadows acne-free and
     // lets the widened frustum never draw a seam through the viewport.
@@ -690,19 +707,29 @@ export class Engine {
     return this.parryActiveTimer > 0;
   }
 
-  /** Parry payoff: refund stamina, cut cooldown, hitstop + camera punch + flash. */
+  /** Parry payoff: refund stamina, cut cooldown, 95ms hitstop + flash + blade glint. */
   public onParrySuccess(): void {
     this.stats.restoreStamina(PARRY_STAMINA_REFUND);
     this.parryCooldown = Math.min(this.parryCooldown, PARRY_SUCCESS_COOLDOWN);
-    this.triggerHitstop(0.08);
-    this.triggerShake(0.3, 0.16);
+    this.parryJustSucceeded = true;
+    this.weapon.triggerParrySuccessFlash();
+    this.triggerHitstop(HITSTOP_PARRY);
+    this.triggerShake(0.24, 0.16);
     this.parryFlashTimer = PARRY_FLASH_DURATION;
   }
 
-  /** Melee-only parry payoff: directional camera punch + synthesized clang. */
+  /** Melee-only parry payoff: outward camera punch + subtle clash recoil + clang. */
   public onMeleeParry(dirX: number, dirY: number): void {
-    this.triggerCameraPunch(dirX, dirY, 0.5);
+    this.triggerCameraPunch(dirX, dirY, 0.28);
+    this.applyPlayerKnockback(dirX * PARRY_RECOIL_NUDGE, dirY * PARRY_RECOIL_NUDGE);
     this.playParryClang();
+  }
+
+  /** Melee hit payoff: 50ms normal / 75ms heavy-or-kill hitstop + strike-vector camera punch. */
+  public onMeleeHit(dirX: number, dirY: number, isHeavyOrKill: boolean): void {
+    this.triggerHitstop(isHeavyOrKill ? HITSTOP_HEAVY : HITSTOP_NORMAL);
+    this.triggerCameraPunch(dirX, dirY, isHeavyOrKill ? 0.26 : 0.18);
+    this.triggerShake(isHeavyOrKill ? 0.18 : 0.11, isHeavyOrKill ? 0.16 : 0.11);
   }
 
   /** Blinding white screen flash (draw counter, parry counter, transitions). */
@@ -715,10 +742,16 @@ export class Engine {
     this.playParryClang();
   }
 
-  /** Nudge the camera in a fixed world direction, decaying over a few frames. */
+  /** Nudge the camera in a world direction, clamped and decaying cleanly in ~0.10s. */
   public triggerCameraPunch(dirX: number, dirY: number, amount: number): void {
-    this.punchX += dirX * amount;
-    this.punchZ += -dirY * amount;
+    this.camPunchX += dirX * amount;
+    this.camPunchZ += -dirY * amount;
+    const mag = Math.hypot(this.camPunchX, this.camPunchZ);
+    if (mag > CAM_PUNCH_MAX) {
+      const scale = CAM_PUNCH_MAX / mag;
+      this.camPunchX *= scale;
+      this.camPunchZ *= scale;
+    }
   }
 
   /**
@@ -785,8 +818,8 @@ export class Engine {
     }
   }
 
-  /** Freeze the simulation for a few frames on a melee connect. */
-  public triggerHitstop(duration = HITSTOP_DURATION): void {
+  /** Freeze the simulation for a few frames on a melee connect or parry. */
+  public triggerHitstop(duration = HITSTOP_NORMAL): void {
     this.hitstopTimer = Math.max(this.hitstopTimer, duration);
   }
 
@@ -809,14 +842,20 @@ export class Engine {
     this.shakeIntensity = 0;
     this.knockbackX = 0;
     this.knockbackY = 0;
+    this.lungeVx = 0;
+    this.lungeVy = 0;
+    this.bufferedAction = 'none';
+    this.bufferTimer = 0;
     this.stats.reset();
+    this.weapon.resetState();
     this.radiantCooldown = 0;
     this.radiantBurstTimer = 0;
     this.parryCooldown = 0;
     this.parryActiveTimer = 0;
     this.parryFlashTimer = 0;
-    this.punchX = 0;
-    this.punchZ = 0;
+    this.parryJustSucceeded = false;
+    this.camPunchX = 0;
+    this.camPunchZ = 0;
     this.currentInteract = null;
     this.pendingRoninStart = false;
     this.pendingRoninPhase2 = false;
@@ -1124,9 +1163,13 @@ export class Engine {
     this.parryFlashTimer = Math.max(0, this.parryFlashTimer - dt);
     this.potionPulseTimer = Math.max(0, this.potionPulseTimer - dt);
     this.potionCooldown = Math.max(0, this.potionCooldown - dt);
-    const punchDecay = Math.exp(-10 * dt);
-    this.punchX *= punchDecay;
-    this.punchZ *= punchDecay;
+    const punchDecay = Math.exp(-CAM_PUNCH_DECAY * dt);
+    this.camPunchX *= punchDecay;
+    this.camPunchZ *= punchDecay;
+    if (Math.abs(this.camPunchX) < 0.0015 && Math.abs(this.camPunchZ) < 0.0015) {
+      this.camPunchX = 0;
+      this.camPunchZ = 0;
+    }
 
     if (this.deathScreenActive) {
       // Fully frozen: pause movement, AI, regen and menus while the overlay shows.
@@ -1156,7 +1199,14 @@ export class Engine {
       this.input.takeAttack();
       this.input.consumeHeal();
       this.panEditorCamera(dt, state);
-    } else if (this.hitstopTimer <= 0) {
+    } else if (this.hitstopTimer > 0) {
+      // Hit-stop: pause entity movement, attack progression, and enemy AI dt so the blade
+      // visibly bites into the target, while keeping input buffering, camera shake/punch,
+      // and radial impact sparks ticking smoothly.
+      this.pollCombatInputBuffer(dt);
+      this.enemies.updateEffectsOnly(dt);
+      this.updateFollowCamera(dt, state.moveX, false);
+    } else {
       this.updateGameplay(dt, state);
     }
 
@@ -1223,6 +1273,101 @@ export class Engine {
     this.input.consumeLightAbility();
     this.input.consumeParry();
     this.input.consumeCancel();
+    this.bufferedAction = 'none';
+    this.bufferTimer = 0;
+  }
+
+  /**
+   * 140ms single-slot combat input buffer (zero allocations). Polled on every active
+   * gameplay frame including hit-stop so attacks, dashes, and parries pressed during
+   * active or recovery frames fire on the exact first frame the cancel window opens.
+   */
+  private pollCombatInputBuffer(dt: number): void {
+    if (this.bufferTimer > 0) {
+      this.bufferTimer = Math.max(0, this.bufferTimer - dt);
+      if (this.bufferTimer <= 0) {
+        this.bufferedAction = 'none';
+      }
+    }
+
+    const wantAttack = this.input.takeAttack();
+    const wantDash = this.input.consumeDash();
+    const wantParry = this.input.consumeParry();
+
+    if (wantParry) {
+      this.bufferedAction = 'parry';
+      this.bufferTimer = INPUT_BUFFER_DURATION;
+    } else if (wantDash) {
+      this.bufferedAction = 'dash';
+      this.bufferTimer = INPUT_BUFFER_DURATION;
+    } else if (wantAttack) {
+      this.bufferedAction = 'slash';
+      this.bufferTimer = INPUT_BUFFER_DURATION;
+    }
+  }
+
+  /** Attempt to execute the buffered combat action if its cancel/recovery window is open. */
+  private tryConsumeBufferedAction(state: InputState, aimX: number, aimY: number): void {
+    const action = this.bufferedAction;
+    if (action === 'none') return;
+
+    if (action === 'parry') {
+      if (
+        !this.stats.isDashing &&
+        this.weapon.canCancelAttack &&
+        this.parryCooldown <= 0 &&
+        this.stats.stamina >= PARRY_STAMINA_COST
+      ) {
+        if (this.weapon.isSwinging) {
+          this.weapon.cancelSwing();
+          this.lungeVx = 0;
+          this.lungeVy = 0;
+        }
+        if (this.tryParry()) {
+          this.bufferedAction = 'none';
+          this.bufferTimer = 0;
+        }
+      }
+      return;
+    }
+
+    if (action === 'dash') {
+      const canCancelParry =
+        this.parryActiveTimer <= 0 ||
+        this.parryJustSucceeded ||
+        this.parryActiveTimer <= PARRY_WINDOW * 0.45;
+      if (!this.stats.isDashing && this.weapon.canCancelAttack && canCancelParry && this.stats.dashReady) {
+        if (this.weapon.isSwinging) {
+          this.weapon.cancelSwing();
+          this.lungeVx = 0;
+          this.lungeVy = 0;
+        }
+        if (this.parryActiveTimer > 0) {
+          this.parryActiveTimer = 0;
+          this.parryJustSucceeded = false;
+          this.weapon.cancelParry();
+        }
+        if (this.tryStartDash(state, aimX, aimY)) {
+          this.bufferedAction = 'none';
+          this.bufferTimer = 0;
+        }
+      }
+      return;
+    }
+
+    // action === 'slash'
+    const canSlashOutOfParry = this.parryActiveTimer <= 0 || this.parryJustSucceeded;
+    if (!this.stats.isDashing && !this.weapon.isSwinging && canSlashOutOfParry) {
+      if (this.parryActiveTimer > 0) {
+        this.parryActiveTimer = 0;
+        this.parryJustSucceeded = false;
+        this.weapon.cancelParry();
+      }
+      if (this.weapon.swing()) {
+        this.bufferedAction = 'none';
+        this.bufferTimer = 0;
+      }
+    }
   }
 
   /** Open/close the gear & quest screen (pauses the world like dialogue). */
@@ -1265,10 +1410,8 @@ export class Engine {
     this.weapon.setWeaponAsset(`weapon_${this.inventory.equippedWeaponId}` as WeaponAssetId);
     this.enemies.swordDamage = combat.swordDamage;
 
-    // Sword swings: left click only.
-    if (this.input.takeAttack()) {
-      this.weapon.swing();
-    }
+    // Poll slash / dash / parry into the 140ms single-slot combat input buffer.
+    this.pollCombatInputBuffer(dt);
 
     // Radiant Burst (Q).
     if (this.input.consumeLightAbility()) {
@@ -1278,11 +1421,6 @@ export class Engine {
     // Interact (E).
     if (this.input.consumeInteract()) {
       this.tryInteract();
-    }
-
-    // Parry (Right-Click).
-    if (this.input.consumeParry()) {
-      this.tryParry();
     }
 
     // Health Flask (R).
@@ -1302,14 +1440,22 @@ export class Engine {
     const canSprint = this.stats.update(dt, state.sprint, moving, effWading);
     this.stats.updateDash(dt);
 
-    // Aim vector (world space) for dash direction + sword aim.
+    // Aim vector (world space) for dash direction + sword aim + attack lunge.
     const aim = this.computeAim(state);
     let aimX = aim.x;
     let aimY = aim.y;
 
-    // Dash (Space).
-    if (this.input.consumeDash()) {
-      this.tryStartDash(state, aimX, aimY);
+    // Resolve buffered slash / dash / parry on the exact first frame a cancel or recovery window opens.
+    this.tryConsumeBufferedAction(state, aimX, aimY);
+
+    // Trigger crisp forward micro-lunge along aim direction when the active sweep begins.
+    if (this.weapon.consumeActiveLunge() && !this.stats.isDashing) {
+      const aimLen = Math.hypot(aimX, aimY);
+      const ldx = aimLen > 0.001 ? aimX / aimLen : Math.sin(this.weapon.aimAngle);
+      const ldy = aimLen > 0.001 ? aimY / aimLen : Math.cos(this.weapon.aimAngle);
+      const lungeMult = this.weapon.isHeavyFinisher ? 1.22 : 1.0;
+      this.lungeVx = ldx * ATTACK_LUNGE_IMPULSE * lungeMult;
+      this.lungeVy = ldy * ATTACK_LUNGE_IMPULSE * lungeMult;
     }
 
     const sprinting = state.sprint && canSprint && !this.stats.isDashing;
@@ -1318,20 +1464,35 @@ export class Engine {
     if (this.stats.isDashing) {
       this.playerPos.x += this.dashDirX * this.stats.dashSpeed * dt;
       this.playerPos.y += this.dashDirY * this.stats.dashSpeed * dt;
+      this.lungeVx = 0;
+      this.lungeVy = 0;
     } else {
       const speed =
         (sprinting ? 10 : 5.5) *
         (1 + this.stats.moveSpeedBonus) *
         combat.speedMultiplier *
-        (effWading ? 0.45 : 1);
-      this.playerPos.x += (state.moveX * speed + this.knockbackX) * dt;
-      this.playerPos.y += (state.moveY * speed + this.knockbackY) * dt;
+        (effWading ? 0.45 : 1) *
+        (this.weapon.isSwinging ? 0.52 : 1);
+      this.playerPos.x += (state.moveX * speed + this.knockbackX + this.lungeVx) * dt;
+      this.playerPos.y += (state.moveY * speed + this.knockbackY + this.lungeVy) * dt;
     }
 
-    // Knockback velocity decays fast so the micro-shove snaps back to control.
-    const knockDecay = Math.exp(-10 * dt);
+    // High-friction decay on knockback and melee micro-lunge impulses.
+    const knockDecay = Math.exp(-14 * dt);
     this.knockbackX *= knockDecay;
     this.knockbackY *= knockDecay;
+    if (Math.abs(this.knockbackX) < 0.01 && Math.abs(this.knockbackY) < 0.01) {
+      this.knockbackX = 0;
+      this.knockbackY = 0;
+    }
+
+    const lungeDecay = Math.exp(-ATTACK_LUNGE_DECAY * dt);
+    this.lungeVx *= lungeDecay;
+    this.lungeVy *= lungeDecay;
+    if (Math.abs(this.lungeVx) < 0.01 && Math.abs(this.lungeVy) < 0.01) {
+      this.lungeVx = 0;
+      this.lungeVy = 0;
+    }
 
     this.collision.resolve(this.playerPos, PLAYER_RADIUS);
 
@@ -1341,7 +1502,7 @@ export class Engine {
       this.playerPos.multiplyScalar(worldRadius / distFromCenter);
     }
 
-    this.updateFollowCamera(dt, state.moveX);
+    this.updateFollowCamera(dt, state.moveX, true);
 
     // Recompute aim against the settled camera for the sword + facing.
     const settled = this.computeAim(state);
@@ -1375,6 +1536,9 @@ export class Engine {
     // Enemy AI, sword/enemy hits and projectiles.
     this.enemies.update(dt);
     this.parryActiveTimer = Math.max(0, this.parryActiveTimer - dt);
+    if (this.parryActiveTimer <= 0) {
+      this.parryJustSucceeded = false;
+    }
 
     // The Ronin defeat beat (slow-mo + victory toast).
     if (
@@ -1456,26 +1620,29 @@ export class Engine {
    * exponential follow damping (`1 - exp(-11.5 * dt)`) with a tight rest snap so
    * the camera settles cleanly with the player without lingering sub-pixel crawl.
    */
-  private updateFollowCamera(dt: number, moveX: number): void {
-    const followDamp = 1 - Math.exp(-11.5 * dt);
-    const dxF = this.playerPos.x - this.camFocus.x;
-    const dyF = this.playerPos.y - this.camFocus.y;
-    const playerSpeed = dt > 0 ? this.playerPos.distanceTo(this.prevPlayerPos) / dt : 0;
-    this.prevPlayerPos.copy(this.playerPos);
-
-    if (Math.hypot(dxF, dyF) < 0.0008 && playerSpeed < 0.01) {
-      this.camFocus.copy(this.playerPos);
-    } else {
-      this.camFocus.x += dxF * followDamp;
-      this.camFocus.y += dyF * followDamp;
-    }
-
+  private updateFollowCamera(dt: number, moveX: number, advanceFollow = true): void {
     const playerGroundY = this.getPlayerGroundY();
-    const dyElev = playerGroundY - this.camFocusY;
-    if (Math.abs(dyElev) < 0.0008) {
-      this.camFocusY = playerGroundY;
-    } else {
-      this.camFocusY += dyElev * followDamp;
+
+    if (advanceFollow) {
+      const followDamp = 1 - Math.exp(-11.5 * dt);
+      const dxF = this.playerPos.x - this.camFocus.x;
+      const dyF = this.playerPos.y - this.camFocus.y;
+      const playerSpeed = dt > 0 ? this.playerPos.distanceTo(this.prevPlayerPos) / dt : 0;
+      this.prevPlayerPos.copy(this.playerPos);
+
+      if (Math.hypot(dxF, dyF) < 0.0008 && playerSpeed < 0.01) {
+        this.camFocus.copy(this.playerPos);
+      } else {
+        this.camFocus.x += dxF * followDamp;
+        this.camFocus.y += dyF * followDamp;
+      }
+
+      const dyElev = playerGroundY - this.camFocusY;
+      if (Math.abs(dyElev) < 0.0008) {
+        this.camFocusY = playerGroundY;
+      } else {
+        this.camFocusY += dyElev * followDamp;
+      }
     }
 
     this.camera.position.set(
@@ -1485,11 +1652,13 @@ export class Engine {
     );
 
     if (this.cameraLeanEnabled) {
-      const leanDamp = 1 - Math.exp(-10 * dt);
-      if (Math.abs(moveX - this.leanAmount) < 0.0008 && Math.abs(moveX) < 0.01) {
-        this.leanAmount = 0;
-      } else {
-        this.leanAmount += (moveX - this.leanAmount) * leanDamp;
+      if (advanceFollow) {
+        const leanDamp = 1 - Math.exp(-10 * dt);
+        if (Math.abs(moveX - this.leanAmount) < 0.0008 && Math.abs(moveX) < 0.01) {
+          this.leanAmount = 0;
+        } else {
+          this.leanAmount += (moveX - this.leanAmount) * leanDamp;
+        }
       }
       this.camera.position.x += this.leanAmount * 1.4;
     }
@@ -1499,10 +1668,14 @@ export class Engine {
       this.camera.position.x += (Math.random() * 2 - 1) * amp;
       this.camera.position.z += (Math.random() * 2 - 1) * amp;
     }
-    // Subtle directional punch from a successful parry.
-    this.camera.position.x += this.punchX;
-    this.camera.position.z += this.punchZ;
-    this.camera.lookAt(this.camFocus.x, LOOK_HEIGHT + this.camFocusY, -this.camFocus.y);
+    // Damped directional camera punch (settles to exact 0 so uWorldGridOffset locks cleanly).
+    this.camera.position.x += this.camPunchX;
+    this.camera.position.z += this.camPunchZ;
+    this.camera.lookAt(
+      this.camFocus.x + this.camPunchX * 0.35,
+      LOOK_HEIGHT + this.camFocusY,
+      -this.camFocus.y + this.camPunchZ * 0.35,
+    );
     if (this.cameraLeanEnabled) {
       // Subtle banking roll into the strafe direction.
       this.camera.rotateZ(this.leanAmount * -0.05);
@@ -1539,7 +1712,10 @@ export class Engine {
       .addScaledVector(this.shadowRight, rSnap)
       .addScaledVector(this.shadowUp, uSnap)
       .addScaledVector(this.shadowFwd, fSnap);
-    this.moonLight.position.copy(this.moonLight.target.position).add(this.sunOffset);
+    // Keep directional shadow camera well behind all tall hill trees/pillars so nothing clips near/far.
+    this.moonLight.position
+      .copy(this.moonLight.target.position)
+      .addScaledVector(this.shadowFwd, 52);
     this.moonLight.target.updateMatrixWorld(true);
     this.moonLight.updateMatrixWorld(true);
     this.moonLight.shadow.updateMatrices(this.moonLight);
@@ -1560,8 +1736,8 @@ export class Engine {
   }
 
   /** Start a dash in the current WASD direction (or toward the mouse if still). */
-  private tryStartDash(state: InputState, aimX: number, aimY: number): void {
-    if (!this.stats.tryStartDash()) return;
+  private tryStartDash(state: InputState, aimX: number, aimY: number): boolean {
+    if (!this.stats.tryStartDash()) return false;
 
     const moving = Math.hypot(state.moveX, state.moveY) > 0.05;
     let dx: number;
@@ -1587,6 +1763,7 @@ export class Engine {
     this.dashDirX = dx;
     this.dashDirY = dy;
     this.levelManager?.triggerWaterSplash(this.playerPos.x, this.playerPos.y, dx, dy);
+    return true;
   }
 
   /** Radiant Burst: heal, stun + damage nearby enemies, flare the post-process. */
@@ -1609,13 +1786,15 @@ export class Engine {
   }
 
   /** Right-click parry: open a short active guard window at a stamina cost. */
-  private tryParry(): void {
-    if (this.parryCooldown > 0) return;
-    if (!this.stats.spendStamina(PARRY_STAMINA_COST)) return;
+  private tryParry(): boolean {
+    if (this.parryCooldown > 0) return false;
+    if (!this.stats.spendStamina(PARRY_STAMINA_COST)) return false;
 
     this.parryActiveTimer = PARRY_WINDOW;
     this.parryCooldown = PARRY_COOLDOWN;
+    this.parryJustSucceeded = false;
     this.weapon.parry();
+    return true;
   }
 
   /** Drive the Act 1 quest stage transitions (alley -> survivors -> castle). */

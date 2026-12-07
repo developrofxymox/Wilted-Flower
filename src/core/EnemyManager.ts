@@ -65,6 +65,7 @@ export interface Enemy {
 
 /** A transient expanding shockwave ring (Gale pushback / phase transition). */
 export interface Shockwave {
+  active: boolean;
   x: number;
   y: number;
   age: number;
@@ -96,30 +97,53 @@ export interface FriendlyProjectile {
   radius: number;
 }
 
-/** A transient bright parry clash ring, faded by EnemyLayer over its lifetime. */
+/** A transient bright parry clash ring centered on the blade clash point. */
 export interface ClashSpark {
+  active: boolean;
   x: number;
   y: number;
   age: number;
 }
 
+/** A pre-allocated radial metallic spark particle emitted on perfect parry. */
+export interface ParrySpark {
+  active: boolean;
+  x: number;
+  y: number;
+  h: number;
+  vx: number;
+  vy: number;
+  vh: number;
+  age: number;
+  life: number;
+  len: number;
+}
+
 const PLAYER_KNOCKBACK = 3.2;
-const ENEMY_KNOCKBACK = 5.0;
-const HIT_FLASH_DURATION = 0.12;
+const ENEMY_KNOCKBACK = 11.5;
+const ENEMY_KNOCKBACK_HEAVY = 16.5;
+/** Crisp 2-frame (~70ms) silver-white hit flash on struck enemies. */
+export const ENEMY_HIT_FLASH_DURATION = 0.07;
 const LUNGE_SPEED = 16;
 const LUNGE_DURATION = 0.18;
 
 // Melee "joust" cadence: approach to strike range, coil (telegraph) with a
-// bright glint in the final window, forward lunge, then a rhythm recovery.
+// bright silver-amber glint in the final 0.26s, forward lunge, then recovery.
 const TELEGRAPH_COIL_DURATION = 0.48;
 const RECOVERY_DURATION = 0.65;
 /** Backward settle impulse that pulls the enemy ~0.25 units during the coil. */
 const COIL_PULLBACK_IMPULSE = 3.5;
-/** Final seconds of the coil where the enemy flashes its white/gold glint. */
-export const MELEE_TELEGRAPH_GLINT_WINDOW = 0.28;
-/** Parry knockback impulse (~1.4 units with the fast kb decay). */
-const PARRY_KNOCKBACK = 20;
-const CLASH_SPARK_DURATION = 0.22;
+/** Final seconds of the coil where the enemy flashes its silver-amber parry cue. */
+export const MELEE_TELEGRAPH_GLINT_WINDOW = 0.26;
+/** High-friction exponential knockback decay rate (snappy impact shove, zero slide). */
+const KNOCKBACK_FRICTION = 16;
+/** Parry knockback impulse (~1.38 units with the high-friction decay). */
+const PARRY_KNOCKBACK = 22;
+export const CLASH_SPARK_DURATION = 0.22;
+export const MAX_CLASH_RINGS = 8;
+export const MAX_PARRY_SPARKS = 36;
+export const MAX_SHOCKWAVES = 8;
+const PARRY_BURST_COUNT = 14;
 const PROJECTILE_SPEED = 6.5;
 const PROJECTILE_LIFE = 3.5;
 const PROJECTILE_RADIUS = 0.35;
@@ -163,10 +187,13 @@ export class EnemyManager {
   private enemies: Enemy[] = [];
   private projectiles: EnemyProjectile[] = [];
   private friendly: FriendlyProjectile[] = [];
-  private clashes: ClashSpark[] = [];
-  private shockwaves: Shockwave[] = [];
+  /** Pre-allocated fixed-size pools (zero allocations on parry/clash/shockwave). */
+  private readonly clashes: ClashSpark[] = [];
+  private readonly parrySparks: ParrySpark[] = [];
+  private readonly shockwaves: Shockwave[] = [];
   private spawns: Array<{ assetId: string; x: number; y: number; group?: string }> = [];
   private idCounter = 0;
+  private sparkSeed = 1;
   /** True while the Ronin's half-health speech is pending (pauses the sim). */
   private roninPhase2Pending = false;
 
@@ -175,6 +202,26 @@ export class EnemyManager {
 
   constructor(engine: Engine) {
     this.engine = engine;
+    for (let i = 0; i < MAX_CLASH_RINGS; i++) {
+      this.clashes.push({ active: false, x: 0, y: 0, age: 0 });
+    }
+    for (let i = 0; i < MAX_PARRY_SPARKS; i++) {
+      this.parrySparks.push({
+        active: false,
+        x: 0,
+        y: 0,
+        h: 0,
+        vx: 0,
+        vy: 0,
+        vh: 0,
+        age: 0,
+        life: 0.22,
+        len: 0.35,
+      });
+    }
+    for (let i = 0; i < MAX_SHOCKWAVES; i++) {
+      this.shockwaves.push({ active: false, x: 0, y: 0, age: 0, life: SHOCKWAVE_LIFE, r: 1, g: 1, b: 1 });
+    }
   }
 
   getEnemies(): readonly Enemy[] {
@@ -189,24 +236,35 @@ export class EnemyManager {
     return this.friendly;
   }
 
-  /** Parry clash sparks, rendered by EnemyLayer as expanding bright rings. */
+  /** Pre-allocated parry clash ring pool, rendered by EnemyLayer. */
   getClashes(): readonly ClashSpark[] {
     return this.clashes;
   }
 
-  /** Golden expanding shockwave rings (Gale pushback + phase transition). */
+  /** Pre-allocated radial parry spark burst pool, rendered by EnemyLayer. */
+  getParrySparks(): readonly ParrySpark[] {
+    return this.parrySparks;
+  }
+
+  /** Pre-allocated shockwave ring pool (Gale pushback + phase transition). */
   getShockwaves(): readonly Shockwave[] {
     return this.shockwaves;
   }
 
-  /** The living Castle Warden boss, or undefined when dead / absent. */
+  /** The living Castle Warden / Ronin boss, or undefined when dead / absent. */
   getBoss(): Enemy | undefined {
-    return this.enemies.find((e) => e.group === 'boss');
+    for (let i = 0; i < this.enemies.length; i++) {
+      if (this.enemies[i].group === 'boss') return this.enemies[i];
+    }
+    return undefined;
   }
 
   /** True while any enemy in the given quest group is still alive. */
   hasAliveGroup(group: string): boolean {
-    return this.enemies.some((e) => e.group === group);
+    for (let i = 0; i < this.enemies.length; i++) {
+      if (this.enemies[i].group === group) return true;
+    }
+    return false;
   }
 
   /** (Re)build the live enemy list from placed `enemy` entities (level load / editor). */
@@ -221,23 +279,51 @@ export class EnemyManager {
   }
 
   clear(): void {
-    this.enemies = [];
-    this.projectiles = [];
-    this.friendly = [];
-    this.clashes = [];
-    this.shockwaves = [];
+    this.enemies.length = 0;
+    this.projectiles.length = 0;
+    this.friendly.length = 0;
+    for (let i = 0; i < this.clashes.length; i++) this.clashes[i].active = false;
+    for (let i = 0; i < this.parrySparks.length; i++) this.parrySparks[i].active = false;
+    for (let i = 0; i < this.shockwaves.length; i++) this.shockwaves[i].active = false;
     this.roninPhase2Pending = false;
   }
 
-  /** Spawn a golden-white (or tinted) expanding shockwave ring. */
+  /** Spawn a golden-white (or tinted) expanding shockwave ring from the pre-allocated pool. */
   public spawnShockwave(x: number, y: number, r = 1, g = 0.92, b = 0.6): void {
-    this.shockwaves.push({ x, y, age: 0, life: SHOCKWAVE_LIFE, r, g, b });
+    let slot = this.shockwaves[0];
+    let oldestAge = -1;
+    for (let i = 0; i < this.shockwaves.length; i++) {
+      const s = this.shockwaves[i];
+      if (!s.active) {
+        slot = s;
+        break;
+      }
+      if (s.age > oldestAge) {
+        oldestAge = s.age;
+        slot = s;
+      }
+    }
+    slot.active = true;
+    slot.x = x;
+    slot.y = y;
+    slot.age = 0;
+    slot.life = SHOCKWAVE_LIFE;
+    slot.r = r;
+    slot.g = g;
+    slot.b = b;
   }
 
   /** Respawn every enemy at its original position with full health (player respawn). */
   reset(): void {
     this.clear();
     for (const s of this.spawns) this.spawn(s.assetId, s.x, s.y, s.group);
+  }
+
+  /** Tick only transient impact effects (parry sparks, clash rings, shockwaves) during hit-stop. */
+  public updateEffectsOnly(dt: number): void {
+    this.updateClashes(dt);
+    this.updateParrySparks(dt);
+    this.updateShockwaves(dt);
   }
 
   update(dt: number): void {
@@ -248,8 +334,7 @@ export class EnemyManager {
     this.resolveSwordHits(px, py);
     this.updateProjectiles(dt, px, py);
     this.updateFriendlyProjectiles(dt);
-    this.updateClashes(dt);
-    this.updateShockwaves(dt);
+    this.updateEffectsOnly(dt);
 
     // Compact dead enemies in-place (zero per-frame array allocation).
     let write = 0;
@@ -378,10 +463,14 @@ export class EnemyManager {
       enemy.vx *= friction;
       enemy.vy *= friction;
 
-      // Knockback decays much faster: a tight micro-shove, not a throw.
-      const kbDecay = Math.exp(-14 * dt);
+      // High-friction exponential knockback decay: crisp directional shove, clean stop.
+      const kbDecay = Math.exp(-KNOCKBACK_FRICTION * dt);
       enemy.kbx *= kbDecay;
       enemy.kby *= kbDecay;
+      if (Math.abs(enemy.kbx) < 0.01 && Math.abs(enemy.kby) < 0.01) {
+        enemy.kbx = 0;
+        enemy.kby = 0;
+      }
 
       // Melee contact: only an active lunge bites (never while stunned/staggered).
       if (
@@ -1019,12 +1108,16 @@ export class EnemyManager {
     }
   }
 
-  /** Player sword sweeps damage each enemy at most once per swing. */
+  /** Player sword sweeps damage each enemy at most once per swing, strictly during active frames. */
   private resolveSwordHits(px: number, py: number): void {
     const weapon = this.engine.weapon;
-    if (!weapon.isSwinging) return;
+    if (!weapon.isAttackActive) return;
 
-    for (const enemy of this.enemies) {
+    const aimDirX = Math.sin(weapon.aimAngle);
+    const aimDirY = Math.cos(weapon.aimAngle);
+
+    for (let i = 0; i < this.enemies.length; i++) {
+      const enemy = this.enemies[i];
       if (enemy.lastHitSwingId === weapon.swingId) continue;
       if (enemy.roninInvuln !== undefined && enemy.roninInvuln > 0) continue;
 
@@ -1061,14 +1154,16 @@ export class EnemyManager {
       // Riposte: a swing against a staggered enemy deals 2x damage.
       const riposte = enemy.staggerTimer > 0 ? 2 : 1;
       enemy.hp -= this.swordDamage * riposte;
-      enemy.hitFlashTimer = HIT_FLASH_DURATION;
+      enemy.hitFlashTimer = ENEMY_HIT_FLASH_DURATION;
 
-      const kd = dist || 1;
-      enemy.kbx += (dx / kd) * ENEMY_KNOCKBACK;
-      enemy.kby += (dy / kd) * ENEMY_KNOCKBACK;
+      const isHeavyOrKill = weapon.isHeavyFinisher || riposte > 1 || enemy.hp <= 0;
+      const sx = dist > 0.001 ? dx / dist : aimDirX;
+      const sy = dist > 0.001 ? dy / dist : aimDirY;
+      const kbImpulse = isHeavyOrKill ? ENEMY_KNOCKBACK_HEAVY : ENEMY_KNOCKBACK;
+      enemy.kbx += sx * kbImpulse;
+      enemy.kby += sy * kbImpulse;
 
-      this.engine.triggerHitstop();
-      this.engine.triggerShake(0.12);
+      this.engine.onMeleeHit(sx, sy, isHeavyOrKill);
     }
   }
 
@@ -1163,7 +1258,10 @@ export class EnemyManager {
       damage: DEFLECT_DAMAGE,
       radius: FRIENDLY_PROJECTILE_RADIUS,
     });
+    this.spawnClashSpark(this.engine.playerPos.x, this.engine.playerPos.y, p.x, p.y);
     this.engine.onParrySuccess();
+    this.engine.triggerCameraPunch(-dx, -dy, 0.22);
+    this.engine.playClang();
   }
 
   private updateFriendlyProjectiles(dt: number): void {
@@ -1183,7 +1281,7 @@ export class EnemyManager {
           const d = Math.hypot(enemy.x - f.x, enemy.y - f.y);
           if (d < archetype.radius + f.radius) {
             enemy.hp -= f.damage;
-            enemy.hitFlashTimer = HIT_FLASH_DURATION;
+            enemy.hitFlashTimer = ENEMY_HIT_FLASH_DURATION;
             // A deflected crescent briefly interrupts the Ronin's rhythm.
             if (enemy.assetId === 'the_ronin') {
               enemy.staggerTimer = Math.max(enemy.staggerTimer, 0.35);
@@ -1204,37 +1302,117 @@ export class EnemyManager {
     this.friendly.length = write;
   }
 
-  /** Record a bright parry clash at the midpoint between player and enemy. */
-  private spawnClashSpark(px: number, py: number, ex: number, ey: number): void {
-    this.clashes.push({ x: (px + ex) / 2, y: (py + ey) / 2, age: 0 });
+  /** Fast deterministic PRNG step (zero allocations) for radial spark jitter. */
+  private nextSparkRand(): number {
+    let x = (this.sparkSeed = (this.sparkSeed + 0x6d2b79f5) | 0);
+    x = Math.imul(x ^ (x >>> 15), 1 | x);
+    x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x;
+    return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
   }
 
-  /** Age and retire clash sparks in-place so EnemyLayer can fade their rings (zero allocs). */
-  private updateClashes(dt: number): void {
-    let write = 0;
+  /**
+   * Emit a parry ring flash + radial burst of short bright sparks centered on the
+   * blade clash midpoint using pre-allocated pools (zero heap allocations).
+   */
+  private spawnClashSpark(px: number, py: number, ex: number, ey: number): void {
+    const mx = (px + ex) * 0.5;
+    const my = (py + ey) * 0.5;
+
+    // 1. Parry ring slot.
+    let ringSlot = this.clashes[0];
+    let oldestRingAge = -1;
     for (let i = 0; i < this.clashes.length; i++) {
       const c = this.clashes[i];
-      c.age += dt;
-      if (c.age < CLASH_SPARK_DURATION) {
-        if (write !== i) this.clashes[write] = c;
-        write++;
+      if (!c.active) {
+        ringSlot = c;
+        break;
+      }
+      if (c.age > oldestRingAge) {
+        oldestRingAge = c.age;
+        ringSlot = c;
       }
     }
-    this.clashes.length = write;
+    ringSlot.active = true;
+    ringSlot.x = mx;
+    ringSlot.y = my;
+    ringSlot.age = 0;
+
+    // 2. Radial burst of crisp metallic sparks.
+    const baseAngle = this.nextSparkRand() * Math.PI * 2;
+    for (let s = 0; s < PARRY_BURST_COUNT; s++) {
+      let sparkSlot = this.parrySparks[0];
+      let oldestSparkAge = -1;
+      for (let i = 0; i < this.parrySparks.length; i++) {
+        const sp = this.parrySparks[i];
+        if (!sp.active) {
+          sparkSlot = sp;
+          break;
+        }
+        if (sp.age > oldestSparkAge) {
+          oldestSparkAge = sp.age;
+          sparkSlot = sp;
+        }
+      }
+      const ang =
+        baseAngle +
+        (s / PARRY_BURST_COUNT) * Math.PI * 2 +
+        (this.nextSparkRand() - 0.5) * 0.34;
+      const speed = 5.5 + this.nextSparkRand() * 6.0;
+      sparkSlot.active = true;
+      sparkSlot.x = mx;
+      sparkSlot.y = my;
+      sparkSlot.h = 1.0 + (this.nextSparkRand() - 0.5) * 0.22;
+      sparkSlot.vx = Math.cos(ang) * speed;
+      sparkSlot.vy = Math.sin(ang) * speed;
+      sparkSlot.vh = 1.4 + this.nextSparkRand() * 3.4;
+      sparkSlot.age = 0;
+      sparkSlot.life = 0.17 + this.nextSparkRand() * 0.11;
+      sparkSlot.len = 0.26 + this.nextSparkRand() * 0.22;
+    }
   }
 
-  /** Age and retire shockwave rings in-place (zero allocs). */
-  private updateShockwaves(dt: number): void {
-    let write = 0;
-    for (let i = 0; i < this.shockwaves.length; i++) {
-      const s = this.shockwaves[i];
-      s.age += dt;
-      if (s.age < s.life) {
-        if (write !== i) this.shockwaves[write] = s;
-        write++;
+  /** Age and retire clash rings in-place (zero allocations). */
+  private updateClashes(dt: number): void {
+    for (let i = 0; i < this.clashes.length; i++) {
+      const c = this.clashes[i];
+      if (!c.active) continue;
+      c.age += dt;
+      if (c.age >= CLASH_SPARK_DURATION) {
+        c.active = false;
       }
     }
-    this.shockwaves.length = write;
+  }
+
+  /** Advance pre-allocated radial parry sparks with crisp air drag + gravity (zero allocations). */
+  private updateParrySparks(dt: number): void {
+    const drag = Math.exp(-6.5 * dt);
+    for (let i = 0; i < this.parrySparks.length; i++) {
+      const sp = this.parrySparks[i];
+      if (!sp.active) continue;
+      sp.age += dt;
+      if (sp.age >= sp.life) {
+        sp.active = false;
+        continue;
+      }
+      sp.x += sp.vx * dt;
+      sp.y += sp.vy * dt;
+      sp.h = Math.max(0.06, sp.h + sp.vh * dt);
+      sp.vx *= drag;
+      sp.vy *= drag;
+      sp.vh -= 14.0 * dt;
+    }
+  }
+
+  /** Age and retire shockwave rings in-place (zero allocations). */
+  private updateShockwaves(dt: number): void {
+    for (let i = 0; i < this.shockwaves.length; i++) {
+      const s = this.shockwaves[i];
+      if (!s.active) continue;
+      s.age += dt;
+      if (s.age >= s.life) {
+        s.active = false;
+      }
+    }
   }
 
   private hitPlayer(enemy: Enemy, archetype: EnemyArchetype): void {

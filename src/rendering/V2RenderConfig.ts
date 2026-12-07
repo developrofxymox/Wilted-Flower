@@ -22,6 +22,8 @@ export interface V2RenderConfig {
   keyLightIntensity: number;
   playerAuraRadius: number;
   playerAuraIntensity: number;
+  /** Exponential player-proximity decay controlling how far masonry/brick detail reveals across the world. */
+  proximityDecay: number;
   localShadowLift: number;
   normalBumpStrength: number;
   outerEdgeDarkening: number;
@@ -62,6 +64,7 @@ export const V2_RENDER_DEFAULTS: Readonly<V2RenderConfig> = {
   keyLightIntensity: 3.8,
   playerAuraRadius: 2,
   playerAuraIntensity: 2.05,
+  proximityDecay: 0.18,
   localShadowLift: 0.14,
   normalBumpStrength: 1.15,
   outerEdgeDarkening: 0.95,

@@ -14,7 +14,13 @@ const MOVE_KEYS: ReadonlySet<string> = new Set([
 export class InputManager implements IInputManager {
   private readonly element: HTMLElement;
   private readonly pressed: Set<string> = new Set();
-  private mouseNdc: Vec2 = { x: 0, y: 0 };
+  private readonly mouseNdc: Vec2 = { x: 0, y: 0 };
+  private readonly stateScratch: InputState = {
+    moveX: 0,
+    moveY: 0,
+    sprint: false,
+    mouseNdc: { x: 0, y: 0 },
+  };
   private wheelDelta = 0;
   private attackQueued = false;
   private parryQueued = false;
@@ -70,10 +76,8 @@ export class InputManager implements IInputManager {
     if (rect.width === 0 || rect.height === 0) {
       return;
     }
-    this.mouseNdc = {
-      x: ((event.clientX - rect.left) / rect.width) * 2 - 1,
-      y: -(((event.clientY - rect.top) / rect.height) * 2 - 1),
-    };
+    this.mouseNdc.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+    this.mouseNdc.y = -(((event.clientY - rect.top) / rect.height) * 2 - 1);
   };
 
   private readonly handleWheel = (event: WheelEvent): void => {
@@ -122,12 +126,13 @@ export class InputManager implements IInputManager {
 
     const sprint = this.pressed.has('ShiftLeft') || this.pressed.has('ShiftRight');
 
-    return {
-      moveX,
-      moveY,
-      sprint,
-      mouseNdc: { ...this.mouseNdc },
-    };
+    const out = this.stateScratch;
+    out.moveX = moveX;
+    out.moveY = moveY;
+    out.sprint = sprint;
+    out.mouseNdc.x = this.mouseNdc.x;
+    out.mouseNdc.y = this.mouseNdc.y;
+    return out;
   }
 
   /** True once per sword swing (left click only), then cleared. */

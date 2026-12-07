@@ -489,10 +489,12 @@ function configureAntialiasedNormalMap(
 
 function applyWorldAssetTonalCompression(
   mat: THREE.MeshStandardMaterial | THREE.MeshPhongMaterial,
+  lumaCap = 0.72,
 ): void {
   const prevCompile = mat.onBeforeCompile;
   const prevKey = mat.customProgramCacheKey;
-  mat.customProgramCacheKey = () => `${prevKey.call(mat)}|v22-asset-tonal-lod`;
+  const capLiteral = lumaCap.toFixed(2);
+  mat.customProgramCacheKey = () => `${prevKey.call(mat)}|v22-asset-tonal-lod-${capLiteral}`;
   mat.onBeforeCompile = (shader, renderer) => {
     prevCompile.call(mat, shader, renderer);
     const tonalSnippet = `
@@ -502,11 +504,11 @@ function applyWorldAssetTonalCompression(
         vec3 baseTint = max(diffuseColor.rgb, vec3(0.14, 0.16, 0.18));
         vec3 shadowFloor = mix(vec3(0.0075, 0.0085, 0.0105), baseTint * 0.036, 0.45);
         assetCol = max(assetCol, shadowFloor);
-        // Soft highlight shoulder + 0.72 linear luma cap to recover midtone ASCII detail and stop edge flicker.
+        // Soft highlight shoulder + linear luma cap to recover midtone ASCII detail and stop edge flicker.
         assetCol = assetCol / (vec3(1.0) + assetCol * 0.55);
         float assetLuma = dot(assetCol, vec3(0.299, 0.587, 0.114));
-        if (assetLuma > 0.72) {
-          assetCol *= 0.72 / max(assetLuma, 0.001);
+        if (assetLuma > ${capLiteral}) {
+          assetCol *= ${capLiteral} / max(assetLuma, 0.001);
         }
         outgoingLight = assetCol;
       }
@@ -580,7 +582,7 @@ function liftWorldModelMaterials(model: THREE.Group, kind: EntityKind, assetId: 
         });
         configureAntialiasedNormalMap(mat);
         if (!isNpc) {
-          applyWorldAssetTonalCompression(mat);
+          applyWorldAssetTonalCompression(mat, assetId === 'tree_wilted' ? 0.65 : 0.72);
         }
       }
     } else if (mat instanceof THREE.MeshPhongMaterial && !node.userData.isEmissive && !isTranslucentCanopy) {

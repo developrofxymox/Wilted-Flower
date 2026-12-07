@@ -1,18 +1,99 @@
 import * as THREE from 'three';
 import type { FrameContext, IRenderLayer } from '../core/types';
 import type { TerrainGrid } from '../core/TerrainGrid';
-import { MELEE_TELEGRAPH_GLINT_WINDOW } from '../core/EnemyManager';
+import {
+  CLASH_SPARK_DURATION,
+  ENEMY_HIT_FLASH_DURATION,
+  MAX_CLASH_RINGS,
+  MAX_PARRY_SPARKS,
+  MAX_SHOCKWAVES,
+  MELEE_TELEGRAPH_GLINT_WINDOW,
+} from '../core/EnemyManager';
 import type { Enemy, EnemyManager } from '../core/EnemyManager';
 import { ENEMY_MODEL_FACTORIES, type EnemyAssetId } from './Enemies';
 import type { RoninRig } from './Lvl2';
 import { disposeModelTree, setCastShadow } from './modelUtils';
 import { applyV2SurfacePatch, type ProceduralNormalKind } from './ProceduralNormals';
 
-const HIT_FLASH_DURATION = 0.12;
-const CLASH_SPARK_DURATION = 0.22;
+/** Silver-amber (#ffe6a8) parry cue & spark color (clamped <= 1.1 luminance, zero bloom fireflies). */
+const GLINT_AMBER_HEX = 0xffe6a8;
+const HIT_FLASH_ALBEDO = new THREE.Color(0xe8f2ff);
+
+/** Build a sharp 4-point crossed star geometry readable at 2x ASCII character density. */
+function createWindupGlintStarGeometry(): THREE.BufferGeometry {
+  const positions: number[] = [];
+  const pushDiamond = (
+    rx: number,
+    ry: number,
+    rz: number,
+    ux: number,
+    uy: number,
+    uz: number,
+    len: number,
+    halfW: number,
+  ): void => {
+    // 2 triangles forming a diamond spike along ±r, width along ±u
+    const tipAx = rx * len;
+    const tipAy = ry * len;
+    const tipAz = rz * len;
+    const tipBx = -tipAx;
+    const tipBy = -tipAy;
+    const tipBz = -tipAz;
+    const sideAx = ux * halfW;
+    const sideAy = uy * halfW;
+    const sideAz = uz * halfW;
+    const sideBx = -sideAx;
+    const sideBy = -sideAy;
+    const sideBz = -sideAz;
+    positions.push(
+      tipAx, tipAy, tipAz,
+      sideAx, sideAy, sideAz,
+      sideBx, sideBy, sideBz,
+      tipBx, tipBy, tipBz,
+      sideBx, sideBy, sideBz,
+      sideAx, sideAy, sideAz,
+    );
+  };
+
+  // XY vertical & horizontal spikes + XZ depth cross so the star reads from the tilted 3/4 camera.
+  pushDiamond(1, 0, 0, 0, 1, 0, 0.56, 0.11);
+  pushDiamond(0, 1, 0, 1, 0, 0, 0.56, 0.11);
+  pushDiamond(0, 0, 1, 0, 1, 0, 0.44, 0.10);
+  pushDiamond(0.707, 0.707, 0, -0.707, 0.707, 0, 0.34, 0.08);
+  pushDiamond(-0.707, 0.707, 0, 0.707, 0.707, 0, 0.34, 0.08);
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  return geo;
+}
+
+/** Per-archetype local weapon/shoulder anchor offset for the windup glint star. */
+function setWeaponGlintOffset(assetId: string, out: THREE.Vector3): void {
+  switch (assetId) {
+    case 'blight_stalker':
+      out.set(0.14, 0.84, 0.54);
+      break;
+    case 'castle_warden':
+      out.set(0.62, 1.54, 0.44);
+      break;
+    case 'the_ronin':
+      out.set(0.38, 1.24, 0.36);
+      break;
+    case 'blight_sentinel':
+      out.set(0.46, 1.32, 0.34);
+      break;
+    case 'spore_spitter':
+      out.set(0, 1.46, 0.14);
+      break;
+    default:
+      out.set(0.35, 1.15, 0.32);
+      break;
+  }
+}
 
 interface EnemyMaterialRef {
   mat: THREE.MeshStandardMaterial | THREE.MeshPhongMaterial;
+  baseColor: THREE.Color;
   baseEmissive: THREE.Color;
   baseIntensity: number;
   isBlade?: boolean;
@@ -24,13 +105,13 @@ interface EnemyModelEntry {
   model: THREE.Group;
   materials: EnemyMaterialRef[];
   glintRing: THREE.Mesh;
+  glintStar: THREE.Mesh;
 }
 
 /**
  * Spawns real 3D enemy models directly in the world scene, facing their
- * movement/target direction, with emissive hit-flash / telegraph pulse and
- * glowing spore spheres for projectiles. Enemy state stays owned by
- * `EnemyManager`; this layer only reads it.
+ * movement/target direction, with ASCII-readable windup glint stars, coiled
+ * pullback poses, 2-frame hit flashes, and pre-allocated parry spark bursts.
  */
 export class EnemyLayer implements IRenderLayer {
   public readonly object3D = new THREE.Group();
@@ -45,12 +126,61 @@ export class EnemyLayer implements IRenderLayer {
   private readonly projectileMeshes: THREE.Mesh[] = [];
   private readonly friendlyProjectileGeometry = new THREE.SphereGeometry(0.22, 8, 6);
   private readonly friendlyProjectileMeshes: THREE.Mesh[] = [];
-  private readonly ringGeometry = new THREE.RingGeometry(0.5, 0.6, 24);
+  private readonly ringGeometry = new THREE.RingGeometry(0.46, 0.62, 24);
+  private readonly glintStarGeometry = createWindupGlintStarGeometry();
   private readonly clashMeshes: THREE.Mesh[] = [];
   private readonly shockwaveMeshes: THREE.Mesh[] = [];
 
+  // Pre-allocated 1-draw-call InstancedMesh for radial parry spark bursts (zero per-hit allocations).
+  private readonly sparkGeometry = new THREE.BoxGeometry(0.06, 0.06, 1.0);
+  private readonly sparkMaterial = new THREE.MeshBasicMaterial({
+    color: GLINT_AMBER_HEX,
+    toneMapped: false,
+  });
+  private readonly parrySparkMesh: THREE.InstancedMesh;
+  private hadActiveSparks = false;
+
+  // Scratch math objects for zero-allocation spark matrix updates.
+  private readonly sparkMatScratch = new THREE.Matrix4();
+  private readonly sparkPosScratch = new THREE.Vector3();
+  private readonly sparkQuatScratch = new THREE.Quaternion();
+  private readonly sparkScaleScratch = new THREE.Vector3();
+  private readonly sparkDirScratch = new THREE.Vector3();
+  private readonly sparkAxisZ = new THREE.Vector3(0, 0, 1);
+
   constructor(manager: EnemyManager) {
     this.manager = manager;
+
+    // Pre-allocate clash ring & shockwave meshes so parries/bosses allocate zero meshes mid-combat.
+    for (let i = 0; i < MAX_CLASH_RINGS; i++) {
+      this.clashMeshes.push(this.createRingMesh(GLINT_AMBER_HEX));
+    }
+    for (let i = 0; i < MAX_SHOCKWAVES; i++) {
+      this.shockwaveMeshes.push(this.createRingMesh(0xffffff));
+    }
+
+    this.parrySparkMesh = new THREE.InstancedMesh(
+      this.sparkGeometry,
+      this.sparkMaterial,
+      MAX_PARRY_SPARKS,
+    );
+    this.parrySparkMesh.castShadow = false;
+    this.parrySparkMesh.receiveShadow = false;
+    this.parrySparkMesh.frustumCulled = false;
+    this.parrySparkMesh.visible = false;
+    this.sparkScaleScratch.set(0, 0, 0);
+    this.sparkPosScratch.set(0, -100, 0);
+    this.sparkQuatScratch.identity();
+    this.sparkMatScratch.compose(
+      this.sparkPosScratch,
+      this.sparkQuatScratch,
+      this.sparkScaleScratch,
+    );
+    for (let i = 0; i < MAX_PARRY_SPARKS; i++) {
+      this.parrySparkMesh.setMatrixAt(i, this.sparkMatScratch);
+    }
+    this.parrySparkMesh.instanceMatrix.needsUpdate = true;
+    this.object3D.add(this.parrySparkMesh);
   }
 
   public setTerrain(terrain: TerrainGrid | null): void {
@@ -67,6 +197,7 @@ export class EnemyLayer implements IRenderLayer {
     this.updateProjectiles(ctx);
     this.updateFriendlyProjectiles(ctx);
     this.updateClashes();
+    this.updateParrySparks();
     this.updateShockwaves();
   }
 
@@ -91,9 +222,13 @@ export class EnemyLayer implements IRenderLayer {
       (mesh.material as THREE.Material).dispose();
     }
     this.shockwaveMeshes.length = 0;
+    this.parrySparkMesh.dispose();
+    this.sparkGeometry.dispose();
+    this.sparkMaterial.dispose();
     this.projectileGeometry.dispose();
     this.friendlyProjectileGeometry.dispose();
     this.ringGeometry.dispose();
+    this.glintStarGeometry.dispose();
     this.object3D.clear();
   }
 
@@ -135,62 +270,96 @@ export class EnemyLayer implements IRenderLayer {
   private applyEnemy(entry: EnemyModelEntry, enemy: Enemy, ctx: FrameContext): void {
     const model = entry.model;
     const groundY = this.sampleGroundY(enemy.x, enemy.y);
-    model.position.set(enemy.x, groundY, -enemy.y);
 
     // Face movement, or the player when stationary.
     let fx = enemy.vx;
     let fy = enemy.vy;
-    if (Math.hypot(fx, fy) < 0.001) {
+    let fLen = Math.hypot(fx, fy);
+    if (fLen < 0.001) {
       fx = ctx.playerPos.x - enemy.x;
       fy = ctx.playerPos.y - enemy.y;
+      fLen = Math.hypot(fx, fy) || 1;
     }
+    const fwdX = fx / fLen;
+    const fwdY = fy / fLen;
     model.rotation.y = Math.atan2(fx, -fy);
 
-    // Telegraph wind-up pulse + a bright white/gold glint in the final window.
+    // Telegraph wind-up coiled pull-back + unmistakable #ffe6a8 glint in the final 0.26s.
     const telegraph = enemy.state === 'telegraph';
-    const telegraphPulse = 0.5 + 0.5 * Math.sin(ctx.elapsed * 26);
+    const attacking = enemy.state === 'attack';
+    const telegraphPulse = 0.5 + 0.5 * Math.sin(ctx.elapsed * 24);
     const glint = telegraph && enemy.stateTimer <= MELEE_TELEGRAPH_GLINT_WINDOW;
-    const glintPulse = 0.5 + 0.5 * Math.sin(ctx.elapsed * 34);
+    const glintNorm = glint ? Math.max(0, Math.min(1, 1 - enemy.stateTimer / MELEE_TELEGRAPH_GLINT_WINDOW)) : 0;
+    const coilNorm = telegraph ? Math.max(0, Math.min(1, 1 - enemy.stateTimer / 0.48)) : 0;
+
+    // Slight coiled pull-back pose along -facing during windup, then forward lunge pitch on attack.
+    const isRonin = enemy.assetId === 'the_ronin';
+    const pullBack = telegraph ? coilNorm * (isRonin ? 0.08 : 0.16) : 0;
+    model.position.set(enemy.x - fwdX * pullBack, groundY, -(enemy.y - fwdY * pullBack));
+    model.rotation.x = telegraph
+      ? -(isRonin ? 0.08 : 0.22) * coilNorm
+      : attacking
+        ? isRonin
+          ? 0.08
+          : 0.24
+        : 0;
 
     let baseScale = 1.0;
     if (enemy.assetId === 'blight_stalker') baseScale = 1.7;
     else if (enemy.assetId === 'castle_warden') baseScale = 1.35;
-    model.scale.setScalar(baseScale * (telegraph ? 1.0 + telegraphPulse * 0.2 : 1.0));
+    if (telegraph) {
+      // Subtle athletic crouch-coil compression before springing forward.
+      const squashY = 1.0 - 0.08 * coilNorm;
+      const expandXZ = 1.0 + 0.06 * coilNorm;
+      model.scale.set(baseScale * expandXZ, baseScale * squashY, baseScale * expandXZ);
+    } else {
+      model.scale.setScalar(baseScale);
+    }
 
-    // Emissive hit-flash / telegraph / stagger / stun tint.
+    // 2-frame (~0.07s) silver-white hit flash / clamped #ffe6a8 telegraph glint / stagger / stun.
     const flash =
-      enemy.hitFlashTimer > 0 ? Math.min(1, enemy.hitFlashTimer / HIT_FLASH_DURATION) : 0;
+      enemy.hitFlashTimer > 0
+        ? Math.min(1, enemy.hitFlashTimer / ENEMY_HIT_FLASH_DURATION)
+        : 0;
     const staggered = enemy.staggerTimer > 0;
     const stunned = enemy.stunTimer > 0;
     const stunPulse = 0.6 + 0.4 * Math.sin(ctx.elapsed * 22);
 
-    for (const ref of entry.materials) {
+    for (let i = 0; i < entry.materials.length; i++) {
+      const ref = entry.materials[i];
       const mat = ref.mat;
       if (flash > 0) {
-        mat.emissive.setRGB(1, 1, 1);
-        mat.emissiveIntensity = ref.baseIntensity + flash * 2.5;
-      } else if (telegraph) {
-        if (glint) {
-          mat.emissive.setRGB(1.0, 1.0, 1.0);
-          mat.emissiveIntensity = ref.baseIntensity + glintPulse * 2.2;
-        } else {
-          mat.emissive.setRGB(1.0, 0.9, 0.45);
-          mat.emissiveIntensity = ref.baseIntensity + telegraphPulse * 0.8;
-        }
-      } else if (staggered) {
-        mat.emissive.setRGB(0.82, 0.88, 0.98);
-        mat.emissiveIntensity = ref.baseIntensity + stunPulse * 0.55;
-      } else if (stunned) {
-        mat.emissive.setRGB(1.0, 0.8, 0.3);
-        mat.emissiveIntensity = ref.baseIntensity + stunPulse * 0.6;
+        // Crisp 2-frame silver-white rim + albedo lift readable even in dark moonlit ruins.
+        mat.color.copy(ref.baseColor).lerp(HIT_FLASH_ALBEDO, flash * 0.82);
+        mat.emissive.setRGB(0.88, 0.94, 1.0);
+        mat.emissiveIntensity = Math.min(1.1, ref.baseIntensity + flash * 1.02);
       } else {
-        mat.emissive.copy(ref.baseEmissive);
-        mat.emissiveIntensity = ref.baseIntensity;
-        // The Ronin's blade gleams brighter as the fight deepens.
-        if (ref.isBlade && enemy.assetId === 'the_ronin') {
-          const glow = enemy.roninGlow ?? 0;
-          mat.emissive.setRGB(0.85, 0.92, 1.0);
-          mat.emissiveIntensity = 0.35 + glow * 2.1;
+        mat.color.copy(ref.baseColor);
+        if (telegraph) {
+          if (glint) {
+            // Silver-amber #ffe6a8 windup cue, clamped <= 1.05 luminance (no bloom fireflies).
+            const peak = Math.sin(glintNorm * Math.PI);
+            mat.emissive.setRGB(1.0, 0.902, 0.659);
+            mat.emissiveIntensity = Math.min(1.02, ref.baseIntensity + (0.42 + 0.56 * peak));
+          } else {
+            mat.emissive.setRGB(0.95, 0.82, 0.48);
+            mat.emissiveIntensity = Math.min(0.65, ref.baseIntensity + telegraphPulse * 0.42);
+          }
+        } else if (staggered) {
+          mat.emissive.setRGB(0.82, 0.88, 0.98);
+          mat.emissiveIntensity = ref.baseIntensity + stunPulse * 0.55;
+        } else if (stunned) {
+          mat.emissive.setRGB(1.0, 0.8, 0.3);
+          mat.emissiveIntensity = ref.baseIntensity + stunPulse * 0.6;
+        } else {
+          mat.emissive.copy(ref.baseEmissive);
+          mat.emissiveIntensity = ref.baseIntensity;
+          // The Ronin's blade gleams brighter as the fight deepens.
+          if (ref.isBlade && enemy.assetId === 'the_ronin') {
+            const glow = enemy.roninGlow ?? 0;
+            mat.emissive.setRGB(0.85, 0.92, 1.0);
+            mat.emissiveIntensity = 0.35 + glow * 1.4;
+          }
         }
       }
     }
@@ -200,15 +369,27 @@ export class EnemyLayer implements IRenderLayer {
       this.applyRoninRig(entry, enemy, ctx);
     }
 
-    // Small expanding glint ring during the final coil moment.
+    // Weapon/shoulder #ffe6a8 windup glint star (unmistakable parry cue at 2x ASCII density).
+    const star = entry.glintStar;
+    const starMat = star.material as THREE.MeshBasicMaterial;
+    if (glint) {
+      const pop = Math.pow(Math.max(0.01, Math.sin(glintNorm * Math.PI)), 0.55);
+      star.visible = true;
+      star.scale.setScalar((0.36 + pop * 0.72) / baseScale);
+      star.rotation.z = glintNorm * Math.PI * 0.75;
+      starMat.opacity = 0.45 + 0.55 * pop;
+    } else {
+      star.visible = false;
+    }
+
+    // Subtle ground glint ring during the final 0.26s windup window.
     const ring = entry.glintRing;
     const ringMat = ring.material as THREE.MeshBasicMaterial;
     if (glint) {
-      const g = 1 - enemy.stateTimer / MELEE_TELEGRAPH_GLINT_WINDOW;
       ring.visible = true;
       ring.position.set(enemy.x, groundY + 0.15, -enemy.y);
-      ring.scale.setScalar(0.6 + g * 1.3);
-      ringMat.opacity = (0.25 + 0.75 * g) * (0.6 + 0.4 * glintPulse);
+      ring.scale.setScalar(0.55 + glintNorm * 1.15);
+      ringMat.opacity = Math.sin(glintNorm * Math.PI) * 0.72;
     } else {
       ring.visible = false;
     }
@@ -299,36 +480,76 @@ export class EnemyLayer implements IRenderLayer {
   private updateClashes(): void {
     const clashes = this.manager.getClashes();
 
-    while (this.clashMeshes.length < clashes.length) {
-      this.clashMeshes.push(this.createRingMesh());
-    }
-
     for (let i = 0; i < this.clashMeshes.length; i++) {
       const mesh = this.clashMeshes[i];
       const clash = clashes[i];
-      if (!clash) {
+      if (!clash || !clash.active) {
         mesh.visible = false;
         continue;
       }
       mesh.visible = true;
-      mesh.position.set(clash.x, this.sampleGroundY(clash.x, clash.y) + 0.15, -clash.y);
+      // Centered on the blade clash height so the parry ring frames the steel impact cleanly.
+      mesh.position.set(clash.x, this.sampleGroundY(clash.x, clash.y) + 0.96, -clash.y);
       const p = Math.min(1, clash.age / CLASH_SPARK_DURATION);
-      mesh.scale.setScalar(0.3 + p * 2.2);
-      (mesh.material as THREE.MeshBasicMaterial).opacity = 1 - p;
+      mesh.scale.setScalar(0.28 + Math.pow(p, 0.65) * 1.75);
+      (mesh.material as THREE.MeshBasicMaterial).opacity = (1 - p) * 0.92;
     }
+  }
+
+  private updateParrySparks(): void {
+    const sparks = this.manager.getParrySparks();
+    let activeCount = 0;
+    const matScratch = this.sparkMatScratch;
+    const posScratch = this.sparkPosScratch;
+    const quatScratch = this.sparkQuatScratch;
+    const scaleScratch = this.sparkScaleScratch;
+    const dirScratch = this.sparkDirScratch;
+
+    for (let i = 0; i < MAX_PARRY_SPARKS; i++) {
+      const sp = sparks[i];
+      if (!sp || !sp.active) {
+        if (this.hadActiveSparks) {
+          scaleScratch.set(0, 0, 0);
+          posScratch.set(0, -100, 0);
+          quatScratch.identity();
+          matScratch.compose(posScratch, quatScratch, scaleScratch);
+          this.parrySparkMesh.setMatrixAt(i, matScratch);
+        }
+        continue;
+      }
+      activeCount++;
+      const p = Math.min(1, sp.age / sp.life);
+      const fade = 1 - p;
+      const groundY = this.sampleGroundY(sp.x, sp.y);
+      posScratch.set(sp.x, groundY + sp.h, -sp.y);
+
+      const vLen = Math.hypot(sp.vx, sp.vh, -sp.vy);
+      if (vLen > 0.001) {
+        dirScratch.set(sp.vx / vLen, sp.vh / vLen, -sp.vy / vLen);
+        quatScratch.setFromUnitVectors(this.sparkAxisZ, dirScratch);
+      } else {
+        quatScratch.identity();
+      }
+      const thick = 0.65 + 0.55 * fade;
+      scaleScratch.set(thick, thick, sp.len * (0.35 + 0.65 * fade));
+      matScratch.compose(posScratch, quatScratch, scaleScratch);
+      this.parrySparkMesh.setMatrixAt(i, matScratch);
+    }
+
+    if (activeCount > 0 || this.hadActiveSparks) {
+      this.parrySparkMesh.instanceMatrix.needsUpdate = true;
+    }
+    this.parrySparkMesh.visible = activeCount > 0;
+    this.hadActiveSparks = activeCount > 0;
   }
 
   private updateShockwaves(): void {
     const waves = this.manager.getShockwaves();
 
-    while (this.shockwaveMeshes.length < waves.length) {
-      this.shockwaveMeshes.push(this.createRingMesh());
-    }
-
     for (let i = 0; i < this.shockwaveMeshes.length; i++) {
       const mesh = this.shockwaveMeshes[i];
       const wave = waves[i];
-      if (!wave) {
+      if (!wave || !wave.active) {
         mesh.visible = false;
         continue;
       }
@@ -459,6 +680,7 @@ export class EnemyLayer implements IRenderLayer {
 
         materials.push({
           mat,
+          baseColor: mat.color.clone(),
           baseEmissive: mat.emissive.clone(),
           baseIntensity: mat.emissiveIntensity,
           isBlade,
@@ -466,18 +688,34 @@ export class EnemyLayer implements IRenderLayer {
       }
     });
 
-    const glintRing = this.createRingMesh();
+    const glintRing = this.createRingMesh(GLINT_AMBER_HEX);
 
-    return { id, assetId, model, materials, glintRing };
-  }
-
-  private createRingMesh(): THREE.Mesh {
-    const material = new THREE.MeshBasicMaterial({
-      color: 0xffffff,
+    // Pre-allocated #ffe6a8 weapon/shoulder glint star attached directly to the enemy model.
+    const glintStarMat = new THREE.MeshBasicMaterial({
+      color: GLINT_AMBER_HEX,
       transparent: true,
       opacity: 0,
       depthWrite: false,
       side: THREE.DoubleSide,
+      toneMapped: false,
+    });
+    const glintStar = new THREE.Mesh(this.glintStarGeometry, glintStarMat);
+    setWeaponGlintOffset(assetId, glintStar.position);
+    glintStar.frustumCulled = false;
+    glintStar.visible = false;
+    model.add(glintStar);
+
+    return { id, assetId, model, materials, glintRing, glintStar };
+  }
+
+  private createRingMesh(colorHex = 0xffffff): THREE.Mesh {
+    const material = new THREE.MeshBasicMaterial({
+      color: colorHex,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      toneMapped: false,
     });
     const mesh = new THREE.Mesh(this.ringGeometry, material);
     mesh.rotation.x = -Math.PI / 2;
@@ -488,6 +726,8 @@ export class EnemyLayer implements IRenderLayer {
   }
 
   private disposeEntry(entry: EnemyModelEntry): void {
+    entry.model.remove(entry.glintStar);
+    (entry.glintStar.material as THREE.Material).dispose();
     this.object3D.remove(entry.model);
     this.object3D.remove(entry.glintRing);
     (entry.glintRing.material as THREE.Material).dispose();

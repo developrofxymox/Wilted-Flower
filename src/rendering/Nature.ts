@@ -162,62 +162,318 @@ export function createTreeOakModel(): THREE.Group {
   return root;
 }
 
+function createBlightMulberry32(seed: number): () => number {
+  let state = (seed | 0) >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+interface BranchMeshBufs {
+  positions: number[];
+  uvs: number[];
+  colors: number[];
+}
+
+/**
+ * Append a crooked tapered deadwood limb along a 3D polyline with baked vertex-color
+ * crevice AO at root/fork junctions (`forkShade`) and a fine pointed skeletal tip.
+ */
+function appendCrookedLimb(
+  bufs: BranchMeshBufs,
+  pts: ReadonlyArray<readonly [number, number, number]>,
+  radii: readonly number[],
+  radialSegs: number,
+  forkShade: number,
+  tipShade: number,
+): void {
+  const segCount = pts.length;
+  if (segCount < 2) return;
+
+  const ringsX: Float32Array[] = [];
+  const ringsY: Float32Array[] = [];
+  const ringsZ: Float32Array[] = [];
+  const ringsV: number[] = [];
+  const ringsShade: number[] = [];
+
+  // Orthonormal frame transported smoothly along the polyline.
+  let prevRx = 1;
+  let prevRy = 0;
+  let prevRz = 0;
+  let accumLen = 0;
+
+  for (let i = 0; i < segCount; i++) {
+    const p = pts[i];
+    if (i > 0) {
+      const pp = pts[i - 1];
+      accumLen += Math.hypot(p[0] - pp[0], p[1] - pp[1], p[2] - pp[2]);
+    }
+    const pPrev = pts[Math.max(0, i - 1)];
+    const pNext = pts[Math.min(segCount - 1, i + 1)];
+    let tx = pNext[0] - pPrev[0];
+    let ty = pNext[1] - pPrev[1];
+    let tz = pNext[2] - pPrev[2];
+    const tLen = Math.hypot(tx, ty, tz) || 1;
+    tx /= tLen;
+    ty /= tLen;
+    tz /= tLen;
+
+    // Project previous right vector orthogonal to tangent (fallback if collinear).
+    let dot = prevRx * tx + prevRy * ty + prevRz * tz;
+    let rx = prevRx - tx * dot;
+    let ry = prevRy - ty * dot;
+    let rz = prevRz - tz * dot;
+    let rLen = Math.hypot(rx, ry, rz);
+    if (rLen < 0.05) {
+      const refX = Math.abs(ty) < 0.85 ? 0 : 1;
+      const refY = Math.abs(ty) < 0.85 ? 1 : 0;
+      const refZ = 0;
+      rx = ty * refZ - tz * refY;
+      ry = tz * refX - tx * refZ;
+      rz = tx * refY - ty * refX;
+      rLen = Math.hypot(rx, ry, rz) || 1;
+    }
+    rx /= rLen;
+    ry /= rLen;
+    rz /= rLen;
+    prevRx = rx;
+    prevRy = ry;
+    prevRz = rz;
+
+    // Binormal = cross(t, r)
+    const bx = ty * rz - tz * ry;
+    const by = tz * rx - tx * rz;
+    const bz = tx * ry - ty * rx;
+
+    const r = radii[i];
+    const xs = new Float32Array(radialSegs);
+    const ys = new Float32Array(radialSegs);
+    const zs = new Float32Array(radialSegs);
+    for (let k = 0; k < radialSegs; k++) {
+      const ang = (k / radialSegs) * Math.PI * 2;
+      const ca = Math.cos(ang);
+      const sa = Math.sin(ang);
+      xs[k] = p[0] + (rx * ca + bx * sa) * r;
+      ys[k] = p[1] + (ry * ca + by * sa) * r;
+      zs[k] = p[2] + (rz * ca + bz * sa) * r;
+    }
+    ringsX.push(xs);
+    ringsY.push(ys);
+    ringsZ.push(zs);
+    ringsV.push(accumLen * 0.65);
+
+    // Crevice AO concentrates strongly at the base/branch-fork junction (i = 0..1).
+    const u = i / (segCount - 1);
+    const forkBlend = Math.min(1, u * 2.1);
+    const smooth = forkBlend * forkBlend * (3 - 2 * forkBlend);
+    ringsShade.push(forkShade + (tipShade - forkShade) * smooth);
+  }
+
+  const pushTri = (
+    ax: number, ay: number, az: number, au: number, av: number, ac: number,
+    bx: number, by: number, bz: number, bu: number, bv: number, bc: number,
+    cx: number, cy: number, cz: number, cu: number, cv: number, cc: number,
+  ): void => {
+    bufs.positions.push(ax, ay, az, bx, by, bz, cx, cy, cz);
+    bufs.uvs.push(au, av, bu, bv, cu, cv);
+    bufs.colors.push(ac, ac, ac, bc, bc, bc, cc, cc, cc);
+  };
+
+  for (let i = 0; i < segCount - 1; i++) {
+    const v0 = ringsV[i];
+    const v1 = ringsV[i + 1];
+    const s0 = ringsShade[i];
+    const s1 = ringsShade[i + 1];
+    for (let k = 0; k < radialSegs; k++) {
+      const kn = (k + 1) % radialSegs;
+      const u0 = k / radialSegs;
+      const u1 = (k + 1) / radialSegs;
+      pushTri(
+        ringsX[i][k], ringsY[i][k], ringsZ[i][k], u0, v0, s0,
+        ringsX[i][kn], ringsY[i][kn], ringsZ[i][kn], u1, v0, s0,
+        ringsX[i + 1][kn], ringsY[i + 1][kn], ringsZ[i + 1][kn], u1, v1, s1,
+      );
+      pushTri(
+        ringsX[i][k], ringsY[i][k], ringsZ[i][k], u0, v0, s0,
+        ringsX[i + 1][kn], ringsY[i + 1][kn], ringsZ[i + 1][kn], u1, v1, s1,
+        ringsX[i + 1][k], ringsY[i + 1][k], ringsZ[i + 1][k], u0, v1, s1,
+      );
+    }
+  }
+
+  // Tapered pointed cap at the deadwood tip so branches end in fine skeletal spikes.
+  const lastIdx = segCount - 1;
+  const pLast = pts[lastIdx];
+  const pPrev = pts[lastIdx - 1];
+  let tx = pLast[0] - pPrev[0];
+  let ty = pLast[1] - pPrev[1];
+  let tz = pLast[2] - pPrev[2];
+  const tLen = Math.hypot(tx, ty, tz) || 1;
+  tx /= tLen;
+  ty /= tLen;
+  tz /= tLen;
+  const tipExtend = Math.max(0.08, radii[lastIdx] * 2.4);
+  const tipX = pLast[0] + tx * tipExtend;
+  const tipY = pLast[1] + ty * tipExtend;
+  const tipZ = pLast[2] + tz * tipExtend;
+  const sLast = ringsShade[lastIdx];
+  for (let k = 0; k < radialSegs; k++) {
+    const kn = (k + 1) % radialSegs;
+    pushTri(
+      ringsX[lastIdx][k], ringsY[lastIdx][k], ringsZ[lastIdx][k], k / radialSegs, ringsV[lastIdx], sLast,
+      ringsX[lastIdx][kn], ringsY[lastIdx][kn], ringsZ[lastIdx][kn], (k + 1) / radialSegs, ringsV[lastIdx], sLast,
+      tipX, tipY, tipZ, 0.5, ringsV[lastIdx] + 0.15, Math.min(1.0, sLast * 1.05),
+    );
+  }
+}
+
+/**
+ * Build a single merged non-indexed BufferGeometry for a gnarled, dark charred-bark
+ * deadwood blight tree: splayed roots, twisted tapering main trunk, 5–6 thinner crooked
+ * primary branches, and fine tapering twigs with baked branch-fork crevice AO.
+ */
+export function buildGnarledBlightTreeGeometry(seed = 1337): THREE.BufferGeometry {
+  const rand = createBlightMulberry32(seed);
+  const bufs: BranchMeshBufs = { positions: [], uvs: [], colors: [] };
+
+  // 1. Tapered, twisted main trunk (5 segments rising to y ~ 3.05..3.45).
+  const trunkPts: Array<[number, number, number]> = [];
+  const trunkRadii: number[] = [];
+  const trunkH = 2.95 + rand() * 0.50;
+  let cx = 0;
+  let cz = 0;
+  const twistBase = rand() * Math.PI * 2;
+  const trunkSteps = 6;
+  for (let i = 0; i < trunkSteps; i++) {
+    const u = i / (trunkSteps - 1);
+    if (i > 0) {
+      const ang = twistBase + u * 2.4 + (rand() - 0.5) * 0.7;
+      const kink = (0.10 + u * 0.14) * (i === trunkSteps - 1 ? 0.65 : 1.0);
+      cx += Math.cos(ang) * kink;
+      cz += Math.sin(ang) * kink;
+    }
+    const y = -0.18 + u * (trunkH + 0.18);
+    trunkPts.push([cx, y, cz]);
+    trunkRadii.push(0.36 * Math.pow(1 - u * 0.72, 1.15));
+  }
+  appendCrookedLimb(bufs, trunkPts, trunkRadii, 6, 0.44, 0.90);
+
+  // 2. 4 splayed gnarled roots gripping the hillside.
+  for (let r = 0; r < 4; r++) {
+    const ang = twistBase + (r / 4) * Math.PI * 2 + (rand() - 0.5) * 0.45;
+    const ca = Math.cos(ang);
+    const sa = Math.sin(ang);
+    const reach = 0.78 + rand() * 0.36;
+    const rootPts: Array<[number, number, number]> = [
+      [ca * 0.14, 0.54 + rand() * 0.12, sa * 0.14],
+      [ca * (reach * 0.52), 0.18 + rand() * 0.08, sa * (reach * 0.52)],
+      [ca * reach, -0.22, sa * reach],
+    ];
+    appendCrookedLimb(bufs, rootPts, [0.18, 0.11, 0.038], 5, 0.46, 0.68);
+  }
+
+  // 3. 5-6 thinner crooked primary dead branches + fine secondary tapering twigs.
+  const branchCount = 5 + (rand() < 0.55 ? 1 : 0);
+  for (let b = 0; b < branchCount; b++) {
+    const uAttach = 0.48 + (b / Math.max(1, branchCount - 1)) * 0.50;
+    const segF = uAttach * (trunkSteps - 1);
+    const idx0 = Math.min(trunkSteps - 2, Math.floor(segF));
+    const frac = segF - idx0;
+    const p0 = trunkPts[idx0];
+    const p1 = trunkPts[idx0 + 1];
+    const ax = p0[0] + (p1[0] - p0[0]) * frac;
+    const ay = p0[1] + (p1[1] - p0[1]) * frac;
+    const az = p0[2] + (p1[2] - p0[2]) * frac;
+    const baseR = Math.min(0.13, trunkRadii[idx0] * 0.62) * (0.85 + rand() * 0.25);
+
+    const azim = twistBase + (b / branchCount) * Math.PI * 2 + (rand() - 0.5) * 0.52;
+    const ca = Math.cos(azim);
+    const sa = Math.sin(azim);
+    const bLen = 1.45 + rand() * 0.95;
+    const upBias = 0.52 + uAttach * 0.42 + (rand() - 0.5) * 0.22;
+
+    // 4-point crooked skeletal limb kinking sharply like deadwood.
+    const limbPts: Array<[number, number, number]> = [[ax, ay, az]];
+    let lx = ax;
+    let ly = ay;
+    let lz = az;
+    for (let s = 1; s <= 3; s++) {
+      const stepLen = (bLen / 3) * (0.86 + rand() * 0.28);
+      const yawJit = (rand() - 0.5) * 0.58;
+      const dirX = ca * Math.cos(yawJit) - sa * Math.sin(yawJit);
+      const dirZ = ca * Math.sin(yawJit) + sa * Math.cos(yawJit);
+      const pitchStep = upBias + (s === 3 ? 0.32 : (rand() - 0.4) * 0.45);
+      const nLen = Math.hypot(dirX, pitchStep, dirZ) || 1;
+      lx += (dirX / nLen) * stepLen;
+      ly += (pitchStep / nLen) * stepLen;
+      lz += (dirZ / nLen) * stepLen;
+      limbPts.push([lx, ly, lz]);
+    }
+    appendCrookedLimb(
+      bufs,
+      limbPts,
+      [baseR, baseR * 0.66, baseR * 0.38, Math.max(0.022, baseR * 0.20)],
+      5,
+      0.48,
+      0.94,
+    );
+
+    // 2 fine crooked secondary twigs splitting off mid-branch.
+    for (let tw = 0; tw < 2; tw++) {
+      const forkPt = limbPts[tw === 0 ? 1 : 2];
+      const twigAz = azim + (tw === 0 ? 0.82 : -0.88) + (rand() - 0.5) * 0.35;
+      const tca = Math.cos(twigAz);
+      const tsa = Math.sin(twigAz);
+      const twLen = 0.58 + rand() * 0.56;
+      const midX = forkPt[0] + tca * twLen * 0.52;
+      const midY = forkPt[1] + (0.28 + rand() * 0.38) * twLen;
+      const midZ = forkPt[2] + tsa * twLen * 0.52;
+      const endX = midX + (tca + (rand() - 0.5) * 0.45) * twLen * 0.52;
+      const endY = midY + (0.36 + rand() * 0.42) * twLen * 0.65;
+      const endZ = midZ + (tsa + (rand() - 0.5) * 0.45) * twLen * 0.52;
+      const twigR = Math.max(0.036, baseR * (tw === 0 ? 0.46 : 0.34));
+      appendCrookedLimb(
+        bufs,
+        [forkPt, [midX, midY, midZ], [endX, endY, endZ]],
+        [twigR, twigR * 0.56, 0.018],
+        4,
+        0.54,
+        0.96,
+      );
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(bufs.positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(bufs.uvs, 2));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(bufs.colors, 3));
+  geo.computeVertexNormals();
+  return geo;
+}
+
 /**
  * tree_wilted
- * Height: ~4.70 | Gnarled bare blighted deadwood tree with thick crooked limbs
- * and faint glowing toxic root veins climbing the base.
+ * Height: ~4.4–5.0 | Gnarled dark charred-bark deadwood skeleton with twisted trunk,
+ * 5–6 crooked primary branches, and fine tapering twigs with baked fork crevice AO.
  */
-export function createTreeWiltedModel(): THREE.Group {
+export function createTreeWiltedModel(seed = 1337): THREE.Group {
   const root = new THREE.Group();
   root.name = 'tree_wilted';
 
-  const darkBarkMat = createFlatMaterial(PALETTE.charcoal);
-  const deadwoodMat = createFlatMaterial(PALETTE.deadwoodPale);
-  const veinGlowMat = createEmissiveMaterial(PALETTE.toxicGreen, PALETTE.toxicGreen);
-
-  // Twisted lower trunk leaning off-axis
-  addPart(root, new THREE.CylinderGeometry(0.32, 0.56, 1.7, 7), darkBarkMat, [0, 0.85, 0], [0.06, 0, 0.1]);
-  // Crooked mid-trunk kinking back
-  addPart(root, new THREE.CylinderGeometry(0.24, 0.34, 1.55, 7), darkBarkMat, [-0.14, 2.25, 0.08], [-0.12, 0, -0.22]);
-
-  // Splayed dead roots grounded at y = 0 + glowing toxic root veins
-  const rootAngles = [0.2, 1.75, 3.3, 4.9];
-  for (let i = 0; i < rootAngles.length; i += 1) {
-    const angle = rootAngles[i];
-    const rx = Math.sin(angle) * 0.68;
-    const rz = Math.cos(angle) * 0.68;
-    const rootMesh = addPart(root, new THREE.ConeGeometry(0.2, 1.05, 5), darkBarkMat, [rx, 0.22, rz]);
-    rootMesh.lookAt(rx * 2.4, 0.02, rz * 2.4);
-    rootMesh.rotateX(Math.PI / 2);
-
-    // Thick glowing blight vein riding the upper surface of the root (>= 0.13 thick)
-    const veinMesh = addPart(
-      root,
-      new THREE.BoxGeometry(0.13, 0.13, 0.72),
-      veinGlowMat,
-      [rx * 0.78, 0.32, rz * 0.78],
-      [0, 0, 0],
-      true,
-    );
-    veinMesh.lookAt(rx * 2.0, 0.08, rz * 2.0);
-  }
-
-  // Vertical glowing blight fissure climbing the lower trunk
-  addPart(root, new THREE.BoxGeometry(0.14, 1.12, 0.16), veinGlowMat, [-0.06, 0.92, 0.34], [0.06, 0, 0.18], true);
-
-  // Bare gnarled pale deadwood branches (every tip & fork >= 0.14 thick)
-  // Major left claw-branch
-  addPart(root, new THREE.CylinderGeometry(0.15, 0.24, 1.55, 6), deadwoodMat, [-0.64, 3.32, 0.14], [0.16, 0, 0.64]);
-  addPart(root, new THREE.ConeGeometry(0.15, 0.95, 5), deadwoodMat, [-1.32, 4.02, 0.26], [0.22, 0, 0.34]);
-  addPart(root, new THREE.ConeGeometry(0.12, 0.76, 5), darkBarkMat, [-0.84, 4.04, 0.04], [-0.14, 0, -0.22]);
-
-  // Major right crooked spire reaching ~4.70
-  addPart(root, new THREE.CylinderGeometry(0.14, 0.22, 1.65, 6), deadwoodMat, [0.46, 3.44, -0.06], [-0.16, 0, -0.44]);
-  addPart(root, new THREE.ConeGeometry(0.14, 1.05, 5), deadwoodMat, [0.92, 4.32, -0.18], [-0.26, 0, -0.18]);
-
-  // Forward-reaching jagged limb (+Z)
-  addPart(root, new THREE.CylinderGeometry(0.13, 0.2, 1.25, 6), darkBarkMat, [0.06, 3.12, 0.56], [0.76, 0, -0.12]);
-  addPart(root, new THREE.ConeGeometry(0.13, 0.78, 5), deadwoodMat, [0.16, 3.62, 1.18], [0.42, 0, -0.08]);
+  const charredBarkMat = new THREE.MeshStandardMaterial({
+    color: 0x181c20,
+    roughness: 0.90,
+    metalness: 0.04,
+    flatShading: true,
+    vertexColors: true,
+  });
+  const mesh = new THREE.Mesh(buildGnarledBlightTreeGeometry(seed), charredBarkMat);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  root.add(mesh);
 
   return root;
 }

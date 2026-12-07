@@ -556,68 +556,68 @@ export class ArticulatedRig {
       poseDamp = dampFast;
       cloakExtraPitch = 0.52;
     } else if (state === 'slash') {
-      // Distinct 3-phase articulated sword swing:
-      //   0.00..0.25 Windup: torso coiled right, right arm pulled back & up.
-      //   0.25..0.65 Active arc: explosive torso twist + sweeping blade follow-through.
-      //   0.65..1.00 Recovery: smooth return to guard.
-      poseDamp = 1 - Math.exp(-32 * dt);
-      if (progress < 0.25) {
-        const u = smoothstep(0, 0.25, progress);
+      // Distinct 3-phase articulated sword swing synced to Weapon timings:
+      //   0.00..0.23 Windup (0.08s): torso coiled right, right arm pulled back & up.
+      //   0.23..0.54 Active arc (0.11s): explosive torso twist + sweeping blade follow-through.
+      //   0.54..1.00 Recovery (0.16s): smooth return to guard (cancellable at >= 0.77).
+      poseDamp = 1 - Math.exp(-36 * dt);
+      if (progress < 0.23) {
+        const u = smoothstep(0, 0.23, progress);
         tPitch = lerp(0.14, 0.20, u);
-        tYaw = -pelvisYaw + lerp(0, -0.68, u);
+        tYaw = -pelvisYaw + lerp(0, -0.72, u);
         tRoll = lerp(0, -0.10, u);
-        hYaw = lerp(0, 0.42, u);
+        hYaw = lerp(0, 0.44, u);
 
-        rsX = lerp(-0.22, -0.78, u);
-        rsY = lerp(-0.14, -0.72, u);
-        rsZ = lerp(-0.18, -0.68, u);
-        reX = lerp(-0.36, -0.92, u);
-        rhX = lerp(0.16, -0.30, u);
-        rhY = lerp(-0.22, -0.58, u);
-        rhZ = lerp(0.18, -0.45, u);
+        rsX = lerp(-0.22, -0.80, u);
+        rsY = lerp(-0.14, -0.76, u);
+        rsZ = lerp(-0.18, -0.70, u);
+        reX = lerp(-0.36, -0.94, u);
+        rhX = lerp(0.16, -0.32, u);
+        rhY = lerp(-0.22, -0.60, u);
+        rhZ = lerp(0.18, -0.48, u);
 
-        lsX = lerp(0.08, -0.48, u);
+        lsX = lerp(0.08, -0.50, u);
         lsZ = lerp(0.14, 0.34, u);
         leX = lerp(-0.24, -0.72, u);
-        cloakExtraYaw = -0.28 * u;
-      } else if (progress < 0.65) {
-        const u = smoothstep(0.25, 0.65, progress);
-        tPitch = lerp(0.20, 0.30, u);
-        tYaw = -pelvisYaw + lerp(-0.68, 0.88, u);
-        tRoll = lerp(-0.10, 0.14, u);
-        hYaw = lerp(0.42, -0.48, u);
+        cloakExtraYaw = -0.30 * u;
+      } else if (progress < 0.54) {
+        const u = smoothstep(0.23, 0.54, progress);
+        tPitch = lerp(0.20, 0.32, u);
+        tYaw = -pelvisYaw + lerp(-0.72, 0.92, u);
+        tRoll = lerp(-0.10, 0.15, u);
+        hYaw = lerp(0.44, -0.50, u);
 
-        rsX = lerp(-0.78, -1.18, u);
-        rsY = lerp(-0.72, 1.05, u);
-        rsZ = lerp(-0.68, 0.28, u);
-        reX = lerp(-0.92, -0.18, u);
-        rhX = lerp(-0.30, 0.12, u);
-        rhY = lerp(-0.58, 0.72, u);
-        rhZ = lerp(-0.45, 0.65, u);
+        rsX = lerp(-0.80, -1.20, u);
+        rsY = lerp(-0.76, 1.08, u);
+        rsZ = lerp(-0.70, 0.28, u);
+        reX = lerp(-0.94, -0.16, u);
+        rhX = lerp(-0.32, 0.14, u);
+        rhY = lerp(-0.60, 0.74, u);
+        rhZ = lerp(-0.48, 0.66, u);
 
-        lsX = lerp(-0.48, 0.56, u);
+        lsX = lerp(-0.50, 0.58, u);
         lsZ = lerp(0.34, 0.28, u);
-        leX = lerp(-0.72, -0.35, u);
-        cloakExtraPitch = 0.24 * Math.sin(u * Math.PI);
-        cloakExtraYaw = lerp(-0.28, 0.45, u);
+        leX = lerp(-0.72, -0.34, u);
+        cloakExtraPitch = 0.26 * Math.sin(u * Math.PI);
+        cloakExtraYaw = lerp(-0.30, 0.48, u);
       } else {
-        const u = smoothstep(0.65, 1.0, progress);
-        tPitch = lerp(0.30, 0.12, u);
-        tYaw = -pelvisYaw + lerp(0.88, 0.0, u);
-        tRoll = lerp(0.14, 0.0, u);
-        hYaw = lerp(-0.48, 0.0, u);
+        const u = smoothstep(0.54, 1.0, progress);
+        tPitch = lerp(0.32, 0.12, u);
+        tYaw = -pelvisYaw + lerp(0.92, 0.0, u);
+        tRoll = lerp(0.15, 0.0, u);
+        hYaw = lerp(-0.50, 0.0, u);
 
-        rsX = lerp(-1.18, -0.22, u);
-        rsY = lerp(1.05, -0.14, u);
+        rsX = lerp(-1.20, -0.22, u);
+        rsY = lerp(1.08, -0.14, u);
         rsZ = lerp(0.28, -0.18, u);
-        reX = lerp(-0.18, -0.38, u);
-        rhX = lerp(0.12, 0.16, u);
-        rhY = lerp(0.72, -0.22, u);
-        rhZ = lerp(0.65, 0.18, u);
+        reX = lerp(-0.16, -0.38, u);
+        rhX = lerp(0.14, 0.16, u);
+        rhY = lerp(0.74, -0.22, u);
+        rhZ = lerp(0.66, 0.18, u);
 
-        lsX = lerp(0.56, 0.08, u);
+        lsX = lerp(0.58, 0.08, u);
         lsZ = lerp(0.28, 0.14, u);
-        leX = lerp(-0.35, -0.24, u);
+        leX = lerp(-0.34, -0.24, u);
         cloakExtraYaw = lerp(0.45, 0.0, u);
       }
     } else if (state === 'parry') {

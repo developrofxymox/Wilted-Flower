@@ -514,6 +514,7 @@ export class LevelManager {
       overallLightColor: sunColor,
       ambientTintColor: skyFillColor,
       heightScale: this.theme.foliageHeightScale,
+      grassHeightScale: this.theme.id === 'act2_wheatfield' ? 1.55 : 1.0,
       swayAmp: this.theme.foliageSwayAmp,
       clearingCenter: { x: 0, y: 0 },
       clearingRadius: this.theme.clearingRadius,

@@ -1,8 +1,8 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { FrameContext, IRenderLayer } from '../core/types';
 import type { TerrainGrid } from '../core/TerrainGrid';
-import { createTreeWiltedModel } from './Nature';
-import { disposeModelTree, setCastShadow } from './modelUtils';
+import { buildGnarledBlightTreeGeometry } from './Nature';
 import { applyV2SurfacePatch, untrackV2Materials } from './ProceduralNormals';
 import { V2_RENDER_DEFAULTS, type V2RenderConfig } from './V2RenderConfig';
 
@@ -458,22 +458,58 @@ const SPIRE_FRAGMENT_SHADER = /* glsl */ `
   }
 `;
 
-function liftWiltedMaterials(tree: THREE.Group): void {
-  tree.traverse((node) => {
-    if (!(node instanceof THREE.Mesh)) return;
-    node.castShadow = true;
-    const mat = node.material;
-    if (mat instanceof THREE.MeshStandardMaterial && !node.userData.isEmissive) {
-      mat.color.offsetHSL(0, 0, 0.14);
-      mat.emissive = mat.color.clone().multiplyScalar(0.05);
-      applyV2SurfacePatch(mat, {
-        normalKind: 'bark',
-        normalScale: 1.95,
-        isCharacter: false,
-        isTreeCanopy: false,
-      });
-    }
+/**
+ * Create the dark charred-bark material (`#181c20`) for gnarled blight trees:
+ * uses `ProceduralNormals.ts` (`bark`), `vertexColors: true` for branch-fork crevice AO,
+ * faint silver grazing rim highlight, and a strict V2.2 highlight shoulder cap (`<= 0.65` luma)
+ * so blight trees read as sculptural dark-slate skeletons instead of solid white shapes.
+ */
+function createBlightDeadwoodMaterial(): THREE.MeshStandardMaterial {
+  const mat = new THREE.MeshStandardMaterial({
+    color: 0x181c20,
+    roughness: 0.90,
+    metalness: 0.04,
+    flatShading: true,
+    vertexColors: true,
   });
+  applyV2SurfacePatch(mat, {
+    normalKind: 'bark',
+    normalScale: 1.75,
+    isCharacter: false,
+    isTreeCanopy: false,
+  });
+
+  const prevCompile = mat.onBeforeCompile;
+  const prevKey = mat.customProgramCacheKey;
+  mat.customProgramCacheKey = () => `${prevKey.call(mat)}|v22-blight-deadwood-cap065`;
+  mat.onBeforeCompile = (shader, renderer) => {
+    prevCompile.call(mat, shader, renderer);
+    const blightSnippet = `
+      {
+        vec3 barkCol = max(outgoingLight, vec3(0.0));
+        // Subtle silver moonlight grazing rim along crooked branch silhouettes.
+        float blightNdotV = clamp(abs(dot(normalize(nonPerturbedNormal), geometryViewDir)), 0.0, 1.0);
+        float silverRim = pow(1.0 - blightNdotV, 2.35) * 0.16;
+        barkCol += vec3(0.68, 0.78, 0.88) * silverRim;
+        // Readable dark-slate shadow floor + strict highlight shoulder cap (<= 0.65 linear luma).
+        barkCol = max(barkCol, vec3(0.011, 0.013, 0.016));
+        barkCol = barkCol / (vec3(1.0) + barkCol * 0.68);
+        float barkLuma = dot(barkCol, vec3(0.299, 0.587, 0.114));
+        if (barkLuma > 0.65) {
+          barkCol *= 0.65 / max(barkLuma, 0.001);
+        }
+        outgoingLight = barkCol;
+      }
+    `;
+    if (shader.fragmentShader.includes('#include <opaque_fragment>')) {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <opaque_fragment>',
+        `${blightSnippet}\n#include <opaque_fragment>`,
+      );
+    }
+  };
+  mat.needsUpdate = true;
+  return mat;
 }
 
 /**
@@ -497,9 +533,11 @@ export class ForestLayer implements IRenderLayer {
   private readonly trunkMat: THREE.MeshStandardMaterial;
   private readonly skirtMat: THREE.MeshStandardMaterial;
   private readonly coreMat: THREE.MeshStandardMaterial;
+  private readonly blightMat: THREE.MeshStandardMaterial;
   private readonly canopyMaterial: THREE.ShaderMaterial;
 
-  private wiltedTrees: THREE.Group[] = [];
+  private blightMesh: THREE.Mesh | null = null;
+  private blightGeo: THREE.BufferGeometry | null = null;
   private trunkInstanced: THREE.InstancedMesh | null = null;
   private skirtInstanced: THREE.InstancedMesh | null = null;
   private coreInstanced: THREE.InstancedMesh | null = null;
@@ -552,6 +590,8 @@ export class ForestLayer implements IRenderLayer {
       metalness: 0.0,
       flatShading: true,
     });
+
+    this.blightMat = createBlightDeadwoodMaterial();
 
     const keyRad = (config.keyLightAngle * Math.PI) / 180;
     const keyDir = new THREE.Vector3(
@@ -627,13 +667,20 @@ export class ForestLayer implements IRenderLayer {
     this.trunkMat.dispose();
     this.skirtMat.dispose();
     this.coreMat.dispose();
+    this.blightMat.dispose();
     this.canopyMaterial.dispose();
     this.spireAtlas.dispose();
   }
 
   private disposeDynamicResources(): void {
-    for (const tree of this.wiltedTrees) disposeModelTree(tree);
-    this.wiltedTrees = [];
+    if (this.blightMesh) {
+      this.object3D.remove(this.blightMesh);
+      this.blightMesh = null;
+    }
+    if (this.blightGeo) {
+      this.blightGeo.dispose();
+      this.blightGeo = null;
+    }
     this.trunkInstanced?.dispose();
     this.trunkInstanced = null;
     this.skirtInstanced?.dispose();
@@ -693,19 +740,29 @@ export class ForestLayer implements IRenderLayer {
       outwardDirs.push(dirX / len, dirY / len, dirZ / len);
     };
 
+    const blightPieces: THREE.BufferGeometry[] = [];
+    const blightMat4 = new THREE.Matrix4();
+    const blightPos = new THREE.Vector3();
+    const blightQuat = new THREE.Quaternion();
+    const blightEuler = new THREE.Euler();
+    const blightScale = new THREE.Vector3();
+
     for (let tIdx = 0; tIdx < placements.length; tIdx++) {
       const p = placements[tIdx];
       const scale = p.scale ?? 1.0;
       const baseY = p.elevation ?? 0;
 
       if (p.kind === 'wilted') {
-        const wilted = createTreeWiltedModel();
-        wilted.position.set(p.worldX, baseY, -p.worldY);
-        wilted.scale.setScalar(scale);
-        setCastShadow(wilted, true);
-        liftWiltedMaterials(wilted);
-        this.object3D.add(wilted);
-        this.wiltedTrees.push(wilted);
+        const seed = Math.round(p.worldX * 73856093) ^ Math.round(p.worldY * 19349663) ^ (tIdx * 83492791);
+        const geo = buildGnarledBlightTreeGeometry(seed);
+        const yaw = ((Math.abs(seed) % 360) * Math.PI) / 180;
+        blightPos.set(p.worldX, baseY, -p.worldY);
+        blightEuler.set(0, yaw, 0);
+        blightQuat.setFromEuler(blightEuler);
+        blightScale.setScalar(scale);
+        blightMat4.compose(blightPos, blightQuat, blightScale);
+        geo.applyMatrix4(blightMat4);
+        blightPieces.push(geo);
 
         this.colliders.push({
           x: p.worldX,
@@ -847,6 +904,21 @@ export class ForestLayer implements IRenderLayer {
             );
           }
         }
+      }
+    }
+
+    // Merge all gnarled blight trees into a single batched worldRT mesh (1 draw call).
+    if (blightPieces.length > 0) {
+      const mergedBlight = mergeGeometries(blightPieces, false);
+      for (let i = 0; i < blightPieces.length; i++) blightPieces[i].dispose();
+      if (mergedBlight) {
+        mergedBlight.computeBoundingSphere();
+        this.blightGeo = mergedBlight;
+        const bMesh = new THREE.Mesh(mergedBlight, this.blightMat);
+        bMesh.castShadow = true;
+        bMesh.receiveShadow = true;
+        this.blightMesh = bMesh;
+        this.object3D.add(bMesh);
       }
     }
 

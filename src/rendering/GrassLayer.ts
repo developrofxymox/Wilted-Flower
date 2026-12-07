@@ -29,6 +29,8 @@ export interface GrassOptions {
   flowerColor?: THREE.Color;
   flowerAccentColor?: THREE.Color;
   heightScale?: number;
+  /** Per-level stalk height multiplier (1.0 on Level 1, 1.55 on Level 2 wheatfield). */
+  grassHeightScale?: number;
   swayAmp?: number;
   clearingCenter?: { x: number; y: number };
   clearingRadius?: number;
@@ -261,6 +263,7 @@ const GRASS_VERTEX_SHADER = /* glsl */ `
   uniform vec4 uDarkSpots[${MAX_DARK_SPOTS}];
   uniform float uDarkCount;
   uniform float uHeightScale;
+  uniform float uGrassHeightScale;
   uniform float uSwayAmp;
   uniform vec2 uClearingCenter;
   uniform float uClearingRadius;
@@ -395,15 +398,16 @@ const GRASS_VERTEX_SHADER = /* glsl */ `
     // Camera-aligned root-pivoted lean rotation + cohesive blob tip shear.
     float packWidth = mix(0.95, 1.12, clamp((uGrassPacking - 0.5) / 3.0, 0.0, 1.0));
     float fineScale = (aScale * packWidth) / max(0.5, uGrassFineness);
-    float wheatWidthBoost = mix(1.0, 1.14, clamp(uHeightScale - 1.0, 0.0, 1.0));
+    float totalHeightScale = uHeightScale * uGrassHeightScale;
+    float wheatWidthBoost = mix(1.0, 1.20, clamp((totalHeightScale - 1.0) * 0.65, 0.0, 1.0));
     float scaleX = fineScale * aSizeVar.x * wheatWidthBoost * visibleScale;
-    float scaleY = fineScale * aSizeVar.y * uHeightScale * pathHeightMul * visibleScale;
+    float scaleY = fineScale * aSizeVar.y * totalHeightScale * pathHeightMul * visibleScale;
 
     float ca = cos(rotAngle);
     float sa = sin(rotAngle);
     float lx = position.x * scaleX;
     float ly = position.y * scaleY;
-    float tipSway = blobTilt * 0.075 * (uv.y * uv.y) * scaleY;
+    float tipSway = blobTilt * 0.085 * (uv.y * uv.y) * scaleY;
     float rx = lx * ca + ly * sa + tipSway;
     float ry = -lx * sa + ly * ca;
 
@@ -477,12 +481,14 @@ const GRASS_FRAGMENT_SHADER = /* glsl */ `
     float a = texture2D(uGlyphTex, atlasUv).a;
     if (a < 0.44) discard;
 
-    // Combine real directional shadow map (trees, canopies, buildings, pillars) with soft dark spots,
-    // keeping localShadowLift active near the player while big shadows stay clearly readable.
+    // Combine real directional shadow map (trees, canopies, buildings, pillars) with soft dark spots.
+    // Keep directional cast shadows authoritative right up to the player's feet: cap localShadowLift
+    // on shadowed grass to a subtle floor (<= 0.08) and mask playerAura brightening by shadowFactor.
     float dirShadow = sampleDirectionalShadow(vWorldPos);
-    float combinedShadow = min(vSpotShadow, dirShadow);
-    float liftedShadow = mix(combinedShadow, 1.0, vPlayerAura * uLocalShadowLift * 0.82);
-    float shadowMult = mix(0.24, 1.0, liftedShadow);
+    float shadowFactor = min(vSpotShadow, dirShadow);
+    float shadowLiftCap = min(uLocalShadowLift, 0.08) * vPlayerAura;
+    float effectiveShadow = min(1.0, shadowFactor + (1.0 - shadowFactor) * shadowLiftCap);
+    float shadowMult = mix(0.24, 1.0, effectiveShadow);
 
     // Inverted vertical gradient (brighter base -> darker tip on Level 1; golden wheat on Level 2).
     float vBladeY = clamp(vUv.y, 0.0, 1.0);
@@ -492,7 +498,11 @@ const GRASS_FRAGMENT_SHADER = /* glsl */ `
     vec3 bladeCol = mix(baseCol, tipCol, vBladeY) * vGlyphVar;
 
     vec3 ink = bladeCol * shadowMult;
-    ink += uOverallLightColor * (vGustSheen * 0.16 * liftedShadow + vPlayerAura * uPlayerAuraIntensity * 0.12);
+    float auraShadowMask = mix(0.30, 1.0, shadowFactor);
+    ink += uOverallLightColor * (
+      vGustSheen * 0.16 * effectiveShadow +
+      vPlayerAura * uPlayerAuraIntensity * 0.12 * auraShadowMask
+    );
     gl_FragColor = vec4(ink, 1.0);
   }
 `;
@@ -507,6 +517,7 @@ const FLOWER_VERTEX_SHADER = /* glsl */ `
   uniform float uWindSpeed;
   uniform float uGrassFineness;
   uniform float uHeightScale;
+  uniform float uGrassHeightScale;
   uniform float uSwayAmp;
   uniform vec2 uPlayerPos;
   uniform float uRing;
@@ -605,10 +616,11 @@ const FLOWER_VERTEX_SHADER = /* glsl */ `
     vPlayerAura = pAura * pAura;
 
     float sc = (1.0 / max(0.6, uGrassFineness)) * visibleScale;
+    float flowerHeightScale = uHeightScale * uGrassHeightScale;
     vec3 camRight = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
     vec3 camUp    = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
-    vec3 anchor = vec3(wrapped.x, groundH + 0.03 * uHeightScale, -wrapped.y);
-    vec3 wp = anchor + camRight * (position.x * sc + sway) + camUp * (position.y * sc * mix(1.0, uHeightScale, 0.55));
+    vec3 anchor = vec3(wrapped.x, groundH + 0.04 * flowerHeightScale, -wrapped.y);
+    vec3 wp = anchor + camRight * (position.x * sc + sway) + camUp * (position.y * sc * mix(1.0, flowerHeightScale, 0.58));
     vWorldPos = wp;
     gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);
   }
@@ -661,8 +673,9 @@ const FLOWER_FRAGMENT_SHADER = /* glsl */ `
     if (a < 0.46) discard;
 
     float dirShadow = sampleDirectionalShadow(vWorldPos);
-    float liftedShadow = mix(dirShadow, 1.0, vPlayerAura * uLocalShadowLift * 0.82);
-    float shadowMult = mix(0.24, 1.0, liftedShadow);
+    float shadowLiftCap = min(uLocalShadowLift, 0.08) * vPlayerAura;
+    float effectiveShadow = min(1.0, dirShadow + (1.0 - dirShadow) * shadowLiftCap);
+    float shadowMult = mix(0.24, 1.0, effectiveShadow);
     gl_FragColor = vec4(vCol * shadowMult, 1.0);
   }
 `;
@@ -796,6 +809,7 @@ export class GrassLayer implements IRenderLayer {
           value: options.ambientTintColor?.clone() ?? new THREE.Color(cfg.ambientTintColor),
         },
         uHeightScale: { value: options.heightScale ?? 1.0 },
+        uGrassHeightScale: { value: options.grassHeightScale ?? 1.0 },
         uSwayAmp: { value: options.swayAmp ?? 1.0 },
         uClearingCenter: {
           value: new THREE.Vector2(options.clearingCenter?.x ?? 0, options.clearingCenter?.y ?? 0),
@@ -887,6 +901,7 @@ export class GrassLayer implements IRenderLayer {
         uWindSpeed: { value: cfg.windSpeed },
         uGrassFineness: { value: cfg.grassFineness },
         uHeightScale: { value: options.heightScale ?? 1.0 },
+        uGrassHeightScale: { value: options.grassHeightScale ?? 1.0 },
         uSwayAmp: { value: options.swayAmp ?? 1.0 },
         uPlayerPos: { value: new THREE.Vector2(0, 0) },
         uRing: { value: areaSize },

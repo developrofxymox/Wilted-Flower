@@ -495,6 +495,7 @@ export class InventoryModal {
       this.renderV2Slider('glyphSmoothing', 'Glyph Smoothing', v2.glyphSmoothing, 0, 1, 0.05, v2.glyphSmoothing.toFixed(2)),
       this.renderV2Slider('blackBloomStrength', 'Black Bloom', v2.blackBloomStrength, 0, 2.5, 0.02, v2.blackBloomStrength.toFixed(2)),
       this.renderV2Slider('whiteBloomStrength', 'White Bloom', v2.whiteBloomStrength, 0, 2.5, 0.02, v2.whiteBloomStrength.toFixed(2)),
+      this.renderV2Slider('proximityDecay', 'Proximity Detail Decay', v2.proximityDecay, 0.02, 0.60, 0.01, v2.proximityDecay.toFixed(2)),
       this.renderV2Slider('fogOpacity', 'Fog Opacity', v2.fogOpacity, 0, 1, 0.02, v2.fogOpacity.toFixed(2)),
       this.renderV2Slider('waterDensity', 'Water Density', v2.waterDensity, 1.0, 3.0, 0.25, `${v2.waterDensity.toFixed(2)}x`),
     ].join('');

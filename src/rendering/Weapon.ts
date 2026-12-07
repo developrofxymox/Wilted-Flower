@@ -3,8 +3,17 @@ import { createMoonlitOdachiModel } from './ArticulatedRig';
 import { createLanternBladeModel, type WeaponAssetId } from './Weapons';
 import { disposeModelTree, setCastShadow } from './modelUtils';
 
-const SWING_DURATION = 0.22;
+/** Crisp 3-phase slash cadence: windup -> active sweep -> recovery. */
+export const SLASH_WINDUP = 0.08;
+export const SLASH_ACTIVE = 0.11;
+export const SLASH_RECOVERY = 0.16;
+export const SLASH_TOTAL_DURATION = SLASH_WINDUP + SLASH_ACTIVE + SLASH_RECOVERY;
+/** Dash-cancel & parry-cancel open halfway through attack recovery (>= 50% recovery). */
+export const SLASH_CANCEL_TIME = SLASH_WINDUP + SLASH_ACTIVE + SLASH_RECOVERY * 0.5;
+/** Combo chain window after a swing ends before resetting back to strike 0. */
+const COMBO_RESET_WINDOW = 0.65;
 const PARRY_VISUAL_DURATION = 0.24;
+const PARRY_SUCCESS_FLASH_DURATION = 0.10;
 
 interface SwordMatRef {
   mat: THREE.MeshStandardMaterial;
@@ -13,9 +22,9 @@ interface SwordMatRef {
 }
 
 /**
- * Live 3D sword attached to the player's right-hand pivot. The combat contract
- * (`isSwinging`, `swingId`, `aimAngle`, `reach`, `arcHalfAngle`) is unchanged so
- * `EnemyManager.resolveSwordHits` keeps working without touching gameplay math.
+ * Live 3D sword attached to the player's right-hand pivot. Drives the tightened
+ * 3-phase slash rhythm (windup / active / recovery), 50%-recovery cancel window,
+ * forward micro-lunge pulse, and blade glint feedback with zero per-frame allocations.
  */
 export class Weapon {
   /** How far the blade reaches from the traveler's centre, in world units. */
@@ -31,8 +40,13 @@ export class Weapon {
   private swinging = false;
   private swingT = 0;
   private swingCount = 0;
+  private comboStep = 0;
+  private comboResetTimer = 0;
+  private activeLungeQueued = false;
+  private lungeTriggeredThisSwing = false;
   private parrying = false;
   private parryT = 0;
+  private parrySuccessFlashTimer = 0;
   private swordMatRefs: SwordMatRef[] = [];
 
   constructor(handPivot: THREE.Group) {
@@ -60,6 +74,14 @@ export class Weapon {
     });
   }
 
+  private restoreBladeEmissive(): void {
+    for (let i = 0; i < this.swordMatRefs.length; i++) {
+      const ref = this.swordMatRefs[i];
+      ref.mat.emissive.copy(ref.baseEmissive);
+      ref.mat.emissiveIntensity = ref.baseIntensity;
+    }
+  }
+
   public update(
     dt: number,
     aimX: number,
@@ -76,36 +98,105 @@ export class Weapon {
       this.angle = Math.atan2(dirX, dirY);
     }
 
+    if (this.parrySuccessFlashTimer > 0) {
+      this.parrySuccessFlashTimer = Math.max(0, this.parrySuccessFlashTimer - dt);
+    }
+
+    if (!this.swinging && this.comboResetTimer > 0) {
+      this.comboResetTimer = Math.max(0, this.comboResetTimer - dt);
+      if (this.comboResetTimer <= 0) {
+        this.comboStep = 0;
+      }
+    }
+
     if (this.parrying) {
       this.parryT += dt;
       const p = Math.min(1, this.parryT / PARRY_VISUAL_DURATION);
-      // ArticulatedRig drives the full diagonal chest guard; keep a subtle wrist snap + white glint.
+      // ArticulatedRig drives the full diagonal chest guard; keep a subtle wrist snap + blade glint.
       this.handPivot.rotation.y = Math.sin(p * Math.PI) * 0.22;
       const glint = p < 0.35 ? 1 - p / 0.35 : 0;
-      for (const ref of this.swordMatRefs) {
-        ref.mat.emissive.setRGB(1, 1, 1);
-        ref.mat.emissiveIntensity = glint * 3.2;
+      const successBoost =
+        this.parrySuccessFlashTimer > 0
+          ? (this.parrySuccessFlashTimer / PARRY_SUCCESS_FLASH_DURATION) * 1.15
+          : 0;
+      const intensity = Math.min(1.5, glint * 1.15 + successBoost);
+      for (let i = 0; i < this.swordMatRefs.length; i++) {
+        const ref = this.swordMatRefs[i];
+        ref.mat.emissive.setRGB(1.0, 0.94, 0.78);
+        ref.mat.emissiveIntensity = ref.baseIntensity + intensity;
       }
       if (p >= 1) {
         this.parrying = false;
         this.handPivot.rotation.y = 0;
-        for (const ref of this.swordMatRefs) {
-          ref.mat.emissive.copy(ref.baseEmissive);
-          ref.mat.emissiveIntensity = ref.baseIntensity;
+        if (this.parrySuccessFlashTimer <= 0) {
+          this.restoreBladeEmissive();
         }
       }
     } else if (this.swinging) {
+      const prevT = this.swingT;
       this.swingT += dt;
-      const p = Math.min(1, this.swingT / SWING_DURATION);
-      // Subtle complementary wrist flick layered on top of ArticulatedRig's full-body slash arc.
-      const wrist = p < 0.25 ? -0.28 * (p / 0.25) : -0.28 + 0.68 * Math.min(1, (p - 0.25) / 0.45);
+
+      // Queue the crisp forward micro-lunge on the exact frame the active sweep opens.
+      if (!this.lungeTriggeredThisSwing && prevT < SLASH_WINDUP && this.swingT >= SLASH_WINDUP) {
+        this.lungeTriggeredThisSwing = true;
+        this.activeLungeQueued = true;
+      }
+
+      const windFrac = SLASH_WINDUP / SLASH_TOTAL_DURATION;
+      const activeEndFrac = (SLASH_WINDUP + SLASH_ACTIVE) / SLASH_TOTAL_DURATION;
+      const p = Math.min(1, this.swingT / SLASH_TOTAL_DURATION);
+      // Complementary wrist flick synced to windup / active sweep / recovery.
+      let wrist: number;
+      if (p < windFrac) {
+        wrist = -0.32 * (p / windFrac);
+      } else if (p < activeEndFrac) {
+        const a = (p - windFrac) / (activeEndFrac - windFrac);
+        wrist = -0.32 + 0.78 * a;
+      } else {
+        const r = (p - activeEndFrac) / (1 - activeEndFrac);
+        wrist = 0.46 * (1 - r);
+      }
       this.handPivot.rotation.y = wrist;
-      if (p >= 1) {
+
+      // Subtle silver blade edge flash during the active sweep (clamped to avoid bloom fireflies).
+      if (this.parrySuccessFlashTimer > 0) {
+        const f = this.parrySuccessFlashTimer / PARRY_SUCCESS_FLASH_DURATION;
+        for (let i = 0; i < this.swordMatRefs.length; i++) {
+          const ref = this.swordMatRefs[i];
+          ref.mat.emissive.setRGB(1.0, 0.94, 0.78);
+          ref.mat.emissiveIntensity = ref.baseIntensity + f * 1.15;
+        }
+      } else if (p >= windFrac && p <= activeEndFrac) {
+        const streak = Math.sin(((p - windFrac) / (activeEndFrac - windFrac)) * Math.PI);
+        const boost = this.isHeavyFinisher ? 0.72 : 0.45;
+        for (let i = 0; i < this.swordMatRefs.length; i++) {
+          const ref = this.swordMatRefs[i];
+          ref.mat.emissive.setRGB(0.88, 0.94, 1.0);
+          ref.mat.emissiveIntensity = ref.baseIntensity + streak * boost;
+        }
+      } else {
+        this.restoreBladeEmissive();
+      }
+
+      if (this.swingT >= SLASH_TOTAL_DURATION) {
         this.swinging = false;
+        this.swingT = 0;
         this.handPivot.rotation.y = 0;
+        this.comboResetTimer = COMBO_RESET_WINDOW;
+        this.restoreBladeEmissive();
       }
     } else {
       this.handPivot.rotation.y = 0;
+      if (this.parrySuccessFlashTimer > 0) {
+        const f = this.parrySuccessFlashTimer / PARRY_SUCCESS_FLASH_DURATION;
+        for (let i = 0; i < this.swordMatRefs.length; i++) {
+          const ref = this.swordMatRefs[i];
+          ref.mat.emissive.setRGB(1.0, 0.94, 0.78);
+          ref.mat.emissiveIntensity = ref.baseIntensity + f * 1.15;
+        }
+      } else {
+        this.restoreBladeEmissive();
+      }
     }
   }
 
@@ -132,12 +223,27 @@ export class Weapon {
   /** Recolour hook kept for API compatibility (tints are baked into the models). */
   public setTint(_r: number, _g: number, _b: number): void {}
 
-  public swing(): void {
-    if (!this.swinging) {
-      this.swinging = true;
-      this.swingT = 0;
-      this.swingCount += 1;
-    }
+  public swing(): boolean {
+    if (this.swinging) return false;
+    this.swinging = true;
+    this.swingT = 0;
+    this.swingCount += 1;
+    this.comboStep = (this.comboStep % 3) + 1;
+    this.comboResetTimer = COMBO_RESET_WINDOW;
+    this.lungeTriggeredThisSwing = false;
+    this.activeLungeQueued = false;
+    return true;
+  }
+
+  /** Immediately cancel an in-flight swing (used for dash-cancel & parry-cancel). */
+  public cancelSwing(): void {
+    if (!this.swinging) return;
+    this.swinging = false;
+    this.swingT = 0;
+    this.lungeTriggeredThisSwing = false;
+    this.activeLungeQueued = false;
+    this.handPivot.rotation.y = 0;
+    this.restoreBladeEmissive();
   }
 
   /** Begin the brief horizontal guard sweep + blade glint. */
@@ -146,14 +252,67 @@ export class Weapon {
     this.parryT = 0;
   }
 
-  /** True while a swing is in flight. */
+  /** Immediately cancel the parry visual pose (e.g. dash-cancel or riposte slash). */
+  public cancelParry(): void {
+    if (!this.parrying) return;
+    this.parrying = false;
+    this.parryT = 0;
+    this.handPivot.rotation.y = 0;
+    if (this.parrySuccessFlashTimer <= 0) {
+      this.restoreBladeEmissive();
+    }
+  }
+
+  /** Crisp silver-amber clash flash on the blade when a parry connects. */
+  public triggerParrySuccessFlash(): void {
+    this.parrySuccessFlashTimer = PARRY_SUCCESS_FLASH_DURATION;
+  }
+
+  /** Reset transient swing/parry state on level reload or respawn. */
+  public resetState(): void {
+    this.swinging = false;
+    this.swingT = 0;
+    this.comboStep = 0;
+    this.comboResetTimer = 0;
+    this.lungeTriggeredThisSwing = false;
+    this.activeLungeQueued = false;
+    this.parrying = false;
+    this.parryT = 0;
+    this.parrySuccessFlashTimer = 0;
+    this.handPivot.rotation.y = 0;
+    this.restoreBladeEmissive();
+  }
+
+  /** Consume the one-shot micro-lunge impulse fired when the active sweep begins. */
+  public consumeActiveLunge(): boolean {
+    if (!this.activeLungeQueued) return false;
+    this.activeLungeQueued = false;
+    return true;
+  }
+
+  /** True while any phase of a swing (windup / active / recovery) is playing. */
   public get isSwinging(): boolean {
     return this.swinging;
   }
 
-  /** Normalized 0..1 progress through the active slash (0 when idle). */
+  /** True strictly during the `0.11s` active damage sweep window. */
+  public get isAttackActive(): boolean {
+    return this.swinging && this.swingT >= SLASH_WINDUP && this.swingT <= SLASH_WINDUP + SLASH_ACTIVE;
+  }
+
+  /** True when idle OR at/past 50% of attack recovery (dash-cancel & parry-cancel window). */
+  public get canCancelAttack(): boolean {
+    return !this.swinging || this.swingT >= SLASH_CANCEL_TIME;
+  }
+
+  /** True on the 3rd strike of a combo chain (triggers heavy hit-stop & stronger punch). */
+  public get isHeavyFinisher(): boolean {
+    return this.comboStep === 3;
+  }
+
+  /** Normalized 0..1 progress through the full slash (0 when idle). */
   public get swingProgress(): number {
-    return this.swinging ? Math.min(1, this.swingT / SWING_DURATION) : 0;
+    return this.swinging ? Math.min(1, this.swingT / SLASH_TOTAL_DURATION) : 0;
   }
 
   /** Normalized 0..1 progress through the active parry visual guard (0 when idle). */

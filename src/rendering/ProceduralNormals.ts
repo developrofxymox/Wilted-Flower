@@ -15,6 +15,7 @@ export interface V2SurfaceUniforms {
   uPlayerViewPos: { value: THREE.Vector3 };
   uPlayerAuraRadius: { value: number };
   uPlayerAuraIntensity: { value: number };
+  uProximityDecay: { value: number };
   uLocalShadowLift: { value: number };
   uOuterEdgeDarkening: { value: number };
   uNormalBumpStrength: { value: number };
@@ -45,6 +46,7 @@ export const V2_SURFACE_UNIFORMS: V2SurfaceUniforms = {
   uPlayerViewPos: { value: new THREE.Vector3(0, 0, -10) },
   uPlayerAuraRadius: { value: V2_RENDER_DEFAULTS.playerAuraRadius },
   uPlayerAuraIntensity: { value: V2_RENDER_DEFAULTS.playerAuraIntensity },
+  uProximityDecay: { value: V2_RENDER_DEFAULTS.proximityDecay },
   uLocalShadowLift: { value: V2_RENDER_DEFAULTS.localShadowLift },
   uOuterEdgeDarkening: { value: V2_RENDER_DEFAULTS.outerEdgeDarkening },
   uNormalBumpStrength: { value: V2_RENDER_DEFAULTS.normalBumpStrength },
@@ -267,6 +269,7 @@ export function untrackV2Materials(object: THREE.Object3D): void {
 export function syncV2SurfaceConfig(config: Readonly<V2RenderConfig>): void {
   V2_SURFACE_UNIFORMS.uPlayerAuraRadius.value = config.playerAuraRadius;
   V2_SURFACE_UNIFORMS.uPlayerAuraIntensity.value = config.playerAuraIntensity;
+  V2_SURFACE_UNIFORMS.uProximityDecay.value = config.proximityDecay;
   V2_SURFACE_UNIFORMS.uLocalShadowLift.value = config.localShadowLift;
   V2_SURFACE_UNIFORMS.uOuterEdgeDarkening.value = config.outerEdgeDarkening;
   V2_SURFACE_UNIFORMS.uNormalBumpStrength.value = config.normalBumpStrength;
@@ -346,6 +349,7 @@ export function applyV2SurfacePatch(
     shader.uniforms.uPlayerViewPos = V2_SURFACE_UNIFORMS.uPlayerViewPos;
     shader.uniforms.uPlayerAuraRadius = V2_SURFACE_UNIFORMS.uPlayerAuraRadius;
     shader.uniforms.uPlayerAuraIntensity = V2_SURFACE_UNIFORMS.uPlayerAuraIntensity;
+    shader.uniforms.uProximityDecay = V2_SURFACE_UNIFORMS.uProximityDecay;
     shader.uniforms.uLocalShadowLift = V2_SURFACE_UNIFORMS.uLocalShadowLift;
     shader.uniforms.uOuterEdgeDarkening = V2_SURFACE_UNIFORMS.uOuterEdgeDarkening;
     shader.uniforms.uSilverTreeContour = V2_SURFACE_UNIFORMS.uSilverTreeContour;
@@ -378,6 +382,7 @@ export function applyV2SurfacePatch(
       uniform vec3 uPlayerViewPos;
       uniform float uPlayerAuraRadius;
       uniform float uPlayerAuraIntensity;
+      uniform float uProximityDecay;
       uniform float uLocalShadowLift;
       uniform float uOuterEdgeDarkening;
       uniform float uSilverTreeContour;
@@ -413,11 +418,12 @@ export function applyV2SurfacePatch(
           * (uAmbientTintColor * 0.62 + vec3(0.055, 0.072, 0.095))
           * (0.48 + 0.52 * normalUp);
 
-        // Decoupled Player Local Aura (castShadow = false): lifts small shadow pockets near the player.
+        // Exponential Player-Proximity Masonry/Detail Reveal relative to uPlayerPos:
+        // Lower uProximityDecay lets brick & ruin relief stay visible further across the screen;
+        // higher values tighten the lantern-like detail reveal right around the player.
         vec3 toPlayerW = (uPlayerPos + vec3(0.0, 1.0, 0.0)) - vV22WorldPos;
-        float distP = length(toPlayerW);
-        float atten = 1.0 - smoothstep(0.35, max(1.2, uPlayerAuraRadius), distP);
-        atten *= atten;
+        float distToPlayer = length(toPlayerW);
+        float proxReveal = exp(-distToPlayer * max(0.01, uProximityDecay));
 
         vec3 pDiffV = uPlayerViewPos + vViewPosition;
         vec3 pDirView = pDiffV / max(length(pDiffV), 0.0001);
@@ -427,10 +433,13 @@ export function applyV2SurfacePatch(
         float pSpec = pow(max(dot(normalize(normal), halfVec), 0.0), 18.0);
 
         vec3 auraTint = mix(vec3(1.0), uOverallLightColor, 0.65);
-        vec3 localLight = diffuseColor.rgb * auraTint * (pNdotL * uPlayerAuraIntensity * 0.90 + uLocalShadowLift * 0.34) * atten;
-        localLight += auraTint * pSpec * uPlayerAuraIntensity * 0.40 * atten;
+        vec3 localLight = diffuseColor.rgb * auraTint * (pNdotL * uPlayerAuraIntensity * 0.58 + uLocalShadowLift * 0.24) * proxReveal;
+        localLight += auraTint * pSpec * uPlayerAuraIntensity * 0.28 * proxReveal;
 
-        outgoingLight = (outgoingLight + backBounce + localLight) * edgeMask;
+        // Modulate distant normal-mapped relief contrast smoothly with proxReveal so brick detail
+        // emerges crisply in the exponential lantern falloff without flattening close surfaces.
+        float detailContrast = mix(0.74, 1.12, proxReveal);
+        outgoingLight = (outgoingLight * detailContrast + backBounce + localLight) * edgeMask;
 
         // Typographic silver-moonlight contour rim for pine & oak canopies.
         if (uIsTreeCanopy > 0.5) {
