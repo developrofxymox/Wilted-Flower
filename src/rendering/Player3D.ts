@@ -368,12 +368,12 @@ export class Player3D {
     hudVisible = true,
   ): void {
     if (!hudVisible) return;
-    // Adaptive throttle (~8 Hz when rotating, ~4 Hz idle breathing) so synchronous
-    // GPU readback (`readRenderTargetPixels`) never causes periodic frame-pacing shudder.
+    // Steady 4 Hz throttle (~0.25s) so synchronous GPU readback (`readRenderTargetPixels`)
+    // never stalls the WebGL/ANGLE command queue during rapid combat turning.
     const turned =
       Number.isNaN(this.lastPortraitFacing) ||
-      Math.abs(this.facingAngle - this.lastPortraitFacing) > 0.03;
-    const minInterval = turned ? 0.125 : 0.25;
+      Math.abs(this.facingAngle - this.lastPortraitFacing) > 0.08;
+    const minInterval = turned ? 0.25 : 0.45;
     if (elapsed - this.lastPortraitTime < minInterval) return;
     this.lastPortraitTime = elapsed;
     this.lastPortraitFacing = this.facingAngle;

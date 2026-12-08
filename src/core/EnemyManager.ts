@@ -13,6 +13,7 @@ export type EnemyState =
   | 'telegraph'
   | 'attack'
   | 'backstep'
+  | 'blink_out'
   | 'recover'
   | 'pre_fight'
   | 'phase_transition';
@@ -49,6 +50,8 @@ export interface Enemy {
   comboStep?: number;
   /** Cast counter for ash_caster (alternates occasional crimson bolts on Level 4). */
   castCount?: number;
+  /** Per-mage blink-teleport cooldown (max 1 blink every 5.0s for ash_caster). */
+  teleportCooldown?: number;
   /** Duration of the active telegraph windup (drives smooth ArticulatedRig windup progress). */
   telegraphDuration?: number;
   /** Duration of the active attack window (drives smooth ArticulatedRig swing progress). */
@@ -270,6 +273,23 @@ export class EnemyManager implements HazardEnemyBridge {
       onOpeningLine: (speaker, line) => {
         this.engine.showBossDialogue(speaker, line);
       },
+      onStandoffLine: (speaker, line) => {
+        this.engine.showBossDialogue(speaker, line, 0);
+      },
+      onStandoffEnd: () => {
+        this.engine.hideBossDialogue();
+      },
+      onStandoffReadyBeat: (bx, bz) => {
+        this.spawnShockwave(bx, bz, 0.96, 0.90, 0.68);
+        this.engine.playClang();
+      },
+      onStandoffCombatStart: (boss) => {
+        if (boss.assetId === 'the_ronin') {
+          boss.roninPhase = 1;
+          boss.roninGlow = 0.35;
+          this.engine.showToast('The Ronin accepts your challenge.');
+        }
+      },
       onPhaseShiftPulse: (bx, bz, speaker, line) => {
         this.spawnShockwave(bx, bz, 1.0, 0.72, 0.35);
         const dx = this.engine.playerPos.x - bx;
@@ -386,8 +406,26 @@ export class EnemyManager implements HazardEnemyBridge {
   public notifyPlayerFlask(): void {
     const boss = this.getBoss();
     if (!boss || !boss.bossController) return;
-    if (boss.assetId === 'the_ronin' && boss.roninPhase === 0) return;
+    if (boss.bossController.isInStandoff) return;
     boss.bossController.notifyPlayerFlask();
+  }
+
+  /** True while the level's boss is displaying its 2-line pre-fight standoff dialogue. */
+  public isBossInStandoffDialogue(): boolean {
+    const boss = this.getBoss();
+    return boss?.bossController?.isInStandoffDialogue === true;
+  }
+
+  /** Advance the boss's 2-line pre-fight standoff dialogue (triggered by E or Space). */
+  public advanceBossStandoffDialogue(): boolean {
+    const boss = this.getBoss();
+    if (!boss || !boss.bossController || !boss.bossController.isInStandoffDialogue) {
+      return false;
+    }
+    this.bossCtxScratch.playerX = this.engine.playerPos.x;
+    this.bossCtxScratch.playerZ = this.engine.playerPos.y;
+    this.bossCtxScratch.foundRoninShrine = this.engine.hasFoundRoninShrine();
+    return boss.bossController.advanceStandoffDialogue(boss, this.bossCtxScratch);
   }
 
   /** True while any enemy in the given quest group is still alive. */
@@ -554,6 +592,7 @@ export class EnemyManager implements HazardEnemyBridge {
       strikeRange: this.meleeStrikeRange(assetId),
       comboStep: 0,
       castCount: 0,
+      teleportCooldown: 0,
       telegraphDuration: archetype.telegraphTime,
       attackDuration: LUNGE_DURATION,
       bossController,
@@ -622,34 +661,33 @@ export class EnemyManager implements HazardEnemyBridge {
 
       const dx = px - enemy.x;
       const dy = py - enemy.y;
-      const dist = Math.hypot(dx, dy) || 1e-5;
-      const nx = dx / dist;
-      const ny = dy / dist;
+      const rawDist = Math.hypot(dx, dy);
+      const dist = Number.isFinite(rawDist) ? rawDist : 0;
+      const nx = rawDist > 0.0001 ? dx / rawDist : 0;
+      const ny = rawDist > 0.0001 ? dy / rawDist : 1;
 
       if (enemy.bossController) {
-        if (enemy.assetId === 'the_ronin' && enemy.roninPhase === 0) {
-          // Preserve The Ronin's peaceful pre-fight standoff until spoken to.
-          enemy.vx = 0;
-          enemy.vy = 0;
-          enemy.roninGlow = 0;
-        } else {
-          if (enemy.assetId === 'the_ronin' && (enemy.roninHitsTimer ?? 0) > 0) {
-            enemy.roninHitsTimer = Math.max(0, (enemy.roninHitsTimer ?? 0) - dt);
-            if (enemy.roninHitsTimer === 0) enemy.roninHits = 0;
-          }
-          this.bossCtxScratch.playerX = px;
-          this.bossCtxScratch.playerZ = py;
-          this.bossCtxScratch.foundRoninShrine = this.engine.hasFoundRoninShrine();
-          const baseSpeed = enemy.speedOverride ?? enemy.bossController.def.baseSpeed;
-          const aggro = enemy.bossController.def.aggroRange;
-          enemy.bossController.update(dt, enemy, baseSpeed, aggro, this.bossCtxScratch);
-          if (enemy.assetId === 'the_ronin') {
+        if (enemy.assetId === 'the_ronin' && (enemy.roninHitsTimer ?? 0) > 0) {
+          enemy.roninHitsTimer = Math.max(0, (enemy.roninHitsTimer ?? 0) - dt);
+          if (enemy.roninHitsTimer === 0) enemy.roninHits = 0;
+        }
+        this.bossCtxScratch.playerX = px;
+        this.bossCtxScratch.playerZ = py;
+        this.bossCtxScratch.foundRoninShrine = this.engine.hasFoundRoninShrine();
+        const baseSpeed = enemy.speedOverride ?? enemy.bossController.def.baseSpeed;
+        const aggro = enemy.bossController.def.aggroRange;
+        enemy.bossController.update(dt, enemy, baseSpeed, aggro, this.bossCtxScratch);
+        if (enemy.assetId === 'the_ronin') {
+          if (enemy.bossController.isInStandoff) {
+            enemy.roninPhase = 0;
+            enemy.roninGlow = 0;
+          } else {
             enemy.roninPhase = enemy.bossController.currentPhaseIndex + 1;
             enemy.roninGlow = enemy.bossController.currentPhaseIndex >= 1 ? 1.0 : 0.35;
-            if (enemy.bossController.isStaggered) {
-              enemy.roninHits = 0;
-              enemy.roninHitsTimer = 0;
-            }
+          }
+          if (enemy.bossController.isStaggered) {
+            enemy.roninHits = 0;
+            enemy.roninHitsTimer = 0;
           }
         }
       } else if (enemy.staggerTimer > 0) {
@@ -696,7 +734,7 @@ export class EnemyManager implements HazardEnemyBridge {
         enemy.kby = 0;
       }
 
-      // Melee contact: only an active lunge bites (never while stunned/staggered/backstepping).
+      // Melee contact: only an active lunge bites (boss melee fires strictly at swing zenith 0.35..0.65).
       const bossHitSpent = enemy.bossController ? enemy.bossController.isMoveHitConsumed : false;
       if (
         archetype.kind === 'melee' &&
@@ -711,12 +749,17 @@ export class EnemyManager implements HazardEnemyBridge {
           const moveParryable = enemy.bossController
             ? enemy.bossController.isCurrentMoveParryable
             : true;
-          if (moveParryable && this.engine.isParryActive()) {
+          const parryAccepted = enemy.bossController
+            ? this.engine.isParryActive(true)
+            : this.engine.isParryActive(false);
+          if (moveParryable && parryAccepted) {
             this.engine.onParrySuccess();
             const rdx = px - enemy.x;
             const rdy = py - enemy.y;
-            const rd = Math.hypot(rdx, rdy) || 1;
-            this.engine.onMeleeParry(rdx / rd, rdy / rd);
+            const rd = Math.hypot(rdx, rdy);
+            const rnx = rd > 0.0001 ? rdx / rd : 0;
+            const rny = rd > 0.0001 ? rdy / rd : 1;
+            this.engine.onMeleeParry(rnx, rny);
             this.spawnClashSpark(px, py, enemy.x, enemy.y);
             if (enemy.bossController) {
               this.bossCtxScratch.playerX = px;
@@ -736,7 +779,7 @@ export class EnemyManager implements HazardEnemyBridge {
                 py,
               );
             }
-          } else {
+          } else if (!enemy.bossController || enemy.bossController.isMeleeZenithDamageWindow) {
             enemy.bossController?.consumeActiveMeleeHit();
             this.hitPlayer(enemy, archetype);
           }
@@ -927,8 +970,9 @@ export class EnemyManager implements HazardEnemyBridge {
   }
 
   /**
-   * Ash Caster backline AI: holds medium distance (8-13 units) and casts telegraphed
-   * cyan parryable bolts via HazardPool (plus occasional crimson unparryable bolts on Level 4).
+   * Ash Caster backline AI: holds ground and fires oblong flickering ghostfire bolts via HazardPool.
+   * When the player closes within 5.0 units and `teleportCooldown <= 0`, triggers a 0.22s vanish
+   * telegraph and blink-teleports to a collision-free spot 8.5-11.5 units away (max 1 blink / 5.0s).
    */
   private updateAshCasterEnemy(
     enemy: Enemy,
@@ -941,14 +985,43 @@ export class EnemyManager implements HazardEnemyBridge {
     py: number,
   ): void {
     const moveSpeed = enemy.speedOverride ?? archetype.speed;
-    const minBand = 8.0;
     const maxBand = 13.0;
+    const blinkTriggerDist = 5.0;
+
+    if ((enemy.teleportCooldown ?? 0) > 0) {
+      enemy.teleportCooldown = Math.max(0, (enemy.teleportCooldown ?? 0) - dt);
+    }
+
+    // Trigger 0.22s vanish/spark telegraph if player closes within 5.0u and blink is off cooldown.
+    if (
+      enemy.state !== 'idle' &&
+      enemy.state !== 'blink_out' &&
+      dist <= blinkTriggerDist &&
+      (enemy.teleportCooldown ?? 0) <= 0
+    ) {
+      enemy.state = 'blink_out';
+      enemy.stateTimer = 0.22;
+      enemy.telegraphDuration = 0.22;
+      enemy.vx = 0;
+      enemy.vy = 0;
+      this.spawnShockwave(enemy.x, enemy.y, 0.37, 0.95, 0.90);
+      return;
+    }
 
     switch (enemy.state) {
       case 'idle':
         enemy.vx = 0;
         enemy.vy = 0;
         if (dist <= archetype.aggroRange) enemy.state = 'chase';
+        break;
+
+      case 'blink_out':
+        enemy.vx = 0;
+        enemy.vy = 0;
+        enemy.stateTimer -= dt;
+        if (enemy.stateTimer <= 0) {
+          this.executeAshCasterBlink(enemy, archetype, px, py);
+        }
         break;
 
       case 'chase':
@@ -961,12 +1034,8 @@ export class EnemyManager implements HazardEnemyBridge {
         if (dist > maxBand) {
           enemy.vx = nx * moveSpeed;
           enemy.vy = ny * moveSpeed;
-        } else if (dist < minBand) {
-          // Backpedal smoothly to stay inside the 8-13 unit casting band.
-          enemy.vx = -nx * moveSpeed * 0.92;
-          enemy.vy = -ny * moveSpeed * 0.92;
         } else {
-          // Inside optimal band: telegraph a color-coded HazardPool bolt!
+          // Hold ground (no backward kiting) and begin casting an oblong ghostfire bolt.
           enemy.state = 'telegraph';
           enemy.stateTimer = archetype.telegraphTime;
           enemy.telegraphDuration = archetype.telegraphTime;
@@ -977,25 +1046,18 @@ export class EnemyManager implements HazardEnemyBridge {
 
       case 'telegraph':
         enemy.stateTimer -= dt;
+        enemy.vx = 0;
+        enemy.vy = 0;
         if (dist > archetype.aggroRange * 1.65) {
           enemy.state = 'idle';
           enemy.stateTimer = 0;
-          enemy.vx = 0;
-          enemy.vy = 0;
           break;
-        }
-        if (dist < minBand * 0.72) {
-          enemy.vx = -nx * moveSpeed * 0.65;
-          enemy.vy = -ny * moveSpeed * 0.65;
-        } else {
-          enemy.vx = 0;
-          enemy.vy = 0;
         }
         if (enemy.stateTimer <= 0) {
           const castIdx = (enemy.castCount ?? 0) + 1;
           enemy.castCount = castIdx;
           const isLevel4 = this.engine.getActiveLevelId() === 'act4_colonnade';
-          // Cyan parryable bolts by default; occasional crimson unparryable bolt every 3rd cast on L4.
+          // Cyan-teal parryable ghostfire by default; violet-crimson unparryable every 3rd cast on L4.
           const parryable = !(isLevel4 && castIdx % 3 === 0);
           const dx = px - enemy.x;
           const dy = py - enemy.y;
@@ -1011,6 +1073,8 @@ export class EnemyManager implements HazardEnemyBridge {
             0.34,
             3.8,
             enemy.id,
+            35,
+            'ghostfire',
           );
           enemy.state = 'recover';
           enemy.stateTimer = archetype.attackCooldown;
@@ -1019,13 +1083,8 @@ export class EnemyManager implements HazardEnemyBridge {
 
       case 'recover':
         enemy.stateTimer -= dt;
-        if (dist < minBand) {
-          enemy.vx = -nx * moveSpeed * 0.85;
-          enemy.vy = -ny * moveSpeed * 0.85;
-        } else {
-          enemy.vx = 0;
-          enemy.vy = 0;
-        }
+        enemy.vx = 0;
+        enemy.vy = 0;
         if (enemy.stateTimer <= 0) {
           enemy.state = dist <= archetype.aggroRange ? 'chase' : 'idle';
         }
@@ -1037,6 +1096,62 @@ export class EnemyManager implements HazardEnemyBridge {
         enemy.state = 'chase';
         break;
     }
+  }
+
+  /**
+   * Find a valid collision-free blink destination 8.5-11.5 units from the player inside
+   * playable valley/dungeon bounds (zero allocations), teleport the mage, and cast immediately.
+   */
+  private executeAshCasterBlink(
+    enemy: Enemy,
+    archetype: EnemyArchetype,
+    px: number,
+    py: number,
+  ): void {
+    const awayX = enemy.x - px;
+    const awayY = enemy.y - py;
+    const baseAngle = Math.hypot(awayX, awayY) > 0.01 ? Math.atan2(awayY, awayX) : 0;
+    const clearance = archetype.radius + 0.4;
+
+    let bestX = enemy.x;
+    let bestY = enemy.y;
+    let found = false;
+
+    // Test 3 radii (10.0, 11.2, 8.8) x 12 fanned angles around the escape heading (zero allocs).
+    for (let rPass = 0; rPass < 3 && !found; rPass++) {
+      const targetDist = rPass === 0 ? 10.0 : rPass === 1 ? 11.2 : 8.8;
+      for (let aIdx = 0; aIdx < 12; aIdx++) {
+        // Fan out symmetrically: 0, +30, -30, +60, -60, ..., 180 deg.
+        const step = Math.ceil(aIdx / 2);
+        const sign = aIdx % 2 === 1 ? 1 : -1;
+        const ang = baseAngle + sign * step * (Math.PI / 6);
+        const cx = px + Math.cos(ang) * targetDist;
+        const cy = py + Math.sin(ang) * targetDist;
+
+        if (!this.engine.isPointInPlayableBounds(cx, cy, 1.4)) continue;
+        if (this.engine.collision.overlaps(cx, cy, clearance)) continue;
+        if (rPass < 2 && this.engine.isPointInWater(cx, cy)) continue;
+
+        bestX = cx;
+        bestY = cy;
+        found = true;
+        break;
+      }
+    }
+
+    enemy.x = bestX;
+    enemy.y = bestY;
+    enemy.kbx = 0;
+    enemy.kby = 0;
+    this.engine.collision.resolve(enemy, archetype.radius);
+
+    // Arrival spectral burst + 5.0s blink cooldown -> immediately begin casting.
+    this.spawnShockwave(enemy.x, enemy.y, 0.37, 0.95, 0.90);
+    this.spawnClashSpark(enemy.x, enemy.y, enemy.x, enemy.y);
+    enemy.teleportCooldown = 5.0;
+    enemy.state = 'telegraph';
+    enemy.stateTimer = archetype.telegraphTime;
+    enemy.telegraphDuration = archetype.telegraphTime;
   }
 
   private updateRangedEnemy(
@@ -1548,6 +1663,17 @@ export class EnemyManager implements HazardEnemyBridge {
       if (d > radius) continue;
       if (enemy.roninInvuln !== undefined && enemy.roninInvuln > 0) continue;
       if (enemy.bossController?.isInvulnerable) continue;
+      if (enemy.assetId === 'the_ronin' && (enemy.roninPhase === 0 || enemy.bossController?.isInStandoff)) {
+        this.engine.hideBossDialogue();
+        this.roninDrawCounter(enemy, x, y);
+        continue;
+      }
+      if (enemy.bossController?.isInStandoff) {
+        this.bossCtxScratch.playerX = x;
+        this.bossCtxScratch.playerZ = y;
+        this.bossCtxScratch.foundRoninShrine = this.engine.hasFoundRoninShrine();
+        enemy.bossController.interruptStandoffToCombat(enemy, this.bossCtxScratch);
+      }
       const mult = enemy.bossController ? enemy.bossController.getIncomingDamageMultiplier() : 1.0;
       enemy.hp -= Math.round(damage * mult);
       if (!enemy.bossController) {
@@ -1583,10 +1709,19 @@ export class EnemyManager implements HazardEnemyBridge {
 
       enemy.lastHitSwingId = weapon.swingId;
 
-      // The Ronin's pre-fight disrespect rule: draw before a word -> instant kill.
-      if (enemy.assetId === 'the_ronin' && enemy.roninPhase === 0) {
+      // Level 3 (The Ronin): preserve his dishonorable-strike instakill counter during standoff!
+      if (enemy.assetId === 'the_ronin' && (enemy.roninPhase === 0 || enemy.bossController?.isInStandoff)) {
+        this.engine.hideBossDialogue();
         this.roninDrawCounter(enemy, px, py);
         continue;
+      }
+
+      // Levels 1, 2, 4, 5: striking a boss during standoff immediately cancels dialogue and begins combat!
+      if (enemy.bossController?.isInStandoff) {
+        this.bossCtxScratch.playerX = px;
+        this.bossCtxScratch.playerZ = py;
+        this.bossCtxScratch.foundRoninShrine = this.engine.hasFoundRoninShrine();
+        enemy.bossController.interruptStandoffToCombat(enemy, this.bossCtxScratch);
       }
 
       // Anti-spam: a 2nd+ consecutive hit on the Ronin is parried and punished (unless staggered!).
@@ -1880,8 +2015,10 @@ export class EnemyManager implements HazardEnemyBridge {
 
     const dx = this.engine.playerPos.x - enemy.x;
     const dy = this.engine.playerPos.y - enemy.y;
-    const d = Math.hypot(dx, dy) || 1;
-    this.engine.applyPlayerKnockback((dx / d) * PLAYER_KNOCKBACK, (dy / d) * PLAYER_KNOCKBACK);
+    const d = Math.hypot(dx, dy);
+    const nx = d > 0.0001 ? dx / d : 0;
+    const ny = d > 0.0001 ? dy / d : 1;
+    this.engine.applyPlayerKnockback(nx * PLAYER_KNOCKBACK, ny * PLAYER_KNOCKBACK);
     this.engine.triggerShake(0.25);
   }
 }

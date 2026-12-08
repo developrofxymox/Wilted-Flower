@@ -23,10 +23,12 @@ import {
 const POOL_SIZE = 6;
 /** Fixed reusable pool of up to 4 golden flickering dungeon torch lights (`castShadow = false`). */
 const DUNGEON_TORCH_POOL_SIZE = 4;
-const DUNGEON_TORCH_COLOR = 0xffb357;
-const DUNGEON_TORCH_BASE_INTENSITY = 22.0;
-const DUNGEON_TORCH_DISTANCE = 18;
-const DUNGEON_TORCH_DECAY = 1.35;
+const DUNGEON_TORCH_COLOR = 0xffbc66;
+const DUNGEON_TORCH_BASE_INTENSITY = 38.0;
+const DUNGEON_TORCH_DISTANCE = 26;
+const DUNGEON_TORCH_DECAY = 1.2;
+/** Rebind the 4 pooled dungeon torch PointLights only when the player moves > 1.5 units. */
+const DUNGEON_TORCH_REBIND_DIST_SQ = 1.5 * 1.5;
 /** Maximum emissive light points sampled per placed model. */
 const MAX_SOURCES_PER_ENTRY = 6;
 
@@ -82,8 +84,11 @@ export class WorldModelsLayer implements IRenderLayer {
   private loreCrystalMesh: THREE.Mesh | null = null;
   private boonFlameMesh: THREE.Mesh | null = null;
   private exitSigilMesh: THREE.Mesh | null = null;
+  private roadsideShrineAccent: THREE.Mesh | null = null;
+  private readonly puzzleRuneMeshes: THREE.Mesh[] = [];
   private readonly dungeonFlameMeshes: THREE.Mesh[] = [];
   private readonly outdoorFlameMeshes: THREE.Mesh[] = [];
+  private dungeonTorchSockets: readonly DungeonTorchSocket[] = [];
   private outdoorTorchSources: LightSource[] = [];
   private dungeonTorchesActive = false;
   private activeDungeonTorchCount = 0;
@@ -91,8 +96,14 @@ export class WorldModelsLayer implements IRenderLayer {
   private highlightId: string | null = null;
   private structureTintHex: string | null = null;
 
+  private readonly lightScene: THREE.Scene | null;
   private readonly pool: THREE.PointLight[] = [];
   private readonly dungeonTorchPool: THREE.PointLight[] = [];
+  private readonly nearestTorchIndices = new Int32Array(DUNGEON_TORCH_POOL_SIZE);
+  private readonly nearestTorchDistSq = new Float64Array(DUNGEON_TORCH_POOL_SIZE);
+  private lastTorchPoolX = Number.POSITIVE_INFINITY;
+  private lastTorchPoolY = Number.POSITIVE_INFINITY;
+  private torchPoolDirty = true;
   private readonly poolIntensity: number[] = [];
   private readonly poolOwners: Array<LightSource | null> = [];
   // Pre-allocated top-POOL_SIZE light selection buffers (zero per-frame allocations).
@@ -106,7 +117,9 @@ export class WorldModelsLayer implements IRenderLayer {
     proceduralWorld: GeneratedLevel1World | null = null,
     terrain: TerrainGrid | null = null,
     proceduralOptions?: ProceduralStructuresOptions,
+    lightScene: THREE.Scene | null = null,
   ) {
+    this.lightScene = lightScene;
     this.object3D.userData.isWorldReflection = true;
 
     for (let i = 0; i < POOL_SIZE; i++) {
@@ -122,6 +135,9 @@ export class WorldModelsLayer implements IRenderLayer {
     }
 
     // Reusable pool of 4 golden dungeon torch PointLights (castShadow = false, zero allocs on level switch).
+    // Attached directly to the main Three.js scene when provided so AsciiPostProcess keeps them active
+    // across BOTH the worldRT pass (crypt walls/floors) and the charRT pass (player & enemies).
+    const torchParent = this.lightScene ?? this.object3D;
     for (let i = 0; i < DUNGEON_TORCH_POOL_SIZE; i++) {
       const torch = new THREE.PointLight(
         DUNGEON_TORCH_COLOR,
@@ -132,7 +148,7 @@ export class WorldModelsLayer implements IRenderLayer {
       torch.visible = true;
       torch.castShadow = false;
       this.dungeonTorchPool.push(torch);
-      this.object3D.add(torch);
+      torchParent.add(torch);
     }
 
     this.rebuild(placements, proceduralWorld, terrain, proceduralOptions);
@@ -161,11 +177,17 @@ export class WorldModelsLayer implements IRenderLayer {
     }
     this.dungeonTorchesActive = false;
     this.activeDungeonTorchCount = 0;
+    this.torchPoolDirty = true;
+    this.lastTorchPoolX = Number.POSITIVE_INFINITY;
+    this.lastTorchPoolY = Number.POSITIVE_INFINITY;
     for (let i = 0; i < this.dungeonTorchPool.length; i++) {
       const torch = this.dungeonTorchPool[i];
       torch.intensity = 0;
-      torch.position.set(240, 2.2, 0);
-      this.object3D.add(torch);
+      torch.position.set(DUNGEON_CHAMBER.centerX, 2.6, -DUNGEON_CHAMBER.centerZ);
+      this.nearestTorchIndices[i] = -1;
+      if (!this.lightScene) {
+        this.object3D.add(torch);
+      }
     }
 
     this.npcModelsCache.length = 0;
@@ -182,7 +204,9 @@ export class WorldModelsLayer implements IRenderLayer {
       terrain !== null &&
       (proceduralWorld !== null ||
         proceduralOptions?.includeOffMapChamber === true ||
-        Boolean(proceduralOptions?.extraDungeonEntrance));
+        Boolean(proceduralOptions?.extraDungeonEntrance) ||
+        Boolean(proceduralOptions?.standaloneBossArena) ||
+        Boolean(proceduralOptions?.roadsideShrine));
 
     if (shouldBuildProcedural && terrain) {
       this.proceduralBuild = buildLevel1ProceduralStructures(
@@ -200,18 +224,46 @@ export class WorldModelsLayer implements IRenderLayer {
       this.buildDungeonAccents(proceduralOptions.dungeonLayout ?? null);
     }
 
+    if (proceduralOptions?.roadsideShrine) {
+      this.buildRoadsideShrineAccent(
+        proceduralOptions.roadsideShrine.x,
+        proceduralOptions.roadsideShrine.z,
+      );
+    }
+
     if (this.structureTintHex) this.applyStructureTint();
   }
 
   /** Toggle off-map dungeon emissive cues & pooled golden torch lights (enabled only while inDungeon). */
-  public setDungeonAccentsVisible(visible: boolean, boonClaimed: boolean): void {
+  public setDungeonAccentsVisible(
+    visible: boolean,
+    boonClaimed: boolean,
+    playerX?: number,
+    playerY?: number,
+  ): void {
     this.boonClaimedVisual = boonClaimed;
     this.dungeonTorchesActive = visible;
+    if (visible) {
+      // Force immediate nearest-4 torch sync without waiting for player movement > 1.5u.
+      this.lastTorchPoolX = Number.POSITIVE_INFINITY;
+      this.lastTorchPoolY = Number.POSITIVE_INFINITY;
+      this.torchPoolDirty = true;
+      if (
+        playerX !== undefined &&
+        playerY !== undefined &&
+        this.dungeonTorchSockets.length > 0
+      ) {
+        this.rebindNearestDungeonTorches(playerX, playerY);
+      }
+    }
     if (this.dungeonAccents) {
       this.dungeonAccents.visible = visible;
     }
     if (this.outdoorTorchGroup) {
       this.outdoorTorchGroup.visible = !visible;
+    }
+    if (this.roadsideShrineAccent) {
+      this.roadsideShrineAccent.visible = !visible;
     }
     if (this.boonFlameMesh) {
       this.boonFlameMesh.visible = visible && !boonClaimed;
@@ -497,21 +549,48 @@ export class WorldModelsLayer implements IRenderLayer {
       if (this.exitSigilMesh) {
         this.exitSigilMesh.rotation.z = t * 0.45;
       }
+      for (let i = 0; i < this.puzzleRuneMeshes.length; i++) {
+        const rune = this.puzzleRuneMeshes[i];
+        rune.position.y = 1.94 + Math.sin(t * 1.8 + i * 2.09) * 0.05;
+        rune.rotation.y = t * 0.55 + i * 1.05;
+      }
     }
 
-    // Pooled golden dungeon torch PointLights (active only while inDungeon === true).
-    for (let i = 0; i < this.dungeonTorchPool.length; i++) {
-      const torchLight = this.dungeonTorchPool[i];
-      if (this.dungeonTorchesActive && i < this.activeDungeonTorchCount) {
+    if (this.roadsideShrineAccent && this.roadsideShrineAccent.visible) {
+      this.roadsideShrineAccent.position.y = 2.95 + Math.sin(t * 2.1) * 0.10;
+      this.roadsideShrineAccent.rotation.y = t * 0.72;
+    }
+
+    // Dynamic nearest-4 torch pooling (recomputed only when player moves > 1.5u, zero allocs).
+    if (this.dungeonTorchesActive && this.dungeonTorchSockets.length > 0) {
+      const dxMove = px - this.lastTorchPoolX;
+      const dyMove = py - this.lastTorchPoolY;
+      const movedSq = dxMove * dxMove + dyMove * dyMove;
+      if (this.torchPoolDirty || !(movedSq <= DUNGEON_TORCH_REBIND_DIST_SQ)) {
+        this.rebindNearestDungeonTorches(px, py);
+      }
+
+      // Flicker ALL room torch flame core meshes so every sconce glows visibly across the crypt.
+      for (let i = 0; i < this.dungeonFlameMeshes.length; i++) {
         const flicker = Math.sin(t * 7.3 + i) * 0.14 + Math.sin(t * 13.1) * 0.07;
-        const mul = 1.0 + flicker;
-        torchLight.intensity = DUNGEON_TORCH_BASE_INTENSITY * mul;
-        const flame = this.dungeonFlameMeshes[i];
-        if (flame) {
-          applyFlameCoreFlicker(flame, flicker);
+        applyFlameCoreFlicker(this.dungeonFlameMeshes[i], flicker);
+      }
+
+      // Update the 4 pooled golden PointLights with the flicker phase of their bound sconces.
+      for (let i = 0; i < this.dungeonTorchPool.length; i++) {
+        const torchLight = this.dungeonTorchPool[i];
+        if (i < this.activeDungeonTorchCount) {
+          const sockIdx = this.nearestTorchIndices[i];
+          const phaseIdx = sockIdx >= 0 ? sockIdx : i;
+          const flicker = Math.sin(t * 7.3 + phaseIdx) * 0.14 + Math.sin(t * 13.1) * 0.07;
+          torchLight.intensity = DUNGEON_TORCH_BASE_INTENSITY * (1.0 + flicker);
+        } else {
+          torchLight.intensity = 0;
         }
-      } else {
-        torchLight.intensity = 0;
+      }
+    } else {
+      for (let i = 0; i < this.dungeonTorchPool.length; i++) {
+        this.dungeonTorchPool[i].intensity = 0;
       }
     }
 
@@ -529,7 +608,10 @@ export class WorldModelsLayer implements IRenderLayer {
     this.disposeProcedural();
     this.disposeDungeonAccents();
     for (const light of this.pool) light.dispose();
-    for (const light of this.dungeonTorchPool) light.dispose();
+    for (const light of this.dungeonTorchPool) {
+      light.removeFromParent();
+      light.dispose();
+    }
     this.object3D.clear();
   }
 
@@ -673,22 +755,118 @@ export class WorldModelsLayer implements IRenderLayer {
     group.add(exitMesh);
     this.exitSigilMesh = exitMesh;
 
-    // 4. Position reusable dungeon torch PointLight pool + tiny golden flickering flame cores.
+    // 4. Room 4 Sealed Puzzle Chamber — 3 tiny dormant rune glints above the seal pedestal.
+    const puzzleX = layout ? layout.puzzlePedestalPos.x : DUNGEON_CHAMBER.puzzleX;
+    const puzzleZ = layout ? layout.puzzlePedestalPos.z : DUNGEON_CHAMBER.puzzleZ;
+    const runeGeo = new THREE.OctahedronGeometry(0.11, 0);
+    const runeMat = new THREE.MeshStandardMaterial({
+      color: 0x8ea9c4,
+      emissive: 0x5c7c9e,
+      emissiveIntensity: 1.05,
+      roughness: 0.35,
+      flatShading: true,
+    });
+    for (let r = 0; r < 3; r++) {
+      const a = (r * Math.PI * 2) / 3 + Math.PI * 0.5;
+      const rx = puzzleX + Math.cos(a) * 0.44;
+      const rz = puzzleZ + Math.sin(a) * 0.44;
+      const runeMesh = new THREE.Mesh(runeGeo, runeMat);
+      runeMesh.position.set(rx, 1.94, -rz);
+      runeMesh.userData.isEmissive = true;
+      group.add(runeMesh);
+      this.puzzleRuneMeshes.push(runeMesh);
+    }
+
+    // 5. Build flickering flame core meshes for ALL dungeon sconces (8-12 across rooms)
+    //    and seed the reusable 4-light pool (dynamically bound to nearest 4 torches).
     const torches: readonly DungeonTorchSocket[] = layout?.torches ?? [];
+    this.dungeonTorchSockets = torches;
     const activeCount = Math.min(DUNGEON_TORCH_POOL_SIZE, torches.length);
     this.activeDungeonTorchCount = activeCount;
-    for (let i = 0; i < activeCount; i++) {
+    for (let i = 0; i < torches.length; i++) {
       const ts = torches[i];
-      const light = this.dungeonTorchPool[i];
-      light.position.set(ts.x, ts.y + 0.15, -ts.z);
-      light.intensity = 0;
       const flame = createTorchFlameCoreMesh(ts.x, ts.y, -ts.z);
       group.add(flame);
       this.dungeonFlameMeshes.push(flame);
     }
+    for (let i = 0; i < activeCount; i++) {
+      const ts = torches[i];
+      const light = this.dungeonTorchPool[i];
+      light.position.set(ts.x, ts.y, -ts.z);
+      light.intensity = 0;
+      this.nearestTorchIndices[i] = i;
+    }
+    this.torchPoolDirty = true;
+    this.lastTorchPoolX = Number.POSITIVE_INFINITY;
+    this.lastTorchPoolY = Number.POSITIVE_INFINITY;
 
     this.dungeonAccents = group;
     this.object3D.add(group);
+  }
+
+  /** Zero-allocation top-4 nearest torch selection over all crypt sconces. */
+  private rebindNearestDungeonTorches(px: number, py: number): void {
+    const sockets = this.dungeonTorchSockets;
+    const n = sockets.length;
+    const k = Math.min(DUNGEON_TORCH_POOL_SIZE, n);
+    const indices = this.nearestTorchIndices;
+    const dists = this.nearestTorchDistSq;
+    let found = 0;
+
+    for (let i = 0; i < n; i++) {
+      const s = sockets[i];
+      const dx = s.x - px;
+      const dz = s.z - py;
+      const dSq = dx * dx + dz * dz;
+
+      if (found < k) {
+        let pos = found;
+        while (pos > 0 && dSq < dists[pos - 1]) {
+          dists[pos] = dists[pos - 1];
+          indices[pos] = indices[pos - 1];
+          pos--;
+        }
+        dists[pos] = dSq;
+        indices[pos] = i;
+        found++;
+      } else if (dSq < dists[k - 1]) {
+        let pos = k - 1;
+        while (pos > 0 && dSq < dists[pos - 1]) {
+          dists[pos] = dists[pos - 1];
+          indices[pos] = indices[pos - 1];
+          pos--;
+        }
+        dists[pos] = dSq;
+        indices[pos] = i;
+      }
+    }
+
+    this.activeDungeonTorchCount = found;
+    for (let i = 0; i < found; i++) {
+      const ts = sockets[indices[i]];
+      this.dungeonTorchPool[i].position.set(ts.x, ts.y, -ts.z);
+    }
+    this.lastTorchPoolX = px;
+    this.lastTorchPoolY = py;
+    this.torchPoolDirty = false;
+  }
+
+  /** Subtle pale-amber floating glint above Level 3's weathered roadside Buried Shrine Waystone. */
+  private buildRoadsideShrineAccent(wx: number, wz: number): void {
+    const geo = new THREE.OctahedronGeometry(0.18, 0);
+    const mat = new THREE.MeshStandardMaterial({
+      color: 0xffe4a8,
+      emissive: 0xd9a85a,
+      emissiveIntensity: 1.4,
+      roughness: 0.28,
+      flatShading: true,
+    });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.position.set(wx, 2.95, -wz);
+    mesh.visible = !this.dungeonTorchesActive;
+    mesh.userData.isEmissive = true;
+    this.roadsideShrineAccent = mesh;
+    this.object3D.add(mesh);
   }
 
   private disposeDungeonAccents(): void {
@@ -703,11 +881,20 @@ export class WorldModelsLayer implements IRenderLayer {
       disposeModelTree(this.outdoorTorchGroup);
       this.outdoorTorchGroup = null;
     }
+    if (this.roadsideShrineAccent) {
+      disposeModelTree(this.roadsideShrineAccent);
+      this.roadsideShrineAccent = null;
+    }
+    this.puzzleRuneMeshes.length = 0;
     this.dungeonFlameMeshes.length = 0;
     this.outdoorFlameMeshes.length = 0;
+    this.dungeonTorchSockets = [];
     this.outdoorTorchSources = [];
     this.activeDungeonTorchCount = 0;
     this.dungeonTorchesActive = false;
+    this.torchPoolDirty = true;
+    this.lastTorchPoolX = Number.POSITIVE_INFINITY;
+    this.lastTorchPoolY = Number.POSITIVE_INFINITY;
   }
 }
 

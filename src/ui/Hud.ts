@@ -592,7 +592,10 @@ export class Hud {
     }
   }
 
-  /** Show a non-blocking Boss Voice Caption (opening standoff or phase transition, 3.8s, dirty-checked). */
+  /**
+   * Show a non-blocking Boss Voice Caption (standoff pre-fight dialogue or phase transition, dirty-checked).
+   * Pass `durationMs <= 0` when the caller manages dismissal explicitly (e.g. BossController standoff lines).
+   */
   public showBossDialogue(speaker: string, line: string, durationMs = 3800): void {
     if (this.bossDialogueTimer !== null) {
       window.clearTimeout(this.bossDialogueTimer);
@@ -611,10 +614,12 @@ export class Hud {
       this.bossCaptionEl.hidden = false;
       this.bossCaptionEl.classList.add('is-visible');
     }
-    this.bossDialogueTimer = window.setTimeout(() => {
-      this.bossDialogueTimer = null;
-      this.hideBossDialogue();
-    }, durationMs);
+    if (durationMs > 0) {
+      this.bossDialogueTimer = window.setTimeout(() => {
+        this.bossDialogueTimer = null;
+        this.hideBossDialogue();
+      }, durationMs);
+    }
   }
 
   /** Hide the non-blocking Boss Voice Caption slot (dirty-checked). */

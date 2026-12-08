@@ -355,6 +355,7 @@ export function createHollowSentinelModel(): THREE.Group {
     hunchPitch: 0.22,
     clothColor: 0x14181f,
     armorColor: 0x9aa8ba,
+    bladeColor: 0x66c2ff, // Cold glacial frost-blue blade (#66c2ff)
     headStyle: 'helm',
     leftPauldronScale: 1.42,
     rightPauldronScale: 1.32,
@@ -371,7 +372,7 @@ export function createHollowSentinelModel(): THREE.Group {
 
 /**
  * blind_gardener (Level 2 Boss — The Blind Gardener)
- * Tall gaunt hooded figure (#161b18 tattered robe, #b8c7b0 twin curved crescent shears).
+ * Tall gaunt hooded figure (#161b18 tattered robe, #5cf29c blight-jade crescent shears).
  */
 export function createBlindGardenerModel(): THREE.Group {
   const rig = createArticulatedRig({
@@ -381,6 +382,7 @@ export function createBlindGardenerModel(): THREE.Group {
     hunchPitch: 0.14,
     clothColor: 0x161b18,
     armorColor: 0xb8c7b0,
+    bladeColor: 0x5cf29c, // Eerie pale-emerald / blight-jade shears (#5cf29c)
     headStyle: 'hood',
     leftPauldronScale: 0.58,
     rightPauldronScale: 0.58,
@@ -398,7 +400,7 @@ export function createBlindGardenerModel(): THREE.Group {
 /**
  * the_ronin (Level 3 Boss — The Ronin)
  * Wide kasa hat, billowing dark coat (#12141a), lacquered silver-crimson trim (#d8c2a8),
- * elongated curved odachi, backed by ArticulatedRig's shared geometry cache.
+ * burning crimson-amber odachi (#ff6b4a), backed by ArticulatedRig's shared geometry cache.
  */
 export function createRoninBossModel(): THREE.Group {
   const rig = createArticulatedRig({
@@ -409,6 +411,7 @@ export function createRoninBossModel(): THREE.Group {
     clothColor: 0x12141a,
     armorColor: 0xd8c2a8,
     accentColor: 0x8f2428,
+    bladeColor: 0xff6b4a, // Burning crimson-amber odachi (#ff6b4a)
     headStyle: 'kasa',
     leftPauldronScale: 0.72,
     rightPauldronScale: 0.72,
@@ -425,7 +428,7 @@ export function createRoninBossModel(): THREE.Group {
 
 /**
  * spire_vanguard (Level 4 Boss — The Spire Vanguard)
- * Tall silver-armored knight (#1e232c banner-cloak, #e6d8b8 morning-gold/silver longspear & helm).
+ * Tall silver-armored knight (#1e232c banner-cloak, #ffd45c radiant morning-gold spearhead).
  */
 export function createSpireVanguardModel(): THREE.Group {
   const rig = createArticulatedRig({
@@ -435,6 +438,7 @@ export function createSpireVanguardModel(): THREE.Group {
     hunchPitch: 0.0,
     clothColor: 0x1e232c,
     armorColor: 0xe6d8b8,
+    bladeColor: 0xffd45c, // Radiant morning-gold spearhead (#ffd45c)
     headStyle: 'helm',
     leftPauldronScale: 1.32,
     rightPauldronScale: 1.22,
@@ -452,7 +456,7 @@ export function createSpireVanguardModel(): THREE.Group {
 /**
  * pale_sovereign (Level 5 Boss — The Pale Sovereign)
  * Tattered ivory-charcoal royal mantle (#1c1a18), radiant pale-gold cracked crown
- * & broken greatsword (#fff0c2).
+ * & solar-ivory greatsword (#fff2b2 with bright gold core #ffc947).
  */
 export function createPaleSovereignModel(): THREE.Group {
   const rig = createArticulatedRig({
@@ -463,6 +467,8 @@ export function createPaleSovereignModel(): THREE.Group {
     clothColor: 0x1c1a18,
     armorColor: 0xfff0c2,
     accentColor: 0xfff0c2,
+    bladeColor: 0xfff2b2,     // Solar-ivory blade (#fff2b2)
+    bladeCoreColor: 0xffc947, // Bright gold core (#ffc947)
     headStyle: 'crown',
     leftPauldronScale: 1.36,
     rightPauldronScale: 1.36,

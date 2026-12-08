@@ -13,7 +13,9 @@ export type BossAttackKind =
   | 'double_spiral'
   | 'sweeping_wall'
   | 'leap_slam'
-  | 'dash_slash';
+  | 'dash_slash'
+  | 'pushback_pulse'
+  | 'backstep_dash';
 
 export interface BossComboBranch {
   moveId: string;
@@ -33,6 +35,8 @@ export type BossWeaponKind =
   | 'odachi';
 
 export type BossControllerState =
+  | 'standoff'
+  | 'ready_beat'
   | 'idle'
   | 'chase'
   | 'windup'
@@ -115,6 +119,10 @@ export interface BossArchetypeDef {
   barTitle: string;
   openingLine: string;
   shrineOpeningLine?: string;
+  /** 2-line pre-fight standoff dialogue displayed upon entering the boss arena. */
+  preFightDialogue: readonly [string, string];
+  /** Optional alternate 2-line pre-fight dialogue (e.g. Level 3 Ronin shrine stone discovered). */
+  shrinePreFightDialogue?: readonly [string, string];
   maxHp: number;
   maxPosture: number;
   scale: number;
@@ -122,6 +130,10 @@ export interface BossArchetypeDef {
   aggroRange: number;
   primaryColor: number;
   trimColor: number;
+  /** High-contrast vibrant blade/edge hex color (clamped <= 1.05 luma). */
+  weaponColor: number;
+  /** Optional glowing blade core hex color (e.g. Pale Sovereign's gold core). */
+  weaponCoreColor?: number;
   weaponKind: BossWeaponKind;
   phases: readonly BossPhaseDef[];
   moves: readonly BossMoveDef[];
@@ -133,6 +145,10 @@ export interface BossCombatContext {
   foundRoninShrine: boolean;
   hazardPool: HazardPool;
   onOpeningLine: (speaker: string, line: string) => void;
+  onStandoffLine: (speaker: string, line: string) => void;
+  onStandoffEnd: () => void;
+  onStandoffReadyBeat: (x: number, z: number) => void;
+  onStandoffCombatStart: (enemy: Enemy) => void;
   onPhaseShiftPulse: (x: number, z: number, speaker: string, line: string) => void;
   onStaggerTriggered: (x: number, z: number) => void;
 }
@@ -150,6 +166,59 @@ const KITING_RANGE_THRESHOLD = 9.5;
 const KITING_TRIGGER_SECONDS = 1.7;
 const PUNISH_COOLDOWN_SECONDS = 2.6;
 
+// Swing zenith hit/parry window (centered at 0.50 of active sweep).
+const ZENITH_PARRY_START = 0.35;
+const ZENITH_PARRY_END = 0.65;
+const ZENITH_DAMAGE_START = 0.50;
+const ZENITH_UNPARRYABLE_START = 0.42;
+
+// Close-range anti-hug AI constants (Task 2).
+const CLOSE_RANGE_THRESHOLD = 4.8;
+const CLOSE_RANGE_TRIGGER_SECONDS = 3.2;
+const PUSHBACK_COOLDOWN_SECONDS = 5.2;
+/** Smooth ~6.5-unit pushback velocity (resolved cleanly through CollisionSystem). */
+const PUSHBACK_RING_IMPULSE = 42.0;
+
+// Center-arena standoff & pre-fight dialogue constants (Task 3).
+const STANDOFF_LINE_HOLD_SECONDS = 2.8;
+const STANDOFF_READY_BEAT_SECONDS = 0.45;
+
+/** Pre-allocated synthetic non-damaging AOE pushback pulse shared across all bosses. */
+const BOSS_PUSHBACK_PULSE_MOVE: BossMoveDef = {
+  id: '__pushback_pulse',
+  minPhase: 0,
+  minRange: 0,
+  maxRange: 6.2,
+  weight: 0,
+  windup: 0.42,
+  active: 0.24,
+  recovery: 0.20,
+  lungeSpeed: 0,
+  attackKind: 'pushback_pulse',
+  parryable: false,
+  damage: 0,
+  hitRadius: 0,
+  ringMaxRadius: 8.4,
+  zoneColorHex: 0xe6f0ff,
+};
+
+/** Pre-allocated synthetic agile backstep-dash (6-8 units) shared across all bosses. */
+const BOSS_BACKSTEP_DASH_MOVE: BossMoveDef = {
+  id: '__backstep_dash',
+  minPhase: 0,
+  minRange: 0,
+  maxRange: 10.5,
+  weight: 0,
+  windup: 0.18,
+  active: 0.28,
+  recovery: 0.14,
+  lungeSpeed: -26.0,
+  attackKind: 'backstep_dash',
+  parryable: false,
+  damage: 0,
+  hitRadius: 0,
+};
+
 /**
  * Reusable data-driven multi-phase boss state machine (zero per-frame allocations).
  * Drives opening standoff captions, phase transitions (0.85s invulnerable knockback
@@ -161,20 +230,28 @@ export class BossController {
   public readonly def: BossArchetypeDef;
 
   private phaseIndex = 0;
-  private state: BossControllerState = 'idle';
+  private state: BossControllerState = 'standoff';
   private stateTimer = 0;
   private stateDuration = 0;
   private posture = 0;
   private timeSincePostureHit = 0;
   private activeMove: BossMoveDef | null = null;
+  private activeMoveHitRadius = 0;
   private moveFired = false;
   private moveHitConsumed = false;
   private hasSpokenOpening = false;
+  private standoffDialogueActive = false;
+  private standoffLineIndex = 0;
+  private standoffLineTimer = 0;
   private spiralAngle = 0;
   private spiralAngleCCW = 0;
   private spiralAccum = 0;
   private spiralStepCount = 0;
   private kitingTimer = 0;
+  private closeRangeTimer = 0;
+  private consecutiveMeleeCount = 0;
+  private pushbackCooldown = 0;
+  private postSpacingBias: 'none' | 'backstep_volley' | 'dash_attack' = 'none';
   private pendingFlaskPunish = false;
   private punishCooldown = 0;
   private aimDirX = 0;
@@ -246,6 +323,46 @@ export class BossController {
     return this.state === 'stagger';
   }
 
+  /** True while the boss stands poised at arena center before standoff dialogue starts. */
+  public get isWaitingAtCenter(): boolean {
+    return this.state === 'standoff' && !this.standoffDialogueActive;
+  }
+
+  /** True while the boss is in pre-fight standoff or drawing its weapon. */
+  public get isInStandoff(): boolean {
+    return this.state === 'standoff' || this.state === 'ready_beat';
+  }
+
+  /** True strictly while the 2-line pre-fight standoff dialogue is active (E/Space advances). */
+  public get isInStandoffDialogue(): boolean {
+    return this.state === 'standoff' && this.standoffDialogueActive;
+  }
+
+  /** Normalized 0..1 progress through the current active swing/attack window. */
+  public get activeProgress(): number {
+    if (this.state !== 'active' || this.stateDuration <= 0) return 0;
+    return Math.max(0, Math.min(1, 1 - this.stateTimer / this.stateDuration));
+  }
+
+  /** True when the blade is crossing the player at the swing zenith (0.35..0.65). */
+  public get isMeleeZenithParryWindow(): boolean {
+    if (this.state !== 'active' || this.moveHitConsumed || this.activeMoveHitRadius <= 0.05) {
+      return false;
+    }
+    const p = this.activeProgress;
+    return p >= ZENITH_PARRY_START && p <= ZENITH_PARRY_END;
+  }
+
+  /** True when an unparried blade reaches zenith impact (0.50..0.65 parryable, 0.42..0.65 unparryable). */
+  public get isMeleeZenithDamageWindow(): boolean {
+    if (this.state !== 'active' || this.moveHitConsumed || this.activeMoveHitRadius <= 0.05) {
+      return false;
+    }
+    const p = this.activeProgress;
+    const minP = this.isCurrentMoveParryable ? ZENITH_DAMAGE_START : ZENITH_UNPARRYABLE_START;
+    return p >= minP && p <= ZENITH_PARRY_END;
+  }
+
   public get isCurrentMoveParryable(): boolean {
     return this.activeMove ? this.activeMove.parryable : true;
   }
@@ -256,7 +373,15 @@ export class BossController {
 
   /** Notify the boss that the player just drank a healing flask so it can queue a punisher. */
   public notifyPlayerFlask(): void {
-    if (this.state === 'idle' || this.state === 'stagger' || this.state === 'phase_shift') return;
+    if (
+      this.state === 'standoff' ||
+      this.state === 'ready_beat' ||
+      this.state === 'idle' ||
+      this.state === 'stagger' ||
+      this.state === 'phase_shift'
+    ) {
+      return;
+    }
     this.pendingFlaskPunish = true;
   }
 
@@ -264,9 +389,17 @@ export class BossController {
     return this.moveHitConsumed;
   }
 
-  /** Mark the opening line as already delivered (e.g. after pre-fight Ronin standoff). */
+  /** Mark the opening line as already delivered (e.g. after pre-fight standoff). */
   public markOpeningSpoken(): void {
     this.hasSpokenOpening = true;
+  }
+
+  /** Resolve the boss's 2-line pre-fight dialogue (respects Level 3 Buried Shrine flag). */
+  public getPreFightDialogue(foundRoninShrine: boolean): readonly [string, string] {
+    if (foundRoninShrine && this.def.shrinePreFightDialogue) {
+      return this.def.shrinePreFightDialogue;
+    }
+    return this.def.preFightDialogue;
   }
 
   /** Resolve the boss's opening standoff line (respects Level 3 Buried Shrine flag). */
@@ -275,6 +408,46 @@ export class BossController {
       return this.def.shrineOpeningLine;
     }
     return this.def.openingLine;
+  }
+
+  /** Advance the 2-line pre-fight standoff dialogue (called by timer or player pressing E/Space). */
+  public advanceStandoffDialogue(enemy: Enemy, ctx: BossCombatContext): boolean {
+    if (this.state !== 'standoff' || !this.standoffDialogueActive) return false;
+    const lines = this.getPreFightDialogue(ctx.foundRoninShrine);
+    this.standoffLineIndex += 1;
+    if (this.standoffLineIndex < lines.length) {
+      this.standoffLineTimer = STANDOFF_LINE_HOLD_SECONDS;
+      ctx.onStandoffLine(this.def.displayName, lines[this.standoffLineIndex]);
+      return true;
+    }
+    // Final line finished -> hide caption and enter the 0.45s weapon-draw ready beat!
+    this.standoffDialogueActive = false;
+    this.hasSpokenOpening = true;
+    this.state = 'ready_beat';
+    this.stateDuration = STANDOFF_READY_BEAT_SECONDS;
+    this.stateTimer = STANDOFF_READY_BEAT_SECONDS;
+    enemy.state = 'pre_fight';
+    enemy.vx = 0;
+    enemy.vy = 0;
+    ctx.onStandoffEnd();
+    ctx.onStandoffReadyBeat(enemy.x, enemy.y);
+    return true;
+  }
+
+  /**
+   * Immediately cancel standoff dialogue and snap into active combat when the player
+   * lands an opening strike on Levels 1, 2, 4, or 5.
+   */
+  public interruptStandoffToCombat(enemy: Enemy, ctx: BossCombatContext): void {
+    if (!this.isInStandoff) return;
+    this.standoffDialogueActive = false;
+    this.hasSpokenOpening = true;
+    this.state = 'chase';
+    this.stateTimer = 0;
+    this.stateDuration = 0;
+    enemy.state = 'chase';
+    ctx.onStandoffEnd();
+    ctx.onStandoffCombatStart(enemy);
   }
 
   /** Incoming damage multiplier: 0 during invulnerable phase shift, 1.5x while staggered, 1.0x otherwise. */
@@ -292,20 +465,28 @@ export class BossController {
   /** Reset controller cleanly for a fresh encounter / retry. */
   public reset(): void {
     this.phaseIndex = 0;
-    this.state = 'idle';
+    this.state = 'standoff';
     this.stateTimer = 0;
     this.stateDuration = 0;
     this.posture = 0;
     this.timeSincePostureHit = 0;
     this.activeMove = null;
+    this.activeMoveHitRadius = 0;
     this.moveFired = false;
     this.moveHitConsumed = false;
     this.hasSpokenOpening = false;
+    this.standoffDialogueActive = false;
+    this.standoffLineIndex = 0;
+    this.standoffLineTimer = 0;
     this.spiralAngle = 0;
     this.spiralAngleCCW = 0;
     this.spiralAccum = 0;
     this.spiralStepCount = 0;
     this.kitingTimer = 0;
+    this.closeRangeTimer = 0;
+    this.consecutiveMeleeCount = 0;
+    this.pushbackCooldown = 0;
+    this.postSpacingBias = 'none';
     this.pendingFlaskPunish = false;
     this.punishCooldown = 0;
     this.arenaConstricted = false;
@@ -330,9 +511,11 @@ export class BossController {
       // Crisp micro-shove on parried steel while preserving rhythmic combo follow-ups.
       const dx = enemy.x - sourceX;
       const dz = enemy.y - sourceZ;
-      const d = Math.hypot(dx, dz) || 1;
-      enemy.kbx += (dx / d) * 8.0;
-      enemy.kby += (dz / d) * 8.0;
+      const d = Math.hypot(dx, dz);
+      const nx = d > 0.0001 ? dx / d : 0;
+      const nz = d > 0.0001 ? dz / d : 1;
+      enemy.kbx += nx * 8.0;
+      enemy.kby += nz * 8.0;
     }
     return broke;
   }
@@ -371,9 +554,11 @@ export class BossController {
 
       const dx = enemy.x - sourceX;
       const dz = enemy.y - sourceZ;
-      const d = Math.hypot(dx, dz) || 1;
-      enemy.kbx += (dx / d) * 18;
-      enemy.kby += (dz / d) * 18;
+      const d = Math.hypot(dx, dz);
+      const nx = d > 0.0001 ? dx / d : 0;
+      const nz = d > 0.0001 ? dz / d : 1;
+      enemy.kbx += nx * 18;
+      enemy.kby += nz * 18;
 
       ctx?.onStaggerTriggered(enemy.x, enemy.y);
       return true;
@@ -386,6 +571,17 @@ export class BossController {
     const dur = this.stateDuration > 0 ? this.stateDuration : 0.4;
     const u = Math.max(0, Math.min(1, 1 - this.stateTimer / dur));
 
+    if (this.state === 'standoff') {
+      out.state = 'idle';
+      out.progress = 0;
+      return;
+    }
+    if (this.state === 'ready_beat') {
+      // Crisp 0.45s weapon-draw guard flourish before combat begins.
+      out.state = 'parry';
+      out.progress = u;
+      return;
+    }
     if (this.state === 'stagger') {
       out.state = 'stagger';
       out.progress = u;
@@ -399,12 +595,18 @@ export class BossController {
 
     const kind = this.activeMove?.attackKind;
     if (this.state === 'windup') {
-      if (kind === 'slam_ring' || kind === 'leap_slam') {
+      if (kind === 'pushback_pulse') {
+        out.state = 'phase_shift';
+        out.progress = u * 0.35;
+      } else if (kind === 'backstep_dash') {
+        out.state = 'dash';
+        out.progress = u * 0.25;
+      } else if (kind === 'slam_ring' || kind === 'leap_slam') {
         out.state = 'slam';
-        out.progress = u * 0.36;
-      } else if (kind === 'thrust' || kind === 'dash_slash') {
+        out.progress = u * 0.38;
+      } else if (kind === 'thrust') {
         out.state = 'thrust';
-        out.progress = u * 0.28;
+        out.progress = u * 0.30;
       } else if (
         kind === 'radial_burst' ||
         kind === 'fan_volley' ||
@@ -415,19 +617,26 @@ export class BossController {
         out.state = 'spiral_cast';
         out.progress = u * 0.25;
       } else {
+        // Coils smoothly back to the peak of windup (0.23) for arc & dash_slash.
         out.state = 'slash';
-        out.progress = u * 0.22;
+        out.progress = u * 0.23;
       }
       return;
     }
 
     if (this.state === 'active') {
-      if (kind === 'slam_ring' || kind === 'leap_slam') {
+      if (kind === 'pushback_pulse') {
+        out.state = 'phase_shift';
+        out.progress = 0.35 + u * 0.65;
+      } else if (kind === 'backstep_dash') {
+        out.state = 'dash';
+        out.progress = 0.25 + u * 0.75;
+      } else if (kind === 'slam_ring' || kind === 'leap_slam') {
         out.state = 'slam';
-        out.progress = 0.38 + u * 0.34;
+        out.progress = 0.38 + u * 0.32;
       } else if (kind === 'thrust') {
         out.state = 'thrust';
-        out.progress = 0.30 + u * 0.42;
+        out.progress = 0.30 + u * 0.38;
       } else if (
         kind === 'radial_burst' ||
         kind === 'fan_volley' ||
@@ -438,8 +647,9 @@ export class BossController {
         out.state = 'spiral_cast';
         out.progress = 0.25 + u * 0.75;
       } else {
+        // Sweeps cleanly across the 0.23..0.54 active arc so u = 0.50 is exact zenith!
         out.state = 'slash';
-        out.progress = 0.23 + u * 0.38;
+        out.progress = 0.23 + u * 0.31;
       }
       return;
     }
@@ -464,7 +674,12 @@ export class BossController {
   ): void {
     // 1. Check HP threshold for next phase transition (supports 2-phase and 3-phase bosses).
     const nextPhaseIdx = this.phaseIndex + 1;
-    if (nextPhaseIdx < this.def.phases.length && this.state !== 'phase_shift') {
+    if (
+      nextPhaseIdx < this.def.phases.length &&
+      this.state !== 'phase_shift' &&
+      this.state !== 'standoff' &&
+      this.state !== 'ready_beat'
+    ) {
       const nextPhase = this.def.phases[nextPhaseIdx];
       const hpRatio = enemy.maxHp > 0 ? enemy.hp / enemy.maxHp : 0;
       if (hpRatio <= nextPhase.thresholdHpRatio) {
@@ -485,26 +700,92 @@ export class BossController {
     if (this.punishCooldown > 0) {
       this.punishCooldown = Math.max(0, this.punishCooldown - dt);
     }
+    if (this.pushbackCooldown > 0) {
+      this.pushbackCooldown = Math.max(0, this.pushbackCooldown - dt);
+    }
+
+    // Guard against non-finite positions or timers so the boss state machine can never lock or poison NaN.
+    if (!Number.isFinite(enemy.x) || !Number.isFinite(enemy.y)) {
+      enemy.x = this.arenaX;
+      enemy.y = this.arenaZ;
+      enemy.vx = 0;
+      enemy.vy = 0;
+      enemy.kbx = 0;
+      enemy.kby = 0;
+    }
+    if (!Number.isFinite(this.stateTimer)) {
+      this.stateTimer = 0;
+    }
 
     const dx = ctx.playerX - enemy.x;
     const dz = ctx.playerZ - enemy.y;
-    const dist = Math.hypot(dx, dz) || 1e-5;
-    const nx = dx / dist;
-    const nz = dz / dist;
+    const rawDist = Math.hypot(dx, dz);
+    const dist = Number.isFinite(rawDist) ? rawDist : 0;
+    const nx = rawDist > 0.0001 ? dx / rawDist : 0;
+    const nz = rawDist > 0.0001 ? dz / rawDist : 1;
     const phase = this.currentPhase;
     const rateMult = Math.max(0.25, phase.attackRateMult);
     const allowBulletHell = phase.enableBulletHell === true;
 
-    // Track kiting duration whenever aggroed and player stays > 9.5u outside melee range.
-    if (this.state !== 'idle' && this.state !== 'phase_shift' && this.state !== 'stagger') {
+    // Track kiting & close-range melee hugging timers during active combat.
+    if (
+      this.state !== 'standoff' &&
+      this.state !== 'ready_beat' &&
+      this.state !== 'idle' &&
+      this.state !== 'phase_shift' &&
+      this.state !== 'stagger'
+    ) {
       if (dist > KITING_RANGE_THRESHOLD) {
         this.kitingTimer += dt;
       } else {
         this.kitingTimer = Math.max(0, this.kitingTimer - dt * 2.0);
       }
+
+      if (dist <= CLOSE_RANGE_THRESHOLD) {
+        this.closeRangeTimer += dt;
+      } else {
+        this.closeRangeTimer = Math.max(0, this.closeRangeTimer - dt * 1.8);
+      }
     }
 
     switch (this.state) {
+      case 'standoff': {
+        enemy.vx = 0;
+        enemy.vy = 0;
+        enemy.attackHitRadius = 0;
+        enemy.state = 'pre_fight';
+        const distToArena = Math.hypot(ctx.playerX - this.arenaX, ctx.playerZ - this.arenaZ);
+        if (!this.standoffDialogueActive) {
+          if (distToArena <= this.arenaRadius + 1.0) {
+            const lines = this.getPreFightDialogue(ctx.foundRoninShrine);
+            this.standoffDialogueActive = true;
+            this.standoffLineIndex = 0;
+            this.standoffLineTimer = STANDOFF_LINE_HOLD_SECONDS;
+            ctx.onStandoffLine(this.def.displayName, lines[0]);
+          }
+        } else {
+          this.standoffLineTimer -= dt;
+          if (this.standoffLineTimer <= 0) {
+            this.advanceStandoffDialogue(enemy, ctx);
+          }
+        }
+        break;
+      }
+
+      case 'ready_beat': {
+        enemy.vx = 0;
+        enemy.vy = 0;
+        enemy.attackHitRadius = 0;
+        enemy.state = 'pre_fight';
+        this.stateTimer -= dt;
+        if (this.stateTimer <= 0) {
+          this.state = 'chase';
+          enemy.state = 'chase';
+          ctx.onStandoffCombatStart(enemy);
+        }
+        break;
+      }
+
       case 'phase_shift': {
         enemy.vx = 0;
         enemy.vy = 0;
@@ -535,7 +816,7 @@ export class BossController {
         enemy.vx = 0;
         enemy.vy = 0;
         enemy.state = 'idle';
-        // Stay poised in the arena until the player crosses the south arena threshold.
+        // Re-engage once player returns inside the arena threshold.
         const distToArena = Math.hypot(ctx.playerX - this.arenaX, ctx.playerZ - this.arenaZ);
         if (distToArena <= this.arenaRadius + 1.5) {
           this.state = 'chase';
@@ -559,8 +840,33 @@ export class BossController {
           enemy.vx = 0;
           enemy.vy = 0;
           this.kitingTimer = 0;
+          this.closeRangeTimer = 0;
+          this.consecutiveMeleeCount = 0;
+          this.postSpacingBias = 'none';
           this.pendingFlaskPunish = false;
           break;
+        }
+        // Post-pushback / spacing rotation: immediately follow with backstep-volley or wide dash-attack.
+        if (this.postSpacingBias !== 'none') {
+          const bias = this.postSpacingBias;
+          this.postSpacingBias = 'none';
+          if (bias === 'backstep_volley') {
+            if (dist < 6.2) {
+              this.startMoveWindup(BOSS_BACKSTEP_DASH_MOVE, enemy, nx, nz, rateMult, ctx, false);
+              break;
+            }
+            const volley = this.pickSpacingVolleyMove(allowBulletHell);
+            if (volley) {
+              this.startMoveWindup(volley, enemy, nx, nz, rateMult, ctx, false);
+              break;
+            }
+          } else {
+            const dashAtk = this.pickDashAttackMove(allowBulletHell);
+            if (dashAtk) {
+              this.startMoveWindup(dashAtk, enemy, nx, nz, rateMult, ctx, false);
+              break;
+            }
+          }
         }
         if (
           this.punishCooldown <= 0 &&
@@ -571,13 +877,38 @@ export class BossController {
             this.pendingFlaskPunish = false;
             this.kitingTimer = 0;
             this.punishCooldown = PUNISH_COOLDOWN_SECONDS;
-            this.startMoveWindup(punisher, enemy, nx, nz, rateMult, ctx);
+            this.startMoveWindup(punisher, enemy, nx, nz, rateMult, ctx, false);
+            break;
+          }
+        }
+        // Close-range anti-hug AI: after 2 consecutive short melee exchanges OR >3.2s hugging close,
+        // trigger a non-damaging AOE pushback pulse (or backstep-volley / dash-attack instead of a 3rd short swing).
+        if (
+          dist <= CLOSE_RANGE_THRESHOLD + 0.5 &&
+          (this.consecutiveMeleeCount >= 2 || this.closeRangeTimer > CLOSE_RANGE_TRIGGER_SECONDS)
+        ) {
+          this.consecutiveMeleeCount = 0;
+          this.closeRangeTimer = 0;
+          if (this.pushbackCooldown <= 0 && (this.nextRand() < 0.65 || dist <= 3.6)) {
+            this.pushbackCooldown = PUSHBACK_COOLDOWN_SECONDS;
+            this.postSpacingBias = this.nextRand() < 0.52 ? 'backstep_volley' : 'dash_attack';
+            this.startMoveWindup(BOSS_PUSHBACK_PULSE_MOVE, enemy, nx, nz, rateMult, ctx, false);
+            break;
+          }
+          // Instead of a 3rd short swing, rotate into backstep-dash -> volley OR wide dash-attack.
+          if (this.nextRand() < 0.52) {
+            this.startMoveWindup(BOSS_BACKSTEP_DASH_MOVE, enemy, nx, nz, rateMult, ctx, false);
+            break;
+          }
+          const dashAtk = this.pickDashAttackMove(allowBulletHell);
+          if (dashAtk) {
+            this.startMoveWindup(dashAtk, enemy, nx, nz, rateMult, ctx, false);
             break;
           }
         }
         const chosen = this.pickWeightedMove(dist, allowBulletHell);
         if (chosen) {
-          this.startMoveWindup(chosen, enemy, nx, nz, rateMult, ctx);
+          this.startMoveWindup(chosen, enemy, nx, nz, rateMult, ctx, false);
         } else {
           const moveSpeed = baseSpeed * phase.moveSpeedMult;
           enemy.vx = nx * moveSpeed;
@@ -590,11 +921,17 @@ export class BossController {
       case 'windup': {
         enemy.vx = 0;
         enemy.vy = 0;
+        enemy.attackHitRadius = 0;
         enemy.state = 'telegraph';
         this.stateTimer -= dt;
         enemy.stateTimer = Math.max(0, this.stateTimer);
-        if (this.stateTimer <= 0 && this.activeMove) {
-          this.enterMoveActive(this.activeMove, enemy, nx, nz, rateMult, ctx);
+        if (this.stateTimer <= 0) {
+          if (this.activeMove) {
+            this.enterMoveActive(this.activeMove, enemy, nx, nz, rateMult, ctx);
+          } else {
+            this.state = 'chase';
+            enemy.state = 'chase';
+          }
         }
         break;
       }
@@ -605,6 +942,15 @@ export class BossController {
         this.stateTimer -= dt;
         enemy.stateTimer = Math.max(0, this.stateTimer);
 
+        // Sync melee hitbox strictly to the swing zenith/apex (0.35..0.65, centered at 0.50).
+        if (this.activeMoveHitRadius > 0.05 && !this.moveHitConsumed) {
+          const ap = this.activeProgress;
+          enemy.attackHitRadius =
+            ap >= ZENITH_PARRY_START && ap <= ZENITH_PARRY_END ? this.activeMoveHitRadius : 0;
+        } else {
+          enemy.attackHitRadius = 0;
+        }
+
         if (move) {
           if (move.attackKind === 'spiral_barrage') {
             this.tickSpiralBarrage(dt, move, enemy, ctx);
@@ -614,6 +960,35 @@ export class BossController {
         }
 
         if (this.stateTimer <= 0) {
+          // Immediately follow pushback_pulse or backstep_dash with a ranged volley or wide dash-attack!
+          if (move?.attackKind === 'pushback_pulse') {
+            const bias = this.postSpacingBias;
+            this.postSpacingBias = 'none';
+            if (bias === 'backstep_volley') {
+              if (dist < 6.4) {
+                this.startMoveWindup(BOSS_BACKSTEP_DASH_MOVE, enemy, nx, nz, rateMult, ctx, true);
+                break;
+              }
+              const volley = this.pickSpacingVolleyMove(allowBulletHell);
+              if (volley) {
+                this.startMoveWindup(volley, enemy, nx, nz, rateMult, ctx, true);
+                break;
+              }
+            } else {
+              const dashAtk = this.pickDashAttackMove(allowBulletHell);
+              if (dashAtk) {
+                this.startMoveWindup(dashAtk, enemy, nx, nz, rateMult, ctx, true);
+                break;
+              }
+            }
+          } else if (move?.attackKind === 'backstep_dash') {
+            const volley = this.pickSpacingVolleyMove(allowBulletHell);
+            if (volley) {
+              this.startMoveWindup(volley, enemy, nx, nz, rateMult, ctx, true);
+              break;
+            }
+          }
+
           // Dynamic combo branching / feints (zero allocations): Phase 2/3 boosts branch probability +20%.
           if (move?.branches && move.branches.length > 0) {
             const baseChance = move.branchChance ?? 0.55;
@@ -621,7 +996,7 @@ export class BossController {
             if (this.nextRand() < effChance) {
               const branched = this.pickBranchMove(move.branches, dist, allowBulletHell);
               if (branched) {
-                this.startMoveWindup(branched, enemy, nx, nz, rateMult, ctx);
+                this.startMoveWindup(branched, enemy, nx, nz, rateMult, ctx, true);
                 break;
               }
             }
@@ -629,7 +1004,7 @@ export class BossController {
           if (move?.chainTo && this.phaseIndex >= (move.chainMinPhase ?? 0)) {
             const nextMove = this.findMoveById(move.chainTo);
             if (nextMove) {
-              this.startMoveWindup(nextMove, enemy, nx, nz, rateMult, ctx);
+              this.startMoveWindup(nextMove, enemy, nx, nz, rateMult, ctx, true);
               break;
             }
           }
@@ -640,6 +1015,7 @@ export class BossController {
           this.stateDuration = rec;
           this.stateTimer = rec;
           this.activeMove = null;
+          this.activeMoveHitRadius = 0;
           this.moveHitConsumed = true;
           enemy.state = 'recover';
           enemy.stateTimer = rec;
@@ -653,6 +1029,7 @@ export class BossController {
       case 'recovery': {
         enemy.vx = 0;
         enemy.vy = 0;
+        enemy.attackHitRadius = 0;
         enemy.state = 'recover';
         this.stateTimer -= dt;
         enemy.stateTimer = Math.max(0, this.stateTimer);
@@ -669,7 +1046,7 @@ export class BossController {
             this.pendingFlaskPunish = false;
             this.kitingTimer = 0;
             this.punishCooldown = PUNISH_COOLDOWN_SECONDS;
-            this.startMoveWindup(punisher, enemy, nx, nz, rateMult, ctx);
+            this.startMoveWindup(punisher, enemy, nx, nz, rateMult, ctx, false);
             break;
           }
         }
@@ -689,10 +1066,14 @@ export class BossController {
     this.stateDuration = PHASE_SHIFT_DURATION;
     this.stateTimer = PHASE_SHIFT_DURATION;
     this.activeMove = null;
+    this.activeMoveHitRadius = 0;
     this.moveFired = false;
     this.moveHitConsumed = true;
     this.posture = 0;
     this.kitingTimer = 0;
+    this.closeRangeTimer = 0;
+    this.consecutiveMeleeCount = 0;
+    this.postSpacingBias = 'none';
     this.pendingFlaskPunish = false;
 
     enemy.state = 'phase_transition';
@@ -735,9 +1116,11 @@ export class BossController {
     nz: number,
     rateMult: number,
     ctx: BossCombatContext,
+    isChained: boolean,
   ): void {
-    const windup = Math.max(0.18, move.windup / rateMult);
+    const windup = Math.max(0.16, move.windup / rateMult);
     this.activeMove = move;
+    this.activeMoveHitRadius = 0;
     this.moveFired = false;
     this.moveHitConsumed = false;
     this.state = 'windup';
@@ -745,6 +1128,17 @@ export class BossController {
     this.stateTimer = windup;
     this.aimDirX = nx;
     this.aimDirZ = nz;
+
+    // Track consecutive neutral close-range melee exchanges for spacing pushbacks / dash variety.
+    if (!isChained) {
+      const isShortMelee =
+        (move.attackKind === 'arc' || move.attackKind === 'thrust') && move.maxRange <= 8.5;
+      if (isShortMelee) {
+        this.consecutiveMeleeCount += 1;
+      } else {
+        this.consecutiveMeleeCount = 0;
+      }
+    }
 
     enemy.state = 'telegraph';
     enemy.stateTimer = windup;
@@ -777,14 +1171,17 @@ export class BossController {
     rateMult: number,
     ctx: BossCombatContext,
   ): void {
-    const activeDur = Math.max(0.12, move.active / rateMult);
+    const activeDur = Math.max(0.14, move.active / rateMult);
     this.state = 'active';
     this.stateDuration = activeDur;
     this.stateTimer = activeDur;
     this.moveHitConsumed = false;
+    this.activeMoveHitRadius = 0;
     enemy.state = 'attack';
     enemy.stateTimer = activeDur;
     enemy.attackDuration = activeDur;
+    // Never fire melee contact at activeProgress = 0.0; zenith window opens at 0.35..0.65.
+    enemy.attackHitRadius = 0;
 
     // Apply optional angular offset for zigzag dashes & feint steps.
     const offset = move.dashAngleOffset ?? 0;
@@ -802,8 +1199,62 @@ export class BossController {
     const aimAngle = Math.atan2(nz, nx);
     const dmg = move.damage ?? enemy.damageOverride ?? 20;
 
+    if (move.attackKind === 'pushback_pulse') {
+      enemy.vx = 0;
+      enemy.vy = 0;
+      if (!this.moveFired) {
+        this.moveFired = true;
+        // Expanding silver-white wind/shockwave ring: 0 damage, smooth ~6.5u player pushback.
+        ctx.hazardPool.spawnShockwaveRing(
+          enemy.x,
+          enemy.y,
+          move.ringMaxRadius ?? 8.4,
+          16.5,
+          1.1,
+          0,
+          move.zoneColorHex ?? 0xe6f0ff,
+          PUSHBACK_RING_IMPULSE,
+        );
+      }
+      return;
+    }
+
+    if (move.attackKind === 'backstep_dash') {
+      // Backstep 6-8 units away from the player, steering tangentially if near the arena rim.
+      let retX = -nx;
+      let retZ = -nz;
+      const projX = enemy.x + retX * 6.5 - this.arenaX;
+      const projZ = enemy.y + retZ * 6.5 - this.arenaZ;
+      const maxR = Math.max(5.5, this.arenaRadius - 2.2);
+      if (projX * projX + projZ * projZ > maxR * maxR) {
+        // Blend tangentially around arena center so the boss never pins itself into the wall.
+        const toCX = this.arenaX - enemy.x;
+        const toCZ = this.arenaZ - enemy.y;
+        const toCLen = Math.hypot(toCX, toCZ);
+        const cDirX = toCLen > 0.0001 ? toCX / toCLen : 0;
+        const cDirZ = toCLen > 0.0001 ? toCZ / toCLen : 1;
+        const perpX = -nz;
+        const perpZ = nx;
+        const side = perpX * toCX + perpZ * toCZ >= 0 ? 1 : -1;
+        retX = perpX * side * 0.8 + cDirX * 0.6;
+        retZ = perpZ * side * 0.8 + cDirZ * 0.6;
+        const rLen = Math.hypot(retX, retZ);
+        if (rLen > 0.0001) {
+          retX /= rLen;
+          retZ /= rLen;
+        } else {
+          retX = 0;
+          retZ = 1;
+        }
+      }
+      const speedMag = Math.abs(move.lungeSpeed) || 26.0;
+      enemy.vx = retX * speedMag;
+      enemy.vy = retZ * speedMag;
+      return;
+    }
+
     if (move.attackKind === 'arc' || move.attackKind === 'thrust' || move.attackKind === 'dash_slash') {
-      enemy.attackHitRadius =
+      this.activeMoveHitRadius =
         move.hitRadius ??
         (move.attackKind === 'arc' ? 2.5 : move.attackKind === 'dash_slash' ? 2.3 : 1.85);
       enemy.vx = moveX * move.lungeSpeed;
@@ -828,8 +1279,8 @@ export class BossController {
       return;
     }
 
-    // Non-melee hazard emitters set melee contact hit radius only when moving forward aggressively.
-    enemy.attackHitRadius = move.lungeSpeed > 2.0 ? (move.hitRadius ?? 1.6) : 0;
+    // Non-melee hazard emitters set zenith melee contact radius only when lunging forward.
+    this.activeMoveHitRadius = move.lungeSpeed > 2.0 ? (move.hitRadius ?? 1.6) : 0;
     enemy.vx = moveX * move.lungeSpeed;
     enemy.vy = moveZ * move.lungeSpeed;
 
@@ -1032,6 +1483,72 @@ export class BossController {
       if (roll <= 0) return target;
     }
     return null;
+  }
+
+  /** Zero-allocation lookup for a ranged/bullet-hell volley after a pushback or backstep. */
+  private pickSpacingVolleyMove(allowBulletHell: boolean): BossMoveDef | null {
+    const moves = this.def.moves;
+    let totalWeight = 0;
+    for (let i = 0; i < moves.length; i++) {
+      const m = moves[i];
+      if (!this.isSpacingVolleyCandidate(m, allowBulletHell)) continue;
+      totalWeight += Math.max(10, m.weight);
+    }
+    if (totalWeight <= 0) return null;
+
+    let roll = this.nextRand() * totalWeight;
+    for (let i = 0; i < moves.length; i++) {
+      const m = moves[i];
+      if (!this.isSpacingVolleyCandidate(m, allowBulletHell)) continue;
+      roll -= Math.max(10, m.weight);
+      if (roll <= 0) return m;
+    }
+    return null;
+  }
+
+  private isSpacingVolleyCandidate(m: BossMoveDef, allowBulletHell: boolean): boolean {
+    if (this.phaseIndex < m.minPhase) return false;
+    if (m.maxPhase !== undefined && this.phaseIndex > m.maxPhase) return false;
+    if (!this.isBulletHellAllowed(m, allowBulletHell)) return false;
+    return (
+      m.attackKind === 'fan_volley' ||
+      m.attackKind === 'radial_burst' ||
+      m.attackKind === 'sweeping_wall' ||
+      m.attackKind === 'spiral_barrage' ||
+      m.attackKind === 'double_spiral' ||
+      m.attackKind === 'bramble'
+    );
+  }
+
+  /** Zero-allocation lookup for a wide dash-attack (`dash_slash` / `leap_slam` / gap-closer). */
+  private pickDashAttackMove(allowBulletHell: boolean): BossMoveDef | null {
+    const moves = this.def.moves;
+    let totalWeight = 0;
+    for (let i = 0; i < moves.length; i++) {
+      const m = moves[i];
+      if (!this.isDashAttackCandidate(m, allowBulletHell)) continue;
+      totalWeight += Math.max(10, m.weight);
+    }
+    if (totalWeight <= 0) return null;
+
+    let roll = this.nextRand() * totalWeight;
+    for (let i = 0; i < moves.length; i++) {
+      const m = moves[i];
+      if (!this.isDashAttackCandidate(m, allowBulletHell)) continue;
+      roll -= Math.max(10, m.weight);
+      if (roll <= 0) return m;
+    }
+    return null;
+  }
+
+  private isDashAttackCandidate(m: BossMoveDef, allowBulletHell: boolean): boolean {
+    if (this.phaseIndex < m.minPhase) return false;
+    if (m.maxPhase !== undefined && this.phaseIndex > m.maxPhase) return false;
+    if (!this.isBulletHellAllowed(m, allowBulletHell)) return false;
+    return (
+      m.weight > 0 &&
+      (m.attackKind === 'dash_slash' || m.attackKind === 'leap_slam' || m.isGapCloser === true)
+    );
   }
 
   /** Zero-allocation reactive lookup for a flask punisher or gap-closer move. */

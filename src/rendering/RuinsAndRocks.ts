@@ -18,22 +18,24 @@ import {
   type ProceduralNormalKind,
 } from './ProceduralNormals';
 
-/** Shared coordinates for the flat (y = 0) 18 x 22 off-map Mini-Dungeon chamber. */
+/** Shared fallback coordinates for the flat (y = 0) off-map Multi-Room Crypt at `(260, 0)`. */
 export const DUNGEON_CHAMBER = {
-  centerX: 240,
+  centerX: 260,
   centerZ: 0,
-  width: 18,
-  length: 22,
-  spawnX: 240,
-  spawnZ: -7.5,
-  exitArchX: 240,
-  exitArchZ: -10.4,
-  guardX: 240,
-  guardZ: -1.2,
-  loreX: 235.6,
-  loreZ: 3.8,
-  boonX: 240,
-  boonZ: 5.4,
+  width: 56,
+  length: 58,
+  spawnX: 260,
+  spawnZ: -26.5,
+  exitArchX: 260,
+  exitArchZ: -30.2,
+  guardX: 281.6,
+  guardZ: 3.4,
+  loreX: 283.2,
+  loreZ: -4.6,
+  boonX: 282.0,
+  boonZ: 10.2,
+  puzzleX: 237.5,
+  puzzleZ: 2.0,
 } as const;
 
 export interface OutdoorTorchSocket {
@@ -45,7 +47,7 @@ export interface OutdoorTorchSocket {
 }
 
 export interface ProceduralStructuresOptions {
-  /** Extra outdoor dungeon entrance archway (used on non-valley Level 3 wheatfield). */
+  /** Extra outdoor dungeon entrance archway (used on non-valley layouts when a dungeon exists). */
   extraDungeonEntrance?: DungeonEntrance | null;
   /** Whether to batch the off-map procedural dungeon into the same <= 5 draw calls. */
   includeOffMapChamber?: boolean;
@@ -60,6 +62,11 @@ export interface ProceduralStructuresOptions {
     arena: BossArena;
     runUp: BossRunUp;
     dungeonEntrance?: DungeonEntrance | null;
+  } | null;
+  /** Optional lone weathered roadside Buried Shrine Waystone (Level 3 Ronin secret lore). */
+  roadsideShrine?: {
+    x: number;
+    z: number;
   } | null;
 }
 
@@ -2204,17 +2211,19 @@ function addTorchSconceBracket(
 }
 
 /**
- * Build the seeded procedural off-map Mini-Dungeon chamber at `(240, 0)` from a
- * `DungeonLayout` (Pillared Nave, L-Shaped Catacomb, Cross-Vault Crypt, or Split-Hall Cloister).
- * Every slab, wall, arch, pillar, rubble pile, altar, waystone, and iron torch sconce bracket
- * is pushed directly into `ctx.mergedBuckets` so total static ruin draw calls remain <= 5.
+ * Build the seeded procedural off-map Multi-Room Crypt at `(260, 0)` from a
+ * `DungeonLayout` (4 interconnected rooms: Entry Antechamber, Main Nave / Crossroads,
+ * Boon & Lore Sanctum, and Octagonal Sealed Puzzle Chamber).
+ * Every slab, wall, arch, pillar, rubble pile, altar, waystone, puzzle seal pedestal,
+ * and iron torch sconce bracket is pushed directly into `ctx.mergedBuckets` so total
+ * static ruin draw calls remain <= 5.
  */
 function buildOffMapDungeonChamber(
   ctx: RuinBuildCtx,
   layout: DungeonLayout,
   rand: () => number,
 ): void {
-  // 1. Floor slabs, stone runners & raised sanctuary dais.
+  // 1. Floor slabs, stone runners & raised sanctuary/octagonal puzzle dais.
   for (let i = 0; i < layout.floors.length; i++) {
     const fl = layout.floors[i];
     const isTrim = fl.material === 'trim';
@@ -2224,7 +2233,7 @@ function buildOffMapDungeonChamber(
     const topL = isTrim ? fl.length - 0.5 : isWall ? fl.length - 0.3 : fl.length;
     const floorGeo = createTaperedBoxGeometry(fl.width, fl.length, topW, topL, slabH);
     const mat = isTrim ? ctx.stoneTrimMat : isWall ? ctx.stoneWallMat : ctx.stoneDarkMat;
-    addSeatedMesh(ctx, floorGeo, mat, fl.x, fl.z, fl.yOffset ?? 0.08, 0, 0, 0, 1, 1, 1, {
+    addSeatedMesh(ctx, floorGeo, mat, fl.x, fl.z, fl.yOffset ?? 0.08, fl.rotY ?? 0, 0, 0, 1, 1, 1, {
       baseDarkness: isTrim ? 0.15 : 0,
       uniformShade: isTrim ? 0.82 : isWall ? 0.78 : 0.70,
     });
@@ -2337,11 +2346,96 @@ function buildOffMapDungeonChamber(
   addSeatedMesh(ctx, steleShaft, ctx.stoneTrimMat, lx, ly, 1.48, 0.22, 0, 0, 1, 1, 1, { baseDarkness: 0.30 });
   ctx.colliders.push({ x: lx, y: ly, radius: 0.72 });
 
-  // 8. Wall/pillar-mounted iron torch sconces (merged into the same <= 5 draw-call static batch).
+  // 8. Room 4 Sealed Puzzle Chamber — Dormant Seal Pedestal (future alt-ending offering hook).
+  const px = layout.puzzlePedestalPos.x;
+  const py = layout.puzzlePedestalPos.z;
+  // Two crossed octagonal stepped base slabs.
+  for (let m = 0; m < 2; m++) {
+    const baseGeo = createTaperedBoxGeometry(2.15, 2.15, 1.88, 1.88, 0.34);
+    addSeatedMesh(ctx, baseGeo, ctx.stoneDarkMat, px, py, 0.36 + m * 0.004, (m * Math.PI) / 4, 0, 0, 1, 1, 1, {
+      baseDarkness: 0.44,
+    });
+  }
+  const sealPillar = createTaperedBoxGeometry(1.18, 1.18, 0.96, 0.96, 0.98);
+  addSeatedMesh(ctx, sealPillar, ctx.stoneWallMat, px, py, 0.98, Math.PI * 0.125, 0, 0, 1, 1, 1, {
+    baseDarkness: 0.34,
+  });
+  const sealCap = createTaperedBoxGeometry(1.48, 1.48, 1.56, 1.56, 0.24, 0, 0.05);
+  addSeatedMesh(ctx, sealCap, ctx.stoneTrimMat, px, py, 1.56, Math.PI * 0.125, 0, 0, 1, 1, 1, {
+    baseDarkness: 0.18,
+  });
+  // Three recessed dormant offering sockets arranged in a triangle atop the seal slab.
+  for (let r = 0; r < 3; r++) {
+    const a = (r * Math.PI * 2) / 3 + Math.PI * 0.5;
+    const rx = px + Math.cos(a) * 0.44;
+    const ry = py + Math.sin(a) * 0.44;
+    const sockGeo = createTaperedBoxGeometry(0.24, 0.24, 0.18, 0.18, 0.12);
+    addSeatedMesh(ctx, sockGeo, ctx.stoneDarkMat, rx, ry, 1.72, a, 0, 0, 1, 1, 1, {
+      baseDarkness: 0.2,
+      uniformShade: 0.46,
+    });
+  }
+  ctx.colliders.push({ x: px, y: py, radius: 1.05 });
+
+  // 9. Wall/pillar-mounted iron torch sconces (merged into the same <= 5 draw-call static batch).
   for (let i = 0; i < layout.torches.length; i++) {
     const t = layout.torches[i];
     addTorchSconceBracket(ctx, t.x, t.z, t.y, t.rotY);
   }
+}
+
+/**
+ * Weathered carved roadside Buried Shrine Waystone (Level 3 Lantern Walk secret Ronin lore).
+ * Merged directly into `ctx.mergedBuckets` (zero extra draw calls).
+ */
+function addRoadsideShrineWaystone(
+  ctx: RuinBuildCtx,
+  wx: number,
+  wy: number,
+  rand: () => number,
+): void {
+  const rotY = 0.42;
+  // Low mossy stone base & stepped plinth.
+  const stepGeo = createTaperedBoxGeometry(2.1, 1.9, 1.85, 1.65, 0.24);
+  addSeatedMesh(ctx, stepGeo, ctx.stoneDarkMat, wx, wy, 0.12, rotY, 0, 0, 1, 1, 1, {
+    baseDarkness: 0.48,
+  });
+  const plinthGeo = createTaperedBoxGeometry(1.32, 1.12, 1.12, 0.96, 0.34);
+  addSeatedMesh(ctx, plinthGeo, ctx.stoneWallMat, wx, wy, 0.38, rotY, 0, 0, 1, 1, 1, {
+    baseDarkness: 0.42,
+  });
+  // Tall weathered inscribed stele monolith slightly leaning with age.
+  const steleGeo = createTaperedBoxGeometry(0.76, 0.44, 0.54, 0.32, 2.25, 0.06, 0.055);
+  addSeatedMesh(ctx, steleGeo, ctx.stoneTrimMat, wx, wy, 1.56, rotY, 0.03, -0.05, 1, 1, 1, {
+    baseDarkness: 0.30,
+  });
+  // Dark carved inscription tablet face on the path-facing side.
+  const tabletGeo = createTaperedBoxGeometry(0.46, 0.10, 0.40, 0.08, 1.18);
+  addSeatedMesh(
+    ctx,
+    tabletGeo,
+    ctx.stoneDarkMat,
+    wx + Math.cos(rotY) * 0.06 + Math.sin(rotY) * 0.20,
+    wy + Math.sin(rotY) * 0.06 - Math.cos(rotY) * 0.20,
+    1.50,
+    rotY,
+    0.03,
+    -0.05,
+    1,
+    1,
+    1,
+    { baseDarkness: 0.18, uniformShade: 0.46 },
+  );
+  // Small weathered stone offering basin + scattered shrine rubble beside the plinth.
+  const bowlGeo = createTaperedBoxGeometry(0.42, 0.42, 0.56, 0.56, 0.30);
+  addSeatedMesh(ctx, bowlGeo, ctx.stoneWallMat, wx + 0.85, wy - 0.42, 0.24, rotY + 0.3, 0, 0, 1, 1, 1, {
+    baseDarkness: 0.40,
+  });
+  addRubblePile(ctx, wx - 0.95, wy + 0.55, 3, 0.72, rand, true);
+
+  ctx.colliders.push({ x: wx, y: wy, radius: 0.78 });
+  ctx.grassExclusions.push({ x: wx, y: wy, radius: 1.45 });
+  ctx.grassDarkSpots.push({ x: wx, y: wy, radius: 2.35, strength: 0.40 });
 }
 
 /** Build instanced sculpted rock batches for riverBoulders, bankStones, and hillOutcrops. */
@@ -2507,6 +2601,267 @@ function addFlushSlab(
   addSeatedMesh(ctx, geo, mat, wx, wy, slabH * 0.5, rotY, 0, 0, 1, 1, 1, {
     baseDarkness: 0.14,
   });
+}
+
+/**
+ * Build an individual weathered rectangular/trapezoidal flagstone slab with
+ * darkened beveled perimeter edges and per-stone vertex-color luminance variation
+ * (`0.68..0.95`) so boss lead-ups read with rich masonry texture in ASCII without
+ * uniform dot-grids or movement shuddering.
+ */
+function createWeatheredFlagstoneGeometry(
+  w: number,
+  d: number,
+  h: number,
+  lumaMul: number,
+  rand: () => number,
+): THREE.BufferGeometry {
+  const bevel = Math.min(0.11, Math.min(w, d) * 0.10);
+  const hwB = w * 0.5;
+  const hdB = d * 0.5;
+  const hwT = Math.max(0.22, hwB - bevel);
+  const hdT = Math.max(0.22, hdB - bevel);
+  const hh = h * 0.5;
+
+  // Subtle hand-cut trapezoidal corner jitter so stones never align into a rigid grid.
+  const jX0 = (rand() - 0.5) * Math.min(0.18, w * 0.10);
+  const jX1 = (rand() - 0.5) * Math.min(0.18, w * 0.10);
+  const jZ0 = (rand() - 0.5) * Math.min(0.14, d * 0.09);
+  const jZ1 = (rand() - 0.5) * Math.min(0.14, d * 0.09);
+
+  // Bottom 4 corners (0..3) and beveled top 4 corners (4..7)
+  const v: Array<[number, number, number]> = [
+    [-hwB + jX0, -hh, -hdB + jZ0],
+    [hwB + jX1, -hh, -hdB - jZ0],
+    [hwB - jX0, -hh, hdB + jZ1],
+    [-hwB - jX1, -hh, hdB - jZ1],
+    [-hwT + jX0, hh, -hdT + jZ0],
+    [hwT + jX1, hh, -hdT - jZ0],
+    [hwT - jX0, hh, hdT + jZ1],
+    [-hwT - jX1, hh, hdT - jZ1],
+  ];
+
+  // Center vertex on top face gives subtle radial bevel darkening toward slab edges.
+  const topCenter: [number, number, number] = [0, hh + 0.008, 0];
+
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const colors: number[] = [];
+
+  const pushTri = (
+    a: [number, number, number],
+    b: [number, number, number],
+    c: [number, number, number],
+    shadeA: number,
+    shadeB: number,
+    shadeC: number,
+  ): void => {
+    positions.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
+    uvs.push(
+      a[0] * 0.55 + 0.5, a[2] * 0.55 + 0.5,
+      b[0] * 0.55 + 0.5, b[2] * 0.55 + 0.5,
+      c[0] * 0.55 + 0.5, c[2] * 0.55 + 0.5,
+    );
+    colors.push(
+      shadeA, shadeA, shadeA,
+      shadeB, shadeB, shadeB,
+      shadeC, shadeC, shadeC,
+    );
+  };
+
+  // Top face split into 4 triangles meeting at topCenter: bright center, darkened beveled rim.
+  const centerShade = clamp(lumaMul, 0.68, 0.95);
+  const edgeShade = clamp(lumaMul * 0.78, 0.52, 0.80);
+  const skirtTopShade = clamp(lumaMul * 0.64, 0.42, 0.68);
+  const skirtBotShade = clamp(lumaMul * 0.46, 0.30, 0.52);
+
+  pushTri(topCenter, v[4], v[7], centerShade, edgeShade, edgeShade);
+  pushTri(topCenter, v[7], v[6], centerShade, edgeShade, edgeShade);
+  pushTri(topCenter, v[6], v[5], centerShade, edgeShade, edgeShade);
+  pushTri(topCenter, v[5], v[4], centerShade, edgeShade, edgeShade);
+
+  // 4 darkened beveled perimeter skirts framing the dirt seams cleanly.
+  const sides: Array<[number, number, number, number]> = [
+    [0, 1, 5, 4],
+    [1, 2, 6, 5],
+    [2, 3, 7, 6],
+    [3, 0, 4, 7],
+  ];
+  for (let s = 0; s < sides.length; s++) {
+    const [b0, b1, t1, t0] = sides[s];
+    pushTri(v[b0], v[b1], v[t1], skirtBotShade, skirtBotShade, skirtTopShade);
+    pushTri(v[b0], v[t1], v[t0], skirtBotShade, skirtTopShade, skirtTopShade);
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Replace flat grey paving rectangles along a boss lead-up with staggered,
+ * weathered flagstone masonry (`1.4-2.8`u wide x `1.0-1.8`u long), `0.15-0.32`u
+ * dark dirt seams, `~18-25%` omitted stones (with slightly fractured/tilted
+ * outer-edge slabs), broken shoulder curbs, and scattered masonry rubble chunks.
+ * Merges directly into `ctx.mergedBuckets` (zero extra draw calls).
+ */
+function addWeatheredFlagstoneRunUp(
+  ctx: RuinBuildCtx,
+  runUp: BossRunUp,
+  rand: () => number,
+  opts: {
+    paveWidth: number;
+    omitRate: number;
+    primaryMat: THREE.Material;
+    secondaryMat: THREE.Material;
+    accentMat?: THREE.Material;
+    centerRunnerMat?: THREE.Material;
+    curbOffset: number;
+    addCurbs: boolean;
+    curbHeightMin?: number;
+    curbHeightMax?: number;
+    curbColliders?: boolean;
+    rubbleDensity?: number;
+    skipLeftCurbNearZ?: number;
+  },
+): void {
+  const spanLen = Math.max(6, runUp.endZ - runUp.startZ);
+  const halfPaveW = opts.paveWidth * 0.5;
+  let zCursor = runUp.startZ + 0.15;
+  let rowIdx = 0;
+
+  while (zCursor < runUp.endZ - 0.55) {
+    const rowLen = 1.0 + rand() * 0.8; // 1.0..1.8 units long
+    const rowSeam = 0.15 + rand() * 0.17; // 0.15..0.32 units dirt seam
+    const remaining = runUp.endZ - zCursor;
+    const actualLen = Math.min(rowLen, Math.max(0.85, remaining));
+    const rowMidZ = zCursor + actualLen * 0.5;
+    const tAlong = clamp((rowMidZ - runUp.startZ) / spanLen, 0, 1);
+    const centerX = runUp.startX + (runUp.endX - runUp.startX) * tAlong;
+
+    // Stagger alternate rows so vertical joints never line up into a grid.
+    const stagger = rowIdx % 2 === 0 ? 0 : 0.45 + rand() * 0.55;
+    let xCursor = -halfPaveW + (rowIdx % 2 === 0 ? (rand() - 0.5) * 0.25 : -stagger * 0.45);
+
+    while (xCursor < halfPaveW - 0.65) {
+      const colSeam = 0.15 + rand() * 0.17; // 0.15..0.32 units lateral dirt seam
+      const rawW = 1.4 + rand() * 1.4; // 1.4..2.8 units wide
+      const maxFit = halfPaveW - xCursor;
+      const stoneW = Math.min(rawW, maxFit);
+      if (stoneW < 0.85) break;
+
+      const localMidX = xCursor + stoneW * 0.5;
+      const stoneX = centerX + localMidX;
+      const isOuterEdge = Math.abs(localMidX) + stoneW * 0.45 >= halfPaveW - 0.45;
+      const isCenterStone = Math.abs(localMidX) <= stoneW * 0.55;
+
+      // Intentionally omit ~18-25% of flagstones (slightly higher on worn outer shoulders).
+      const effectiveOmit = clamp(opts.omitRate + (isOuterEdge ? 0.06 : -0.04), 0.12, 0.55);
+      const omitted = rand() < effectiveOmit;
+
+      if (!omitted) {
+        const lumaMul = 0.68 + rand() * 0.27; // 0.68..0.95 per-stone luminance variation
+        const topLift = 0.08 + rand() * 0.035;
+        const slabH = 0.22 + topLift;
+        const geo = createWeatheredFlagstoneGeometry(stoneW, actualLen, slabH, lumaMul, rand);
+
+        let mat: THREE.Material =
+          rand() < 0.58
+            ? opts.primaryMat
+            : opts.accentMat && rand() < 0.36
+              ? opts.accentMat
+              : opts.secondaryMat;
+        if (opts.centerRunnerMat && isCenterStone && rand() < 0.65) {
+          mat = opts.centerRunnerMat;
+        }
+
+        // Slightly fracture/tilt a few outer-edge stones so shoulders feel organically broken.
+        const fractureTilt = isOuterEdge && rand() < 0.34;
+        const rotY = (rand() - 0.5) * (fractureTilt ? 0.16 : 0.05);
+        const rotX = fractureTilt ? (rand() - 0.5) * 0.09 : 0;
+        const rotZ = fractureTilt ? (localMidX >= 0 ? -1 : 1) * (0.04 + rand() * 0.07) : 0;
+
+        addSeatedMesh(
+          ctx,
+          geo,
+          mat,
+          stoneX,
+          rowMidZ + (rand() - 0.5) * 0.07,
+          slabH * 0.5 - (fractureTilt ? 0.015 : 0),
+          rotY,
+          rotX,
+          rotZ,
+          1,
+          1,
+          1,
+          { baseDarkness: 0 },
+        );
+      }
+
+      xCursor += stoneW + colSeam;
+    }
+
+    // Broken weathered stone curb blocks & small masonry rubble chunks along outer shoulders.
+    if (opts.addCurbs && rowMidZ < runUp.endZ - 1.8) {
+      for (let side = -1; side <= 1; side += 2) {
+        if (
+          side < 0 &&
+          opts.skipLeftCurbNearZ !== undefined &&
+          Math.abs(rowMidZ - opts.skipLeftCurbNearZ) < 4.5
+        ) {
+          continue;
+        }
+        const curbX = centerX + side * opts.curbOffset;
+        if (rand() < 0.70) {
+          const curbW = 0.44 + rand() * 0.22;
+          const curbL = actualLen * (0.72 + rand() * 0.28);
+          const minH = opts.curbHeightMin ?? 0.32;
+          const maxH = opts.curbHeightMax ?? 0.58;
+          const curbH = minH + rand() * (maxH - minH);
+          const curbGeo = createTaperedBoxGeometry(
+            curbW,
+            curbL,
+            curbW * 0.84,
+            curbL * 0.88,
+            curbH,
+            (rand() - 0.5) * 0.04,
+            0.04,
+          );
+          addSeatedMesh(
+            ctx,
+            curbGeo,
+            rand() < 0.55 ? ctx.stoneDarkMat : opts.primaryMat,
+            curbX + (rand() - 0.5) * 0.12,
+            rowMidZ,
+            curbH * 0.5,
+            (rand() - 0.5) * 0.14,
+            (rand() - 0.5) * 0.08,
+            side * (0.02 + rand() * 0.08),
+            1,
+            1,
+            1,
+            { baseDarkness: 0.44, uniformShade: 0.72 + rand() * 0.22 },
+          );
+          if (opts.curbColliders) {
+            ctx.colliders.push({ x: curbX, y: rowMidZ, radius: 0.42 });
+          }
+        }
+        // Scatter small masonry rubble chunks along outer shoulders.
+        const rubbleProb = opts.rubbleDensity ?? 0.42;
+        if (rand() < rubbleProb) {
+          const rX = curbX + side * (0.45 + rand() * 0.85);
+          const rZ = rowMidZ + (rand() - 0.5) * actualLen;
+          addRubblePile(ctx, rX, rZ, 1 + (rand() < 0.45 ? 1 : 0), 0.55, rand, false);
+        }
+      }
+    }
+
+    zCursor += actualLen + rowSeam;
+    rowIdx++;
+  }
 }
 
 /**
@@ -2740,49 +3095,19 @@ function buildBossRunUpAndArena(
   if (runUp.style === 'sunken_causeway') {
     // --- LEVEL 1: SUNKEN CAUSEWAY (28u) -> RUINED KEEP COURTYARD (r=17) ---
     const spanLen = Math.max(8, runUp.endZ - runUp.startZ);
-    const slabStep = 3.5;
-    const slabCount = Math.max(4, Math.round(spanLen / slabStep));
-    const dz = spanLen / slabCount;
-
-    for (let i = 0; i < slabCount; i++) {
-      const sz = runUp.startZ + (i + 0.5) * dz;
-      const sx = runUp.startX + (runUp.endX - runUp.startX) * ((i + 0.5) / slabCount);
-      addFlushSlab(
-        ctx,
-        sx,
-        sz,
-        5.5 + (rand() - 0.5) * 0.3,
-        dz - 0.14,
-        0,
-        i % 2 === 0 ? ctx.stoneWallMat : ctx.stoneDarkMat,
-        0.04,
-      );
-      // Low weathered parapet curbs flanking the causeway (skip last slab before gate towers).
-      if (i < slabCount - 1) {
-        for (let side = -1; side <= 1; side += 2) {
-          if (rand() < 0.18) continue; // broken gap in curb
-          const curbX = sx + side * 3.15;
-          const curbH = 0.46 + rand() * 0.24;
-          const curbGeo = createTaperedBoxGeometry(0.56, dz - 0.22, 0.46, dz - 0.28, curbH, 0, 0.04);
-          addSeatedMesh(
-            ctx,
-            curbGeo,
-            i % 2 === 0 ? ctx.stoneDarkMat : ctx.stoneWallMat,
-            curbX,
-            sz,
-            curbH * 0.5,
-            0,
-            0,
-            (rand() - 0.5) * 0.06,
-            1,
-            1,
-            1,
-            { baseDarkness: 0.44 },
-          );
-          ctx.colliders.push({ x: curbX, y: sz, radius: 0.45 });
-        }
-      }
-    }
+    addWeatheredFlagstoneRunUp(ctx, runUp, rand, {
+      paveWidth: 5.8,
+      omitRate: 0.22,
+      primaryMat: ctx.stoneWallMat,
+      secondaryMat: ctx.stoneDarkMat,
+      accentMat: ctx.stoneTrimMat,
+      curbOffset: 3.2,
+      addCurbs: true,
+      curbHeightMin: 0.36,
+      curbHeightMax: 0.64,
+      curbColliders: true,
+      rubbleDensity: 0.48,
+    });
 
     // 4 paired dim waystones lining the Sunken Causeway.
     for (let w = 0; w < 4; w++) {
@@ -2857,6 +3182,20 @@ function buildBossRunUpAndArena(
     // (Dense inward-leaning gnarled blight trees & 10 amphitheater trunks are placed by ForestLayer.)
     const spanLen = Math.max(8, runUp.endZ - runUp.startZ);
 
+    // Sparse broken abbey flagstones & shoulder rubble half-buried in the dark deadwood track.
+    addWeatheredFlagstoneRunUp(ctx, runUp, rand, {
+      paveWidth: 4.8,
+      omitRate: 0.36,
+      primaryMat: ctx.stoneDarkMat,
+      secondaryMat: ctx.stoneWallMat,
+      curbOffset: 2.9,
+      addCurbs: true,
+      curbHeightMin: 0.24,
+      curbHeightMax: 0.42,
+      curbColliders: false,
+      rubbleDensity: 0.46,
+    });
+
     // 3 broken abbey wall stubs alternating along the outer Deadwood Tunnel shoulders.
     const stubs: Array<{ side: -1 | 1; frac: number; len: number }> = [
       { side: -1, frac: 0.22, len: 4.6 },
@@ -2919,7 +3258,19 @@ function buildBossRunUpAndArena(
 
   if (runUp.style === 'lantern_walk') {
     // --- LEVEL 3: LANTERN WALK (28u) -> GREAT TREE CLEARING (r=17.5) ---
-    // 6 weathered stone waystones lining the wheatfield cut (west-middle offset north of Buried Shrine spur).
+    // Sparse weathered flagstone stepping slabs peeking through the golden wheat path.
+    addWeatheredFlagstoneRunUp(ctx, runUp, rand, {
+      paveWidth: 4.4,
+      omitRate: 0.34,
+      primaryMat: ctx.stoneWallMat,
+      secondaryMat: ctx.stoneDarkMat,
+      accentMat: ctx.stoneTrimMat,
+      curbOffset: 2.8,
+      addCurbs: false,
+      rubbleDensity: 0.25,
+    });
+
+    // 6 weathered stone waystones lining the wheatfield cut.
     const waystonePairs: Array<[number, number, number]> = [
       [-3.45, -39.5, Math.PI * 0.5],
       [3.45, -39.5, -Math.PI * 0.5],
@@ -2981,17 +3332,19 @@ function buildBossRunUpAndArena(
   if (runUp.style === 'viaduct_promenade') {
     // --- LEVEL 4: VIADUCT PROMENADE (30u) -> OCTAGONAL LIMESTONE TEMPLE TERRACE (r=17.5) ---
     const spanLen = Math.max(10, runUp.endZ - runUp.startZ);
-    const slabCount = Math.max(5, Math.round(spanLen / 4.0));
-    const dz = spanLen / slabCount;
-
-    for (let i = 0; i < slabCount; i++) {
-      const sz = runUp.startZ + (i + 0.5) * dz;
-      // Elevated flush limestone promenade deck + raised outer coping strips.
-      addFlushSlab(ctx, cx, sz, 7.2, dz - 0.12, 0, i % 2 === 0 ? ctx.stoneTrimMat : ctx.stoneWallMat, 0.08);
-      for (let side = -1; side <= 1; side += 2) {
-        addFlushSlab(ctx, cx + side * 3.68, sz, 0.55, dz - 0.1, 0, ctx.stoneDarkMat, 0.115);
-      }
-    }
+    addWeatheredFlagstoneRunUp(ctx, runUp, rand, {
+      paveWidth: 7.1,
+      omitRate: 0.20,
+      primaryMat: ctx.stoneTrimMat,
+      secondaryMat: ctx.stoneWallMat,
+      accentMat: ctx.stoneDarkMat,
+      curbOffset: 3.75,
+      addCurbs: true,
+      curbHeightMin: 0.26,
+      curbHeightMax: 0.46,
+      curbColliders: false,
+      rubbleDensity: 0.44,
+    });
 
     // Twin rows of tall 12-flute columns alternating intact capitals & snapped jagged shafts,
     // with fallen grooved drums resting on the outer shoulders.
@@ -3121,19 +3474,24 @@ function buildBossRunUpAndArena(
   if (runUp.style === 'the_ascent') {
     // --- LEVEL 5: THE ASCENT (32u) -> SUN-DIAL SANCTUM (r=18.0) ---
     const spanLen = Math.max(12, runUp.endZ - runUp.startZ);
-    const slabCount = Math.max(7, Math.round(spanLen / 3.6));
-    const dz = spanLen / slabCount;
+    const spurZ = dungeonEntrance ? dungeonEntrance.z - 1.0 : -999;
 
-    for (let i = 0; i < slabCount; i++) {
-      const sz = runUp.startZ + (i + 0.5) * dz;
-      // Segmented rising ivory-stone avenue slabs + dark inset sun-runner centerline.
-      addFlushSlab(ctx, cx, sz, 6.4, dz - 0.14, 0, ctx.stoneTrimMat, 0.08);
-      addFlushSlab(ctx, cx, sz, 1.5, dz - 0.24, 0, ctx.stoneDarkMat, 0.10);
-    }
+    addWeatheredFlagstoneRunUp(ctx, runUp, rand, {
+      paveWidth: 6.6,
+      omitRate: 0.19,
+      primaryMat: ctx.stoneTrimMat,
+      secondaryMat: ctx.stoneWallMat,
+      centerRunnerMat: ctx.stoneDarkMat,
+      curbOffset: 3.55,
+      addCurbs: true,
+      curbHeightMin: 0.24,
+      curbHeightMax: 0.44,
+      curbColliders: false,
+      rubbleDensity: 0.38,
+      skipLeftCurbNearZ: dungeonEntrance ? spurZ : undefined,
+    });
 
     // Twin rows of towering fluted columns + angled fallen stone/iron blades along road edges.
-    // Leave a clean opening on the west side near the Chamber of the First Seed dungeon spur.
-    const spurZ = dungeonEntrance ? dungeonEntrance.z - 1.0 : -999;
     const colPairs = 6;
     for (let i = 0; i < colPairs; i++) {
       const czCol = runUp.startZ + spanLen * ((i + 0.42) / colPairs);
@@ -3348,7 +3706,7 @@ export function buildLevel1ProceduralStructures(
     );
   }
 
-  // 3B. Optional standalone outdoor dungeon entrance archway (e.g. Level 3 wheatfield edge).
+  // 3B. Optional standalone outdoor dungeon entrance archway (when a dungeon exists on a non-valley map).
   if (options?.extraDungeonEntrance) {
     const ent = options.extraDungeonEntrance;
     buildDungeonGateRuin(
@@ -3358,8 +3716,13 @@ export function buildLevel1ProceduralStructures(
     );
   }
 
-  // 3C. Seeded procedural off-map Mini-Dungeon merged into the exact same <= 5 draw calls.
-  if (options?.includeOffMapChamber !== false) {
+  // 3B2. Optional roadside weathered Buried Shrine Waystone (Level 3 Ronin secret lore).
+  if (options?.roadsideShrine) {
+    addRoadsideShrineWaystone(ctx, options.roadsideShrine.x, options.roadsideShrine.z, rand);
+  }
+
+  // 3C. Seeded procedural off-map Multi-Room Crypt (Levels 1 & 2 only), merged into <= 5 draw calls.
+  if (options?.includeOffMapChamber === true) {
     const layout =
       options?.dungeonLayout ?? generateDungeonLayout(seed, options?.levelIndex ?? 1);
     buildOffMapDungeonChamber(ctx, layout, rand);

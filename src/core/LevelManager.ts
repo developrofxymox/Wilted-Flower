@@ -156,32 +156,34 @@ export class LevelManager {
       });
     }
 
-    // 3. Off-map Mini-Dungeon elite guard placed dynamically at the generated layout's guard socket:
-    //    Level 1 (Drowned Cellar) -> hollow_husk elite; Levels 2 & 4 -> colonnade_lancer elite.
-    if (def.dungeon.guard) {
+    // 3. Off-map Multi-Room Crypt guards (Levels 1 & 2 only): 3 patrolling/room guards in
+    //    Room 2 Main Nave + 1 elite guardian protecting Room 3 Boon & Lore Sanctum.
+    if (def.dungeon && def.dungeon.guard) {
       const dungeonLayout = generateDungeonLayout(def.seed, def.index);
-      const isL1Cellar = def.index === 1;
-      entities.push({
-        id: `${def.id}_dungeon_guard`,
-        kind: 'enemy',
-        assetId: isL1Cellar ? 'hollow_husk' : 'colonnade_lancer',
-        x: dungeonLayout.guardX,
-        y: dungeonLayout.guardZ,
-        group: 'dungeon_guard',
-        bossMaxHp: isL1Cellar ? 110 : def.index === 2 ? 135 : 155,
-        bossScale: isL1Cellar ? 1.24 : def.index === 2 ? 1.15 : 1.20,
-        bossDamage: isL1Cellar ? 18 : def.index === 2 ? 19 : 22,
-      });
+      for (let gIdx = 0; gIdx < dungeonLayout.guards.length; gIdx++) {
+        const g = dungeonLayout.guards[gIdx];
+        entities.push({
+          id: `${def.id}_dungeon_guard_${gIdx + 1}`,
+          kind: 'enemy',
+          assetId: g.assetId,
+          x: g.x,
+          y: g.z,
+          group: g.elite ? 'dungeon_guard' : 'dungeon_patrol',
+          bossMaxHp: g.maxHp,
+          bossScale: g.scale,
+          bossDamage: g.damage,
+        });
+      }
     }
 
-    // 4. Multi-stage boss encounter poised cleanly center-north inside the flattened boss arena.
+    // 4. Multi-stage boss encounter poised calmly at the exact center of the flattened boss arena.
     const b = def.boss;
     entities.push({
       id: b.id,
       kind: 'enemy',
       assetId: b.assetId,
       x: world.bossArena.x,
-      y: world.bossArena.z + 3.2,
+      y: world.bossArena.z,
       group: 'boss',
       bossId: b.bossId,
       bossArenaX: world.bossArena.x,
@@ -237,13 +239,13 @@ export class LevelManager {
       { id: 'boundary_1', kind: 'prop', assetId: 'stone_lantern', x: -5.8, y: -15.4 },
       { id: 'boundary_2', kind: 'prop', assetId: 'stone_lantern', x: 5.8, y: -15.4 },
 
-      // The Ronin, standing calmly center-north before the shrine steps & Great Sunset Tree.
+      // The Ronin, standing calmly at the exact center of the Great Sunset Tree dueling clearing.
       {
         id: 'the_ronin',
         kind: 'enemy',
         assetId: 'the_ronin',
         x: 0,
-        y: 4.0,
+        y: 0,
         group: 'boss',
         bossId: def.boss.bossId,
         bossArenaX: 0,
@@ -284,9 +286,10 @@ export class LevelManager {
     return this.valleyWorld?.ruinPads ?? [];
   }
 
-  /** Mid-path (or wheatfield-edge) recessed gothic dungeon archway socket. */
+  /** Mid-path recessed gothic dungeon archway socket (Levels 1 & 2 only; null on L3–L5). */
   public getDungeonEntrance(): DungeonEntrance | null {
-    return this.valleyWorld?.dungeonEntrance ?? this.activeDef?.dungeon.fixedEntrance ?? null;
+    if (this.activeDef && !this.activeDef.dungeon) return null;
+    return this.valleyWorld?.dungeonEntrance ?? this.activeDef?.dungeon?.fixedEntrance ?? null;
   }
 
   /** Active seeded procedural off-map mini-dungeon layout (archetype, bounds, sockets, torches). */
@@ -298,7 +301,12 @@ export class LevelManager {
    * Toggle outdoor layers off while inside the off-map Mini-Dungeon chamber
    * (zero wasted GPU work underground) and reveal dungeon Lore/Boon accents.
    */
-  public setDungeonMode(inDungeon: boolean, boonClaimed: boolean): void {
+  public setDungeonMode(
+    inDungeon: boolean,
+    boonClaimed: boolean,
+    playerX?: number,
+    playerY?: number,
+  ): void {
     const showOutdoor = !inDungeon;
     if (this.grass) this.grass.object3D.visible = showOutdoor;
     if (this.forest) {
@@ -313,7 +321,7 @@ export class LevelManager {
     if (this.portal) {
       this.portal.object3D.visible = showOutdoor && this.portal.isActive;
     }
-    this.worldModels?.setDungeonAccentsVisible(inDungeon, boonClaimed);
+    this.worldModels?.setDungeonAccentsVisible(inDungeon, boonClaimed, playerX, playerY);
     this.engine.invalidatePostProcessCache();
   }
 
@@ -441,9 +449,10 @@ export class LevelManager {
       this.valleyWorld = null;
     }
 
-    this.dungeonLayout = this.activeDef
-      ? generateDungeonLayout(data.forestSeed || this.activeDef.seed, this.activeDef.index)
-      : null;
+    this.dungeonLayout =
+      this.activeDef && this.activeDef.dungeon
+        ? generateDungeonLayout(data.forestSeed || this.activeDef.seed, this.activeDef.index)
+        : null;
 
     // Seed engine renderConfig with the active level's V2.2 lighting defaults BEFORE layer construction
     // so GrassLayer flowers, Fog, Forest spires, and Ground start with exact biome values on frame 1.
@@ -889,13 +898,18 @@ export class LevelManager {
   private rebuildWorldModels(): void {
     const placements = this.buildWorldModelPlacements();
     const procWorld = this.valleyWorld;
-    const hasDungeon = this.activeDef !== null;
-    const procTerrain = procWorld || hasDungeon ? this.terrain : null;
-    const procOpts = hasDungeon
+    const hasDungeon = Boolean(this.activeDef?.dungeon);
+    const hasProceduralExtras =
+      this.activeDef !== null &&
+      (hasDungeon ||
+        this.activeDef.id === 'act3_wheatfield' ||
+        Boolean(this.activeDef.roadsideShrine));
+    const procTerrain = procWorld || hasProceduralExtras ? this.terrain : null;
+    const procOpts = hasProceduralExtras
       ? {
-          extraDungeonEntrance: procWorld ? null : (this.activeDef?.dungeon.fixedEntrance ?? null),
-          includeOffMapChamber: true,
-          dungeonLayout: this.dungeonLayout,
+          extraDungeonEntrance: procWorld ? null : (this.activeDef?.dungeon?.fixedEntrance ?? null),
+          includeOffMapChamber: hasDungeon,
+          dungeonLayout: hasDungeon ? this.dungeonLayout : null,
           levelIndex: this.activeDef?.index ?? 1,
           seed: this.data.forestSeed || this.activeDef?.seed || 1337,
           standaloneBossArena:
@@ -910,15 +924,27 @@ export class LevelManager {
                     width: 5.2,
                     style: 'lantern_walk' as const,
                   },
-                  dungeonEntrance: this.activeDef.dungeon.fixedEntrance ?? null,
+                  dungeonEntrance: this.activeDef.dungeon?.fixedEntrance ?? null,
                 }
               : null,
+          roadsideShrine: this.activeDef?.roadsideShrine
+            ? {
+                x: this.activeDef.roadsideShrine.x,
+                z: this.activeDef.roadsideShrine.z,
+              }
+            : null,
         }
       : undefined;
     if (this.worldModels) {
       this.worldModels.rebuild(placements, procWorld, procTerrain, procOpts);
     } else {
-      this.worldModels = new WorldModelsLayer(placements, procWorld, procTerrain, procOpts);
+      this.worldModels = new WorldModelsLayer(
+        placements,
+        procWorld,
+        procTerrain,
+        procOpts,
+        this.engine.scene,
+      );
       this.engine.addLayer(this.worldModels);
     }
   }

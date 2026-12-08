@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { createMoonlitOdachiModel } from './ArticulatedRig';
+import { createMoonlitOdachiModel, PLAYER_BLADE_COLOR } from './ArticulatedRig';
 import { createLanternBladeModel, type WeaponAssetId } from './Weapons';
 import { disposeModelTree, setCastShadow } from './modelUtils';
 
@@ -19,6 +19,7 @@ interface SwordMatRef {
   mat: THREE.MeshStandardMaterial;
   baseEmissive: THREE.Color;
   baseIntensity: number;
+  isBlade: boolean;
 }
 
 /**
@@ -51,7 +52,7 @@ export class Weapon {
 
   constructor(handPivot: THREE.Group) {
     this.handPivot = handPivot;
-    this.swordModel = createMoonlitOdachiModel();
+    this.swordModel = createMoonlitOdachiModel(PLAYER_BLADE_COLOR);
     // Lay the blade flat so its +Y "up" points forward (+Z) inside the flipped weaponMount.
     this.swordModel.rotation.x = -Math.PI / 2;
     setCastShadow(this.swordModel, true);
@@ -69,6 +70,7 @@ export class Weapon {
           mat,
           baseEmissive: mat.emissive.clone(),
           baseIntensity: mat.emissiveIntensity,
+          isBlade: node.userData.isBlade === true,
         });
       }
     });
@@ -168,11 +170,16 @@ export class Weapon {
         }
       } else if (p >= windFrac && p <= activeEndFrac) {
         const streak = Math.sin(((p - windFrac) / (activeEndFrac - windFrac)) * Math.PI);
-        const boost = this.isHeavyFinisher ? 0.72 : 0.45;
+        const boost = this.isHeavyFinisher ? 0.42 : 0.28;
         for (let i = 0; i < this.swordMatRefs.length; i++) {
           const ref = this.swordMatRefs[i];
-          ref.mat.emissive.setRGB(0.88, 0.94, 1.0);
-          ref.mat.emissiveIntensity = ref.baseIntensity + streak * boost;
+          if (ref.isBlade) {
+            ref.mat.emissive.setHex(PLAYER_BLADE_COLOR);
+            ref.mat.emissiveIntensity = Math.min(1.02, ref.baseIntensity + streak * boost);
+          } else {
+            ref.mat.emissive.copy(ref.baseEmissive);
+            ref.mat.emissiveIntensity = ref.baseIntensity;
+          }
         }
       } else {
         this.restoreBladeEmissive();
@@ -207,7 +214,9 @@ export class Weapon {
     this.handPivot.remove(this.swordModel);
     disposeModelTree(this.swordModel);
     this.swordModel =
-      assetId === 'weapon_lantern_blade' ? createLanternBladeModel() : createMoonlitOdachiModel();
+      assetId === 'weapon_lantern_blade'
+        ? createLanternBladeModel()
+        : createMoonlitOdachiModel(PLAYER_BLADE_COLOR);
     this.swordModel.rotation.x = -Math.PI / 2;
     setCastShadow(this.swordModel, true);
     this.handPivot.add(this.swordModel);

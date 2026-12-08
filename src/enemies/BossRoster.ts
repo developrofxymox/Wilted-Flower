@@ -20,6 +20,10 @@ export const BOSS_ROSTER: Record<string, BossArchetypeDef> = {
     displayName: 'The Hollow Sentinel',
     barTitle: 'THE HOLLOW SENTINEL',
     openingLine: 'None cross the hollow while the gate still stands.',
+    preFightDialogue: [
+      'None cross the hollow while the gate still stands.',
+      'Step forward, traveler—let frost-bitten steel judge your resolve.',
+    ],
     maxHp: 380,
     maxPosture: 120,
     scale: 1.32,
@@ -27,6 +31,7 @@ export const BOSS_ROSTER: Record<string, BossArchetypeDef> = {
     aggroRange: 17.5,
     primaryColor: 0x14181f,
     trimColor: 0x9aa8ba,
+    weaponColor: 0x66c2ff,
     weaponKind: 'greatsword',
     phases: [
       {
@@ -226,6 +231,10 @@ export const BOSS_ROSTER: Record<string, BossArchetypeDef> = {
     displayName: 'The Blind Gardener',
     barTitle: 'THE BLIND GARDENER',
     openingLine: 'Step lightly—the blossoms are nearly awake.',
+    preFightDialogue: [
+      'Step lightly—the blossoms are nearly awake.',
+      'Trample these ash-beds, and my shears will trim you down to the roots.',
+    ],
     maxHp: 420,
     maxPosture: 120,
     scale: 1.24,
@@ -233,6 +242,7 @@ export const BOSS_ROSTER: Record<string, BossArchetypeDef> = {
     aggroRange: 18.0,
     primaryColor: 0x161b18,
     trimColor: 0xb8c7b0,
+    weaponColor: 0x5cf29c,
     weaponKind: 'crescent_shears',
     phases: [
       {
@@ -434,6 +444,14 @@ export const BOSS_ROSTER: Record<string, BossArchetypeDef> = {
     barTitle: 'THE RONIN',
     openingLine: 'The dawn never breaks here. Draw, if you mean to change it.',
     shrineOpeningLine: 'You read the stone in the wheat... then you already know why I stayed.',
+    preFightDialogue: [
+      'The dawn never breaks here. Few still climb through the golden wheat.',
+      'Wait for my steel—draw dishonorably and you will fall before the first breath.',
+    ],
+    shrinePreFightDialogue: [
+      'You read the stone in the wheat... then you already know why I stayed.',
+      'Waste no more words, traveler. Let our blades settle this vigil in earnest.',
+    ],
     maxHp: 460,
     maxPosture: 132,
     scale: 1.0,
@@ -441,6 +459,7 @@ export const BOSS_ROSTER: Record<string, BossArchetypeDef> = {
     aggroRange: 16.5,
     primaryColor: 0x12141a,
     trimColor: 0xd8c2a8,
+    weaponColor: 0xff6b4a,
     weaponKind: 'odachi',
     phases: [
       {
@@ -649,6 +668,10 @@ export const BOSS_ROSTER: Record<string, BossArchetypeDef> = {
     displayName: 'The Spire Vanguard',
     barTitle: 'THE SPIRE VANGUARD',
     openingLine: 'One hour more of stillness. That is all I owe the crown.',
+    preFightDialogue: [
+      'One hour more of stillness. That is all I owe the crown.',
+      'Plant your feet upon the viaduct—my spear yields to no wandering ember.',
+    ],
     maxHp: 520,
     maxPosture: 145,
     scale: 1.28,
@@ -656,6 +679,7 @@ export const BOSS_ROSTER: Record<string, BossArchetypeDef> = {
     aggroRange: 18.5,
     primaryColor: 0x1e232c,
     trimColor: 0xe6d8b8,
+    weaponColor: 0xffd45c,
     weaponKind: 'spear',
     phases: [
       {
@@ -843,6 +867,10 @@ export const BOSS_ROSTER: Record<string, BossArchetypeDef> = {
     displayName: 'The Pale Sovereign',
     barTitle: 'THE PALE SOVEREIGN',
     openingLine: 'You brought the ember all the way up the mountain... even knowing what it costs.',
+    preFightDialogue: [
+      'You brought the ember all the way up the mountain... even knowing what it costs.',
+      'Stand beneath the frozen noon and prove you can bear its weight.',
+    ],
     maxHp: 640,
     maxPosture: 165,
     scale: 1.36,
@@ -850,6 +878,8 @@ export const BOSS_ROSTER: Record<string, BossArchetypeDef> = {
     aggroRange: 20.0,
     primaryColor: 0x1c1a18,
     trimColor: 0xfff0c2,
+    weaponColor: 0xfff2b2,
+    weaponCoreColor: 0xffc947,
     weaponKind: 'broken_greatsword',
     phases: [
       {

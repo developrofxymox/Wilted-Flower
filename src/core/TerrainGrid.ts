@@ -238,9 +238,9 @@ export class TerrainGrid {
     this.heightTex.needsUpdate = true;
   }
 
-  /** True when horizontal coordinates lie inside the flat off-map mini-dungeon chamber. */
+  /** True when horizontal coordinates lie inside the flat off-map multi-room crypt footprint. */
   private static isOffMapDungeon(x: number, z: number): boolean {
-    return x >= 220 && x <= 260 && z >= -22 && z <= 22;
+    return x >= 210 && x <= 310 && z >= -60 && z <= 60;
   }
 
   /**

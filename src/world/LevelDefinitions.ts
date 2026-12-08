@@ -132,6 +132,13 @@ export interface LevelAtmosphereRules {
   groundTint: { r: number; g: number; b: number };
 }
 
+export interface RoadsideShrineDefinition {
+  x: number;
+  z: number;
+  title: string;
+  lore: string;
+}
+
 export interface LevelDefinition {
   id: LevelId;
   /** 1-based act number (1..5). */
@@ -152,7 +159,10 @@ export interface LevelDefinition {
   renderOverrides: Partial<V2RenderConfig>;
   atmosphere: LevelAtmosphereRules;
   boss: LevelBossDefinition;
-  dungeon: DungeonDefinition;
+  /** Optional multi-room procedural crypt (restricted strictly to Levels 1 & 2). */
+  dungeon: DungeonDefinition | null;
+  /** Optional lone weathered roadside shrine waystone (Level 3 Ronin lore hook). */
+  roadsideShrine?: RoadsideShrineDefinition;
   /** Optional portal override for non-valley levels (e.g. Act 3 wheatfield). */
   fixedPortalPos?: { x: number; z: number };
 }
@@ -434,7 +444,7 @@ export const LEVEL_DEFINITIONS: readonly LevelDefinition[] = [
       bossRunUpLength: 28,
       bossRunUpStyle: 'lantern_walk',
       skirmishCount: 0,
-      hasDungeonEntrance: true,
+      hasDungeonEntrance: false,
       blightIntensity: 0,
     },
     flora: {
@@ -505,14 +515,12 @@ export const LEVEL_DEFINITIONS: readonly LevelDefinition[] = [
       damage: 22,
       speed: 3.4,
     },
-    dungeon: {
-      name: 'The Buried Shrine',
-      guard: false,
-      boon: 'damage',
-      boonName: 'Oathbreaker Edge',
-      boonDescription: '+15% Blade Damage',
+    dungeon: null,
+    roadsideShrine: {
+      x: -6.4,
+      z: -31.8,
+      title: 'BURIED SHRINE WAYSTONE',
       lore: 'He laid down his oath where the first light froze, waiting for someone steady enough to break it.',
-      fixedEntrance: { x: -12.5, z: -31.5, rotY: -Math.PI * 0.5 },
     },
     fixedPortalPos: { x: 0, z: 12.6 },
   },
@@ -549,7 +557,7 @@ export const LEVEL_DEFINITIONS: readonly LevelDefinition[] = [
       bossRunUpLength: 30,
       bossRunUpStyle: 'viaduct_promenade',
       skirmishCount: 2,
-      hasDungeonEntrance: true,
+      hasDungeonEntrance: false,
       blightIntensity: 0.0,
     },
     flora: {
@@ -622,14 +630,7 @@ export const LEVEL_DEFINITIONS: readonly LevelDefinition[] = [
       damage: 22,
       speed: 3.5,
     },
-    dungeon: {
-      name: 'The Sunken Vault',
-      guard: true,
-      boon: 'stamina',
-      boonName: 'Windstep Seal',
-      boonDescription: '+20% Dash & Recovery Speed',
-      lore: 'The Sovereign did not fall to the dark. They knelt and invited it in.',
-    },
+    dungeon: null,
   },
 
   // ---------------------------------------------------------------------------
@@ -664,7 +665,7 @@ export const LEVEL_DEFINITIONS: readonly LevelDefinition[] = [
       bossRunUpLength: 32,
       bossRunUpStyle: 'the_ascent',
       skirmishCount: 0,
-      hasDungeonEntrance: true,
+      hasDungeonEntrance: false,
       blightIntensity: 0.0,
       twinColonnadeApproach: true,
     },
@@ -739,14 +740,7 @@ export const LEVEL_DEFINITIONS: readonly LevelDefinition[] = [
       damage: 26,
       speed: 3.7,
     },
-    dungeon: {
-      name: 'Chamber of the First Seed',
-      guard: false,
-      boon: 'ember',
-      boonName: 'First Seed Ember',
-      boonDescription: 'Full Heal & +10% Blade Damage',
-      lore: 'One seed carried out of the dark is enough to burn a frozen kingdom awake.',
-    },
+    dungeon: null,
   },
 ] as const;
 

@@ -57,7 +57,14 @@ export interface RigStyleConfig {
   attachOdachi: boolean;
   /** Optional shared-geometry weapon loadout for enemy/boss archetypes. */
   weaponStyle?: RigWeaponStyle;
+  /** Optional vibrant blade/edge hex color (clamped <= 1.05 luma for crisp ASCII readability). */
+  bladeColor?: number;
+  /** Optional glowing blade core hex color (e.g. Pale Sovereign's #ffc947 radiant core). */
+  bladeCoreColor?: number;
 }
+
+/** Crisp moonlit cyan-white edge tint for the player's blade (#9cecff). */
+export const PLAYER_BLADE_COLOR = 0x9cecff;
 
 export const PLAYER_TRAVELER_RIG_STYLE: Readonly<RigStyleConfig> = {
   heightScale: 1.0,
@@ -65,6 +72,7 @@ export const PLAYER_TRAVELER_RIG_STYLE: Readonly<RigStyleConfig> = {
   torsoWidth: 1.0,
   clothColor: 0x131820,
   armorColor: 0xb8c8dc,
+  bladeColor: PLAYER_BLADE_COLOR,
   headStyle: 'hood_visor',
   leftPauldronScale: 1.24, // Broader asymmetric shield-side silver pauldron
   rightPauldronScale: 0.86, // Sleeker sword-arm pauldron for full slash range
@@ -461,21 +469,45 @@ function createRigMaterials(style: Readonly<RigStyleConfig>): {
 }
 
 /**
+ * Build a vibrant colored blade/edge material with perceived emissive luminance
+ * clamped safely (`<= 1.05` total luma) so weapons pop against dark ruins and
+ * golden wheat without causing bloom fireflies.
+ */
+function createVibrantBladeMaterial(
+  colorHex: number,
+  targetEmissiveLuma = 0.56,
+): THREE.MeshStandardMaterial {
+  const col = new THREE.Color(colorHex);
+  const luma = 0.299 * col.r + 0.587 * col.g + 0.114 * col.b;
+  const emissiveIntensity = Math.min(0.92, targetEmissiveLuma / Math.max(0.22, luma));
+  return new THREE.MeshStandardMaterial({
+    color: colorHex,
+    emissive: colorHex,
+    emissiveIntensity,
+    roughness: 0.28,
+    metalness: 0.24,
+    flatShading: true,
+  });
+}
+
+/**
  * Build a sleek tapered moonlit longsword / odachi backed by the shared rig geometry cache.
  * Can be mounted directly into `rightHandSocket` / `Weapon.handPivot`.
  */
 export function createMoonlitOdachiModel(
-  bladeColor = 0xb8c8dc,
+  bladeColor = PLAYER_BLADE_COLOR,
   hiltColor = 0x131820,
+  guardColor = 0xb8c8dc,
 ): THREE.Group {
   const g = getSharedRigGeometries();
   const root = new THREE.Group();
   root.name = 'weapon_moonlit_odachi';
 
-  const bladeMat = new THREE.MeshStandardMaterial({
-    color: bladeColor,
-    roughness: 0.34,
-    metalness: 0.32,
+  const bladeMat = createVibrantBladeMaterial(bladeColor, 0.54);
+  const guardMat = new THREE.MeshStandardMaterial({
+    color: guardColor,
+    roughness: 0.38,
+    metalness: 0.36,
     flatShading: true,
   });
   const hiltMat = new THREE.MeshStandardMaterial({
@@ -485,19 +517,20 @@ export function createMoonlitOdachiModel(
     flatShading: true,
   });
 
-  const add = (geo: THREE.BufferGeometry, mat: THREE.Material): void => {
+  const add = (geo: THREE.BufferGeometry, mat: THREE.Material, isBlade = false): void => {
     const m = new THREE.Mesh(geo, mat);
     m.castShadow = true;
     m.userData.sharedGeometry = true;
+    if (isBlade) m.userData.isBlade = true;
     root.add(m);
   };
 
-  add(g.odachiPommel, bladeMat);
+  add(g.odachiPommel, guardMat);
   add(g.odachiGrip, hiltMat);
-  add(g.odachiGuard, bladeMat);
-  add(g.odachiBlade, bladeMat);
+  add(g.odachiGuard, guardMat);
+  add(g.odachiBlade, bladeMat, true);
   add(g.odachiFuller, hiltMat);
-  add(g.odachiTip, bladeMat);
+  add(g.odachiTip, bladeMat, true);
 
   return root;
 }
@@ -1332,7 +1365,11 @@ export function createArticulatedRig(
     style.weaponStyle ?? (style.attachOdachi ? 'odachi' : 'none');
 
   if (weaponStyle === 'odachi') {
-    const odachi = createMoonlitOdachiModel(style.armorColor, style.clothColor);
+    const odachi = createMoonlitOdachiModel(
+      style.bladeColor ?? style.armorColor,
+      style.clothColor,
+      style.armorColor,
+    );
     odachi.rotation.x = -Math.PI / 2;
     odachi.traverse((node) => {
       if (node instanceof THREE.Mesh) {
@@ -1382,45 +1419,55 @@ export function createArticulatedRig(
   } else if (weaponStyle === 'longspear') {
     const spear = new THREE.Group();
     spear.rotation.x = -Math.PI / 2;
+    let headMat: THREE.Material = armorMat;
+    if (style.bladeColor !== undefined) {
+      headMat = createVibrantBladeMaterial(style.bladeColor, 0.56);
+      ownedMaterials.push(headMat);
+    }
     addMesh(spear, g.spearShaft, clothMat);
     addMesh(spear, g.spearCollar, armorMat);
-    addMesh(spear, g.spearHead, armorMat);
+    const spearHead = addMesh(spear, g.spearHead, headMat);
+    spearHead.userData.isBlade = true;
     weaponMount.add(spear);
   } else if (weaponStyle === 'greatsword') {
     const gs = new THREE.Group();
     gs.rotation.x = -Math.PI / 2;
+    let bladeMat: THREE.Material = armorMat;
+    if (style.bladeColor !== undefined) {
+      bladeMat = createVibrantBladeMaterial(style.bladeColor, 0.56);
+      ownedMaterials.push(bladeMat);
+    }
     addMesh(gs, g.odachiPommel, armorMat);
     addMesh(gs, g.odachiGrip, clothMat);
     addMesh(gs, g.greatswordGuard, armorMat);
-    const blade = addMesh(gs, g.greatswordBlade, armorMat);
+    const blade = addMesh(gs, g.greatswordBlade, bladeMat);
     blade.userData.isBlade = true;
     addMesh(gs, g.greatswordFuller, clothMat);
     weaponMount.add(gs);
   } else if (weaponStyle === 'broken_greatsword') {
     const bgs = new THREE.Group();
     bgs.rotation.x = -Math.PI / 2;
-    const radiantMat = new THREE.MeshStandardMaterial({
-      color: style.armorColor,
-      emissive: style.armorColor,
-      emissiveIntensity: 0.58,
-      roughness: 0.24,
-      metalness: 0.35,
-      flatShading: true,
-    });
-    ownedMaterials.push(radiantMat);
+    const bladeMat = createVibrantBladeMaterial(style.bladeColor ?? style.armorColor, 0.52);
+    const coreMat = createVibrantBladeMaterial(style.bladeCoreColor ?? 0xffc947, 0.62);
+    ownedMaterials.push(bladeMat, coreMat);
     addMesh(bgs, g.odachiPommel, armorMat);
     addMesh(bgs, g.odachiGrip, clothMat);
     addMesh(bgs, g.greatswordGuard, armorMat);
-    const blade = addMesh(bgs, g.brokenGreatswordBlade, armorMat);
+    const blade = addMesh(bgs, g.brokenGreatswordBlade, bladeMat);
     blade.userData.isBlade = true;
-    const core = addMesh(bgs, g.brokenGreatswordCore, radiantMat, 0, 0, 0, 0, 0, 0, 1, 1, 1, true);
+    const core = addMesh(bgs, g.brokenGreatswordCore, coreMat, 0, 0, 0, 0, 0, 0, 1, 1, 1, true);
     core.userData.isBlade = true;
     weaponMount.add(bgs);
   } else if (weaponStyle === 'crescent_shears') {
+    let bladeMat: THREE.Material = armorMat;
+    if (style.bladeColor !== undefined) {
+      bladeMat = createVibrantBladeMaterial(style.bladeColor, 0.56);
+      ownedMaterials.push(bladeMat);
+    }
     const rightShear = new THREE.Group();
     rightShear.rotation.x = -Math.PI / 2;
     addMesh(rightShear, g.sickleHandle, clothMat);
-    const rBlade = addMesh(rightShear, g.shearBlade, armorMat);
+    const rBlade = addMesh(rightShear, g.shearBlade, bladeMat);
     rBlade.userData.isBlade = true;
     weaponMount.add(rightShear);
 
@@ -1430,7 +1477,7 @@ export function createArticulatedRig(
     const leftShear = new THREE.Group();
     leftShear.rotation.set(-Math.PI / 2, Math.PI, 0);
     addMesh(leftShear, g.sickleHandle, clothMat);
-    const lBlade = addMesh(leftShear, g.shearBlade, armorMat);
+    const lBlade = addMesh(leftShear, g.shearBlade, bladeMat);
     lBlade.userData.isBlade = true;
     leftMount.add(leftShear);
     leftArm.handSocket.add(leftMount);

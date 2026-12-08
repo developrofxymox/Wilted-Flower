@@ -1376,40 +1376,49 @@ export function generateGuidedValley(
           (0.88 + 0.12 * Math.sin(wx * 0.35 - wy * 0.28));
       }
 
-      // Channel A grass override mask: suppress grass crisply on paved stone causeways,
-      // promenades, octagonal temple terraces, and the Sun-Dial Sanctum floor inlays.
+      // Channel A grass override mask: keep boss arenas crisp while letting sparse grass tufts
+      // peek naturally through broken flagstone gaps & dirt seams along the weathered boss run-ups.
       let grassOverride = GRASS_OVERRIDE_NEUTRAL;
       const inRunUpY = wy >= approachStartY - 0.8 && wy <= approachEndY + 1.4;
       const absRunUpX = Math.abs(wx - bossRunUp.startX);
 
       if (t.bossRunUpStyle === 'sunken_causeway') {
-        // Level 1: grass-free causeway deck & gate stones; sparse perimeter meadow tufts in courtyard.
         if (inRunUpY && absRunUpX <= 3.15) {
-          grassOverride = 0;
+          // Leave grassOverride neutral with patchy pathMask so short tufts sprout in flagstone gaps/seams.
+          const seamNoise = pathNoise.fbm2(wx * 0.52 + 2.3, wy * 0.52 - 4.1);
+          pathMask = Math.max(pathMask, 0.44 + seamNoise * 0.34);
         } else if (dBoss < 11.8) {
           grassOverride = 0;
         }
       } else if (t.bossRunUpStyle === 'deadwood_tunnel') {
-        // Level 2: clean dark ash-meadow floor in center of Blight Amphitheater for readable brambles.
-        if (dBoss < 14.2) {
+        if (inRunUpY && absRunUpX <= 2.65) {
+          const seamNoise = pathNoise.fbm2(wx * 0.48 - 1.7, wy * 0.48 + 3.4);
+          pathMask = Math.max(pathMask, 0.38 + seamNoise * 0.34);
+        } else if (dBoss < 14.2) {
           grassOverride = 0;
         }
       } else if (t.bossRunUpStyle === 'viaduct_promenade') {
-        // Level 4: grass-free elevated viaduct promenade + octagonal limestone temple terrace.
         const adx = Math.abs(wx - bossArena.x);
         const adz = Math.abs(wy - bossArena.z);
         const octDist = Math.max(adx, adz, (adx + adz) * Math.SQRT1_2);
-        if ((inRunUpY && absRunUpX <= 4.1) || octDist <= bossArena.radius + 0.5) {
+        if (octDist <= bossArena.radius + 0.5) {
           grassOverride = 0;
+        } else if (inRunUpY && absRunUpX <= 3.95) {
+          // Sparse weathered tufts in broken viaduct flagstone gaps & seams.
+          const seamNoise = pathNoise.fbm2(wx * 0.55 + 4.7, wy * 0.55 - 2.9);
+          pathMask = Math.max(pathMask, 0.48 + seamNoise * 0.32);
         }
       } else if (t.bossRunUpStyle === 'the_ascent') {
-        // Level 5: grass-free paved ceremonial avenue + Sun-Dial Sanctum floor; lush flower borders flanking The Ascent.
-        if ((inRunUpY && absRunUpX <= 3.7) || dBoss <= bossArena.radius + 0.6) {
+        if (dBoss <= bossArena.radius + 0.6) {
           grassOverride = 0;
+        } else if (inRunUpY && absRunUpX <= 3.55) {
+          // Sparse weathered tufts in broken ceremonial flagstone seams; lush flower borders flank outside.
+          const seamNoise = pathNoise.fbm2(wx * 0.54 - 3.2, wy * 0.54 + 5.1);
+          pathMask = Math.max(pathMask, 0.50 + seamNoise * 0.30);
         } else if (
           wy >= approachStartY + 1.0 &&
           wy <= approachEndY - 1.5 &&
-          absRunUpX >= 3.95 &&
+          absRunUpX >= 3.85 &&
           absRunUpX <= 7.8
         ) {
           grassOverride = 255;
@@ -1942,7 +1951,7 @@ export function generateLevel1World(
 }
 
 // ---------------------------------------------------------------------------
-// Seeded Procedural Off-Map Mini-Dungeon Generator (centered at x = 240, z = 0)
+// Seeded Procedural Off-Map Multi-Room Crypt Generator (centered at x = 260, z = 0)
 // ---------------------------------------------------------------------------
 
 export type DungeonArchetype =
@@ -1958,6 +1967,7 @@ export interface DungeonFloorRect {
   length: number;
   yOffset?: number;
   material?: 'dark' | 'wall' | 'trim';
+  rotY?: number;
 }
 
 export interface DungeonWallSegment {
@@ -2011,6 +2021,16 @@ export interface DungeonTorchSocket {
   rotY: number;
 }
 
+export interface DungeonGuardSocket {
+  x: number;
+  z: number;
+  assetId: 'hollow_husk' | 'ash_caster' | 'blight_stalker' | 'colonnade_lancer';
+  elite?: boolean;
+  maxHp?: number;
+  scale?: number;
+  damage?: number;
+}
+
 export interface DungeonLayout {
   archetype: DungeonArchetype;
   centerX: number;
@@ -2023,12 +2043,17 @@ export interface DungeonLayout {
   spawnZ: number;
   exitArchX: number;
   exitArchZ: number;
+  /** Primary elite guard socket (Room 3 Boon & Lore Sanctum). */
   guardX: number;
   guardZ: number;
+  /** Full multi-room guard roster (2-3 guards in Room 2 Main Nave + 1 elite in Room 3). */
+  guards: DungeonGuardSocket[];
   loreX: number;
   loreZ: number;
   boonX: number;
   boonZ: number;
+  /** Room 4 (Sealed Puzzle Chamber) Dormant Seal Pedestal socket for future alt-ending puzzles. */
+  puzzlePedestalPos: { x: number; z: number };
   floors: DungeonFloorRect[];
   walls: DungeonWallSegment[];
   arches: DungeonArchPlacement[];
@@ -2037,31 +2062,32 @@ export interface DungeonLayout {
   torches: DungeonTorchSocket[];
 }
 
-const DUNGEON_ORIGIN_X = 240;
+const DUNGEON_ORIGIN_X = 260;
 const DUNGEON_ORIGIN_Z = 0;
 
-const DUNGEON_ARCHETYPES: readonly DungeonArchetype[] = [
-  'pillared_nave',
-  'l_catacomb',
-  'cross_vault',
-  'split_cloister',
-];
-
 /**
- * Deterministic seeded procedural mini-dungeon layout generator centered at `(240, 0)`.
- * Selects from 4 distinct architectural archetypes (`pillared_nave`, `l_catacomb`,
- * `cross_vault`, `split_cloister`), varying handedness, rubble, and column heights by seed,
- * and emits valid room sockets for entrance/exit, guard, Lore Echo waystone, Boon Altar,
- * and 4 wall/pillar-mounted golden torch sconces.
+ * Deterministic seeded multi-room procedural crypt generator (~57 x 58 units off-map at
+ * `x = 260, z = 0`) used exclusively by Levels 1 & 2.
+ *
+ * Generates 4 interconnected stone chambers linked by gothic arched corridors:
+ * - Room 1: Entry Antechamber (south exit archway, flanking golden torches, broken columns)
+ * - Room 2: Main Nave / Catacomb Crossroads (pillared hall or rubble-divided vault + north apse, 3 guards)
+ * - Room 3: Boon & Lore Sanctum (Wing A — Lore Echo waystone + Boon Altar + 1 elite guard)
+ * - Room 4: Sealed Puzzle Chamber (Wing B — distinct octagonal vaulted chamber + Dormant Seal Pedestal)
+ * Emits 12 wall/pillar-mounted iron torch sconces for nearest-4 dynamic PointLight pooling.
  */
 export function generateDungeonLayout(seed: number, levelIndex: number): DungeonLayout {
   const mixedSeed = ((seed >>> 0) ^ Math.imul((levelIndex + 1) >>> 0, 0x9e3779b1)) >>> 0;
   const rand = createMulberry32(mixedSeed);
-  const archetypeIdx = ((Math.max(0, levelIndex - 1) + (seed & 1) + 3) % DUNGEON_ARCHETYPES.length);
-  const archetype = DUNGEON_ARCHETYPES[archetypeIdx];
+  const archetype: DungeonArchetype = levelIndex === 1 ? 'pillared_nave' : 'cross_vault';
   const cx = DUNGEON_ORIGIN_X;
   const cy = DUNGEON_ORIGIN_Z;
-  const sideFlip: 1 | -1 = rand() < 0.5 ? 1 : -1;
+
+  // Deterministic handedness flip: mirrors Wing A (Boon Sanctum) vs Wing B (Octagonal Puzzle Chamber).
+  const wingA: 1 | -1 = (levelIndex + (seed & 1)) % 2 === 0 ? 1 : -1;
+  const wingB: 1 | -1 = wingA === 1 ? -1 : 1;
+  const ax = (lx: number): number => cx + wingA * lx;
+  const bx = (lx: number): number => cx + wingB * lx;
 
   const floors: DungeonFloorRect[] = [];
   const walls: DungeonWallSegment[] = [];
@@ -2069,381 +2095,320 @@ export function generateDungeonLayout(seed: number, levelIndex: number): Dungeon
   const pillars: DungeonPillarPlacement[] = [];
   const rubble: DungeonRubblePlacement[] = [];
   const torches: DungeonTorchSocket[] = [];
+  const guards: DungeonGuardSocket[] = [];
 
+  // -------------------------------------------------------------------------
+  // 1. FLOOR SLABS & RAISED DAISES ACROSS ALL 4 INTERCONNECTED ROOMS
+  // -------------------------------------------------------------------------
+  floors.push(
+    // Room 1: Entry Antechamber (15 x 14) + central stone runner
+    { x: cx, z: cy - 24.0, width: 16.0, length: 15.0, yOffset: 0.08, material: 'dark' },
+    { x: cx, z: cy - 23.5, width: 4.0, length: 12.6, yOffset: 0.20, material: 'wall' },
+    // South arched corridor connecting Room 1 -> Room 2 (widened for >= 4.6u clear gap)
+    { x: cx, z: cy - 13.5, width: 7.8, length: 8.2, yOffset: 0.08, material: 'dark' },
+    { x: cx, z: cy - 13.5, width: 4.0, length: 7.4, yOffset: 0.20, material: 'wall' },
+    // Room 2: Main Nave / Catacomb Crossroads (23 x 24) + vaulted North Apse (13 x 13)
+    { x: cx, z: cy + 2.0, width: 24.0, length: 25.0, yOffset: 0.08, material: 'dark' },
+    { x: cx, z: cy + 2.0, width: 5.2, length: 21.0, yOffset: 0.20, material: 'wall' },
+    { x: cx, z: cy + 2.0, width: 21.0, length: 4.8, yOffset: 0.21, material: 'wall' },
+    { x: cx, z: cy + 20.5, width: 14.0, length: 14.0, yOffset: 0.08, material: 'dark' },
+    { x: cx, z: cy + 20.5, width: 4.4, length: 10.5, yOffset: 0.20, material: 'trim' },
+    // Wing A Corridor + Room 3: Boon & Lore Sanctum (11 x 22) + north altar dais
+    { x: ax(14.0), z: cy + 2.0, width: 6.4, length: 7.4, yOffset: 0.08, material: 'dark' },
+    { x: ax(14.0), z: cy + 2.0, width: 5.6, length: 4.0, yOffset: 0.20, material: 'wall' },
+    { x: ax(22.0), z: cy + 3.0, width: 12.2, length: 23.2, yOffset: 0.08, material: 'dark' },
+    { x: ax(22.0), z: cy + 10.0, width: 7.4, length: 5.4, yOffset: 0.25, material: 'trim' },
+    { x: ax(23.0), z: cy - 4.5, width: 4.6, length: 4.4, yOffset: 0.22, material: 'wall' },
+    // Wing B Corridor + Room 4: Octagonal Sealed Puzzle Chamber (12 x 13) + concentric seal dais
+    { x: bx(14.0), z: cy + 2.0, width: 6.4, length: 7.4, yOffset: 0.08, material: 'dark' },
+    { x: bx(14.0), z: cy + 2.0, width: 5.6, length: 4.0, yOffset: 0.20, material: 'wall' },
+    { x: bx(22.5), z: cy + 2.0, width: 13.0, length: 13.8, yOffset: 0.08, material: 'dark' },
+    { x: bx(22.5), z: cy + 2.0, width: 7.6, length: 7.6, yOffset: 0.20, material: 'wall', rotY: Math.PI * 0.25 },
+    { x: bx(22.5), z: cy + 2.0, width: 5.2, length: 5.2, yOffset: 0.25, material: 'trim' },
+  );
+
+  // -------------------------------------------------------------------------
+  // 2. ROOM 1 — ENTRY ANTECHAMBER + SOUTH CORRIDOR WALLS (clear gap >= 4.8u)
+  // -------------------------------------------------------------------------
+  walls.push(
+    // South wall framing sealed exit archway at (cx, -31)
+    { ax: cx - 7.5, az: cy - 31.0, bx: cx - 2.0, bz: cy - 31.0, buttresses: false },
+    { ax: cx + 2.0, az: cy - 31.0, bx: cx + 7.5, bz: cy - 31.0, buttresses: false },
+    // West & East antechamber walls
+    { ax: cx - 7.5, az: cy - 31.0, bx: cx - 7.5, bz: cy - 17.0, buttresses: true, buttressSide: 1 },
+    { ax: cx + 7.5, az: cy - 17.0, bx: cx + 7.5, bz: cy - 31.0, buttresses: true, buttressSide: 1 },
+    // North antechamber shoulders framing South Corridor opening (cx ± 3.4)
+    { ax: cx - 7.5, az: cy - 17.0, bx: cx - 3.4, bz: cy - 17.0, buttresses: false },
+    { ax: cx + 3.4, az: cy - 17.0, bx: cx + 7.5, bz: cy - 17.0, buttresses: false },
+    // South Corridor side walls (z in [-17, -10], clear width >= 5.0u)
+    { ax: cx - 3.4, az: cy - 17.0, bx: cx - 3.4, bz: cy - 10.0, buttresses: false },
+    { ax: cx + 3.4, az: cy - 10.0, bx: cx + 3.4, bz: cy - 17.0, buttresses: false },
+  );
+
+  // -------------------------------------------------------------------------
+  // 3. ROOM 2 — MAIN NAVE / CATACOMB CROSSROADS + NORTH VAULT APSE
+  // -------------------------------------------------------------------------
+  walls.push(
+    // South Nave shoulders (cx ± 3.4)
+    { ax: cx - 11.5, az: cy - 10.0, bx: cx - 3.4, bz: cy - 10.0, buttresses: false },
+    { ax: cx + 3.4, az: cy - 10.0, bx: cx + 11.5, bz: cy - 10.0, buttresses: false },
+    // West Nave perimeter (opening at z in [-1.2, +5.2] for West Wing Corridor)
+    { ax: cx - 11.5, az: cy - 10.0, bx: cx - 11.5, bz: cy - 1.2, buttresses: true, buttressSide: 1 },
+    { ax: cx - 11.5, az: cy + 5.2, bx: cx - 11.5, bz: cy + 14.0, buttresses: true, buttressSide: 1 },
+    // East Nave perimeter (opening at z in [-1.2, +5.2] for East Wing Corridor)
+    { ax: cx + 11.5, az: cy + 14.0, bx: cx + 11.5, bz: cy + 5.2, buttresses: true, buttressSide: 1 },
+    { ax: cx + 11.5, az: cy - 1.2, bx: cx + 11.5, bz: cy - 10.0, buttresses: true, buttressSide: 1 },
+    // North Nave shoulders into vaulted North Apse (cx ± 3.4)
+    { ax: cx - 11.5, az: cy + 14.0, bx: cx - 6.5, bz: cy + 14.0, buttresses: false },
+    { ax: cx + 6.5, az: cy + 14.0, bx: cx + 11.5, bz: cy + 14.0, buttresses: false },
+    { ax: cx - 6.5, az: cy + 14.0, bx: cx - 3.4, bz: cy + 14.0, buttresses: false },
+    { ax: cx + 3.4, az: cy + 14.0, bx: cx + 6.5, bz: cy + 14.0, buttresses: false },
+    // North Apse walls (z in [+14, +27])
+    { ax: cx - 6.5, az: cy + 14.0, bx: cx - 6.5, bz: cy + 27.0, buttresses: true, buttressSide: 1 },
+    { ax: cx + 6.5, az: cy + 27.0, bx: cx + 6.5, bz: cy + 14.0, buttresses: true, buttressSide: 1 },
+    { ax: cx - 6.5, az: cy + 27.0, bx: cx - 2.0, bz: cy + 27.0, buttresses: false },
+    { ax: cx + 2.0, az: cy + 27.0, bx: cx + 6.5, bz: cy + 27.0, buttresses: false },
+  );
+
+  // Level 2 (Catacomb Crossroads) frames the nave with symmetrical flanking broken catacomb
+  // partition walls off the central axis so both N-S and E-W avenues stay wide open.
+  if (archetype === 'cross_vault') {
+    walls.push(
+      {
+        ax: cx - 5.2,
+        az: cy - 6.6,
+        bx: cx - 5.2,
+        bz: cy - 2.6,
+        thickness: 1.1,
+        minH: 2.0,
+        maxH: 2.9,
+        buttresses: false,
+        capStartBroken: true,
+        capEndBroken: true,
+      },
+      {
+        ax: cx + 5.2,
+        az: cy + 6.6,
+        bx: cx + 5.2,
+        bz: cy + 10.6,
+        thickness: 1.1,
+        minH: 2.0,
+        maxH: 2.9,
+        buttresses: false,
+        capStartBroken: true,
+        capEndBroken: true,
+      },
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // 4. WING A CORRIDOR + ROOM 3 — BOON & LORE SANCTUM (clear gap >= 4.6u)
+  // -------------------------------------------------------------------------
+  walls.push(
+    // Wing A Corridor walls (lx in [11.5, 16.5], z = -1.2 and +5.2)
+    { ax: ax(11.5), az: cy - 1.2, bx: ax(16.5), bz: cy - 1.2, buttresses: false },
+    { ax: ax(11.5), az: cy + 5.2, bx: ax(16.5), bz: cy + 5.2, buttresses: false },
+    // Room 3 Inner wall (lx = 16.5, leaves z in [-1.2, +5.2] open)
+    { ax: ax(16.5), az: cy - 8.0, bx: ax(16.5), bz: cy - 1.2, buttresses: false },
+    { ax: ax(16.5), az: cy + 5.2, bx: ax(16.5), bz: cy + 14.0, buttresses: false },
+    // Room 3 South, Outer, and North Altar walls
+    { ax: ax(16.5), az: cy - 8.0, bx: ax(27.5), bz: cy - 8.0, buttresses: false },
+    { ax: ax(27.5), az: cy - 8.0, bx: ax(27.5), bz: cy + 14.0, buttresses: true, buttressSide: -wingA as 1 | -1 },
+    { ax: ax(16.5), az: cy + 14.0, bx: ax(20.0), bz: cy + 14.0, buttresses: false },
+    { ax: ax(24.0), az: cy + 14.0, bx: ax(27.5), bz: cy + 14.0, buttresses: false },
+  );
+
+  // -------------------------------------------------------------------------
+  // 5. WING B CORRIDOR + ROOM 4 — OCTAGONAL SEALED PUZZLE CHAMBER (clear gap >= 4.6u)
+  // -------------------------------------------------------------------------
+  walls.push(
+    // Wing B Corridor walls (lx in [11.5, 16.5], z = -1.2 and +5.2)
+    { ax: bx(11.5), az: cy - 1.2, bx: bx(16.5), bz: cy - 1.2, buttresses: false },
+    { ax: bx(11.5), az: cy + 5.2, bx: bx(16.5), bz: cy + 5.2, buttresses: false },
+    // Octagonal vaulted chamber walls (7 perimeter faces meeting the doorway cleanly)
+    { ax: bx(16.5), az: cy - 1.2, bx: bx(19.5), bz: cy - 4.8, buttresses: false },
+    { ax: bx(19.5), az: cy - 4.8, bx: bx(25.5), bz: cy - 4.8, buttresses: false },
+    { ax: bx(25.5), az: cy - 4.8, bx: bx(28.5), bz: cy - 1.2, buttresses: false },
+    { ax: bx(28.5), az: cy - 1.2, bx: bx(28.5), bz: cy + 5.2, buttresses: true, buttressSide: -wingB as 1 | -1 },
+    { ax: bx(28.5), az: cy + 5.2, bx: bx(25.5), bz: cy + 8.8, buttresses: false },
+    { ax: bx(25.5), az: cy + 8.8, bx: bx(19.5), bz: cy + 8.8, buttresses: false },
+    { ax: bx(19.5), az: cy + 8.8, bx: bx(16.5), bz: cy + 5.2, buttresses: false },
+  );
+
+  // -------------------------------------------------------------------------
+  // 6. GOTHIC ARCHWAYS (SEALED ENDS + WALKABLE INTER-ROOM CORRIDOR PORTALS)
+  // -------------------------------------------------------------------------
+  arches.push(
+    // Sealed Room 1 South Exit Archway
+    { x: cx, z: cy - 31.0, rotY: 0, openingW: 2.8, height: 2.8, depth: 1.15, sealed: true, sealSide: -1 },
+    // Walkable South Corridor Arches (Room 1 <-> Room 2, >= 4.8u clear)
+    { x: cx, z: cy - 17.0, rotY: 0, openingW: 5.0, height: 3.0, depth: 1.12, sealed: false },
+    { x: cx, z: cy - 10.0, rotY: 0, openingW: 5.0, height: 3.0, depth: 1.12, sealed: false },
+    // Walkable North Apse Arch + Sealed North Vault Arch
+    { x: cx, z: cy + 14.0, rotY: 0, openingW: 5.0, height: 3.0, depth: 1.12, sealed: false },
+    { x: cx, z: cy + 27.0, rotY: 0, openingW: 2.8, height: 2.9, depth: 1.15, sealed: true, sealSide: 1 },
+    // Walkable Wing A Corridor Arches (Room 2 <-> Room 3 Boon Sanctum, >= 4.8u clear)
+    { x: ax(11.5), z: cy + 2.0, rotY: Math.PI * 0.5, openingW: 5.0, height: 2.95, depth: 1.12, sealed: false },
+    { x: ax(16.5), z: cy + 2.0, rotY: Math.PI * 0.5, openingW: 5.0, height: 2.95, depth: 1.12, sealed: false },
+    // Sealed Room 3 North Sanctum Arch behind Boon Altar
+    { x: ax(22.0), z: cy + 14.0, rotY: 0, openingW: 2.8, height: 2.9, depth: 1.12, sealed: true, sealSide: 1 },
+    // Walkable Wing B Corridor Arches (Room 2 <-> Room 4 Octagonal Puzzle Chamber, >= 4.8u clear)
+    { x: bx(11.5), z: cy + 2.0, rotY: Math.PI * 0.5, openingW: 5.0, height: 2.95, depth: 1.12, sealed: false },
+    { x: bx(16.5), z: cy + 2.0, rotY: Math.PI * 0.5, openingW: 5.0, height: 2.95, depth: 1.12, sealed: false },
+  );
+
+  // -------------------------------------------------------------------------
+  // 7. FLUTED CRYPT COLONNADES & RUBBLE PILES
+  // -------------------------------------------------------------------------
+  // Room 1 flanking columns (mix of intact and snapped shafts)
+  pillars.push(
+    { x: cx - 4.8, z: cy - 26.2, radius: 0.44, height: 3.75, intact: true },
+    { x: cx + 4.8, z: cy - 26.2, radius: 0.44, height: 3.75, intact: true },
+    { x: cx - 4.8, z: cy - 20.6, radius: 0.42, height: 2.1 + rand() * 0.8, intact: false },
+    { x: cx + 4.8, z: cy - 20.6, radius: 0.42, height: 2.2 + rand() * 0.8, intact: false },
+  );
+
+  // Room 2 Main Nave colonnades + North Apse piers (straddling z = 2.0 so E-W crossroads stay clear)
   if (archetype === 'pillared_nave') {
-    // Archetype 1: Pillared Nave — main hall with twin fluted colonnade rows & two recessed side alcoves.
-    const halfW = 8.0;
-    const halfL = 11.0;
-    const alcDepth = 3.6;
-    const alcHalfZ = 3.5;
-
-    floors.push(
-      { x: cx, z: cy, width: halfW * 2 + 1.2, length: halfL * 2 + 1.2, yOffset: 0.08, material: 'dark' },
-      { x: cx - halfW - alcDepth * 0.5, z: cy, width: alcDepth + 0.8, length: alcHalfZ * 2 + 0.8, yOffset: 0.08, material: 'dark' },
-      { x: cx + halfW + alcDepth * 0.5, z: cy, width: alcDepth + 0.8, length: alcHalfZ * 2 + 0.8, yOffset: 0.08, material: 'dark' },
-      { x: cx, z: cy - 1.0, width: 3.4, length: 14.5, yOffset: 0.22, material: 'wall' },
-      { x: cx, z: cy + 6.1, width: 6.8, length: 5.2, yOffset: 0.25, material: 'trim' },
-    );
-
-    // West wall + recessed West alcove
-    walls.push(
-      { ax: cx - halfW, az: cy - halfL, bx: cx - halfW, bz: cy - alcHalfZ, buttresses: true, buttressSide: 1 },
-      { ax: cx - halfW, az: cy - alcHalfZ, bx: cx - halfW - alcDepth, bz: cy - alcHalfZ, buttresses: false },
-      { ax: cx - halfW - alcDepth, az: cy - alcHalfZ, bx: cx - halfW - alcDepth, bz: cy + alcHalfZ, buttresses: true, buttressSide: 1 },
-      { ax: cx - halfW - alcDepth, az: cy + alcHalfZ, bx: cx - halfW, bz: cy + alcHalfZ, buttresses: false },
-      { ax: cx - halfW, az: cy + alcHalfZ, bx: cx - halfW, bz: cy + halfL, buttresses: true, buttressSide: 1 },
-    );
-    // East wall + recessed East alcove
-    walls.push(
-      { ax: cx + halfW, az: cy + halfL, bx: cx + halfW, bz: cy + alcHalfZ, buttresses: true, buttressSide: 1 },
-      { ax: cx + halfW, az: cy + alcHalfZ, bx: cx + halfW + alcDepth, bz: cy + alcHalfZ, buttresses: false },
-      { ax: cx + halfW + alcDepth, az: cy + alcHalfZ, bx: cx + halfW + alcDepth, bz: cy - alcHalfZ, buttresses: true, buttressSide: 1 },
-      { ax: cx + halfW + alcDepth, az: cy - alcHalfZ, bx: cx + halfW, bz: cy - alcHalfZ, buttresses: false },
-      { ax: cx + halfW, az: cy - alcHalfZ, bx: cx + halfW, bz: cy - halfL, buttresses: true, buttressSide: 1 },
-    );
-    // North & South walls flanking sealed gothic archways
-    walls.push(
-      { ax: cx - halfW, az: cy + halfL, bx: cx - 2.0, bz: cy + halfL, buttresses: false },
-      { ax: cx + 2.0, az: cy + halfL, bx: cx + halfW, bz: cy + halfL, buttresses: false },
-      { ax: cx - halfW, az: cy - halfL, bx: cx - 2.0, bz: cy - halfL, buttresses: false },
-      { ax: cx + 2.0, az: cy - halfL, bx: cx + halfW, bz: cy - halfL, buttresses: false },
-    );
-
-    arches.push(
-      { x: cx, z: cy - halfL, rotY: 0, openingW: 2.8, height: 2.75, depth: 1.12, sealed: true, sealSide: -1 },
-      { x: cx, z: cy + halfL, rotY: 0, openingW: 2.8, height: 2.85, depth: 1.12, sealed: true, sealSide: 1 },
-    );
-
-    // Twin fluted colonnade rows (6 columns total)
-    const rowZ = [-5.6, -0.2, 5.0];
-    for (let r = 0; r < rowZ.length; r++) {
+    const naveZ = [-5.4, -1.8, 5.8, 9.4];
+    for (let i = 0; i < naveZ.length; i++) {
       for (const sx of [-1, 1] as const) {
-        const intact = r !== 1 || rand() < 0.72;
+        const intact = i !== 1 || rand() < 0.7;
         pillars.push({
-          x: cx + sx * 4.2,
-          z: cy + rowZ[r],
-          radius: 0.44,
-          height: intact ? 3.85 : 2.35 + rand() * 0.65,
+          x: cx + sx * 5.8,
+          z: cy + naveZ[i],
+          radius: 0.46,
+          height: intact ? 4.05 : 2.35 + rand() * 0.75,
           intact,
         });
       }
     }
-
-    const loreSide = -sideFlip;
-    rubble.push(
-      { x: cx + sideFlip * (halfW + alcDepth - 1.0), z: cy + 1.8, count: 4, spread: 1.0 },
-      { x: cx + sideFlip * (halfW + alcDepth - 1.0), z: cy - 1.8, count: 3, spread: 0.9 },
-    );
-
-    torches.push(
-      { x: cx - 3.55, z: cy - 5.6, y: 2.25, rotY: 0 },
-      { x: cx + 3.55, z: cy - 5.6, y: 2.25, rotY: Math.PI },
-      { x: cx - 3.55, z: cy + 5.0, y: 2.25, rotY: 0 },
-      { x: cx + 3.55, z: cy + 5.0, y: 2.25, rotY: Math.PI },
-    );
-
-    return {
-      archetype,
-      centerX: cx,
-      centerZ: cy,
-      minX: cx - halfW - alcDepth + 0.85,
-      maxX: cx + halfW + alcDepth - 0.85,
-      minZ: cy - halfL + 0.95,
-      maxZ: cy + halfL - 0.95,
-      spawnX: cx,
-      spawnZ: cy - 7.8,
-      exitArchX: cx,
-      exitArchZ: cy - 10.4,
-      guardX: cx,
-      guardZ: cy - 0.8,
-      loreX: cx + loreSide * (halfW + alcDepth * 0.5),
-      loreZ: cy,
-      boonX: cx,
-      boonZ: cy + 6.4,
-      floors,
-      walls,
-      arches,
-      pillars,
-      rubble,
-      torches,
-    };
-  }
-
-  if (archetype === 'l_catacomb') {
-    // Archetype 2: L-Shaped Catacomb — entry vestibule turning 90 deg through a gothic arch into a sunken reliquary.
-    const turnDir = sideFlip;
-    const mx = (lx: number): number => cx + turnDir * lx;
-    const vx = mx(-4.5);
-    const rx = mx(6.0);
-
-    floors.push(
-      { x: vx, z: cy - 4.0, width: 12.2, length: 14.2, yOffset: 0.08, material: 'dark' },
-      { x: rx, z: cy + 1.5, width: 11.2, length: 16.2, yOffset: 0.04, material: 'dark' },
-      { x: vx, z: cy - 5.2, width: 3.0, length: 9.2, yOffset: 0.20, material: 'wall' },
-      { x: rx, z: cy + 5.3, width: 6.4, length: 5.0, yOffset: 0.22, material: 'trim' },
-    );
-
-    // Vestibule perimeter
-    walls.push(
-      { ax: mx(-10.0), az: cy - 10.5, bx: mx(-6.5), bz: cy - 10.5, buttresses: false },
-      { ax: mx(-2.5), az: cy - 10.5, bx: mx(1.0), bz: cy - 10.5, buttresses: false },
-      { ax: mx(-10.0), az: cy - 10.5, bx: mx(-10.0), bz: cy + 2.5, buttresses: true, buttressSide: turnDir },
-      { ax: mx(-10.0), az: cy + 2.5, bx: mx(1.0), bz: cy + 2.5, buttresses: false },
-      // Shared spine wall at local x = +1 with open 4.2u turning archway at z in [-3.6, +0.6]
-      { ax: mx(1.0), az: cy - 10.5, bx: mx(1.0), bz: cy - 4.0, buttresses: false },
-      { ax: mx(1.0), az: cy + 1.0, bx: mx(1.0), bz: cy + 9.0, buttresses: true, buttressSide: turnDir },
-    );
-    // Sunken Reliquary perimeter
-    walls.push(
-      { ax: mx(1.0), az: cy - 6.0, bx: mx(11.0), bz: cy - 6.0, buttresses: false },
-      { ax: mx(11.0), az: cy - 6.0, bx: mx(11.0), bz: cy + 9.0, buttresses: true, buttressSide: -turnDir as 1 | -1 },
-      { ax: mx(1.0), az: cy + 9.0, bx: mx(4.0), bz: cy + 9.0, buttresses: false },
-      { ax: mx(8.0), az: cy + 9.0, bx: mx(11.0), bz: cy + 9.0, buttresses: false },
-    );
-
-    arches.push(
-      { x: vx, z: cy - 10.5, rotY: 0, openingW: 2.8, height: 2.75, depth: 1.12, sealed: true, sealSide: -1 },
-      { x: mx(1.0), z: cy - 1.5, rotY: Math.PI * 0.5, openingW: 4.2, height: 2.85, depth: 1.15, sealed: false },
-      { x: rx, z: cy + 9.0, rotY: 0, openingW: 2.8, height: 2.85, depth: 1.12, sealed: true, sealSide: 1 },
-    );
-
-    pillars.push(
-      { x: mx(-7.4), z: cy - 5.6, radius: 0.44, height: 3.7, intact: true },
-      { x: mx(-1.6), z: cy - 5.6, radius: 0.44, height: 3.7, intact: true },
-      { x: mx(3.2), z: cy + 4.4, radius: 0.45, height: 3.85, intact: true },
-      { x: mx(8.8), z: cy + 4.4, radius: 0.45, height: 3.85, intact: true },
-    );
-
-    rubble.push(
-      { x: mx(-8.6), z: cy + 1.1, count: 4, spread: 1.0 },
-      { x: mx(9.4), z: cy - 4.5, count: 5, spread: 1.1 },
-    );
-
-    torches.push(
-      { x: mx(-2.25), z: cy - 5.6, y: 2.2, rotY: turnDir > 0 ? Math.PI : 0 },
-      { x: mx(0.32), z: cy + 1.2, y: 2.25, rotY: turnDir > 0 ? Math.PI : 0 },
-      { x: mx(3.85), z: cy + 4.4, y: 2.25, rotY: turnDir > 0 ? 0 : Math.PI },
-      { x: mx(8.15), z: cy + 4.4, y: 2.25, rotY: turnDir > 0 ? Math.PI : 0 },
-    );
-
-    return {
-      archetype,
-      centerX: cx,
-      centerZ: cy,
-      minX: Math.min(mx(-10.0), mx(11.0)) + 0.85,
-      maxX: Math.max(mx(-10.0), mx(11.0)) - 0.85,
-      minZ: cy - 10.5 + 0.95,
-      maxZ: cy + 9.0 - 0.95,
-      spawnX: vx,
-      spawnZ: cy - 7.3,
-      exitArchX: vx,
-      exitArchZ: cy - 9.9,
-      guardX: rx,
-      guardZ: cy - 1.4,
-      loreX: mx(-6.2),
-      loreZ: cy + 0.2,
-      boonX: rx,
-      boonZ: cy + 5.6,
-      floors,
-      walls,
-      arches,
-      pillars,
-      rubble,
-      torches,
-    };
-  }
-
-  if (archetype === 'cross_vault') {
-    // Archetype 3: Cross-Vault Crypt — central 4-pier crossing with east/west rubble niches and north altar apse.
-    floors.push(
-      { x: cx, z: cy, width: 13.0, length: 13.0, yOffset: 0.08, material: 'dark' },
-      { x: cx, z: cy - 8.75, width: 9.4, length: 6.5, yOffset: 0.08, material: 'dark' },
-      { x: cx, z: cy + 9.25, width: 10.6, length: 7.5, yOffset: 0.08, material: 'dark' },
-      { x: cx - 8.6, z: cy, width: 6.2, length: 8.6, yOffset: 0.06, material: 'dark' },
-      { x: cx + 8.6, z: cy, width: 6.2, length: 8.6, yOffset: 0.06, material: 'dark' },
-      { x: cx, z: cy, width: 5.4, length: 5.4, yOffset: 0.20, material: 'wall' },
-      { x: cx, z: cy + 9.0, width: 6.2, length: 4.8, yOffset: 0.24, material: 'trim' },
-    );
-
-    // South entry arm + shoulders
-    walls.push(
-      { ax: cx - 4.2, az: cy - 11.5, bx: cx - 2.0, bz: cy - 11.5, buttresses: false },
-      { ax: cx + 2.0, az: cy - 11.5, bx: cx + 4.2, bz: cy - 11.5, buttresses: false },
-      { ax: cx - 4.2, az: cy - 11.5, bx: cx - 4.2, bz: cy - 6.0, buttresses: false },
-      { ax: cx + 4.2, az: cy - 11.5, bx: cx + 4.2, bz: cy - 6.0, buttresses: false },
-      { ax: cx - 6.0, az: cy - 6.0, bx: cx - 4.2, bz: cy - 6.0, buttresses: false },
-      { ax: cx + 4.2, az: cy - 6.0, bx: cx + 6.0, bz: cy - 6.0, buttresses: false },
-    );
-    // West flank + West rubble niche
-    walls.push(
-      { ax: cx - 6.0, az: cy - 6.0, bx: cx - 6.0, bz: cy - 3.8, buttresses: false },
-      { ax: cx - 6.0, az: cy - 3.8, bx: cx - 11.2, bz: cy - 3.8, buttresses: false },
-      { ax: cx - 11.2, az: cy - 3.8, bx: cx - 11.2, bz: cy + 3.8, buttresses: true, buttressSide: 1 },
-      { ax: cx - 11.2, az: cy + 3.8, bx: cx - 6.0, bz: cy + 3.8, buttresses: false },
-      { ax: cx - 6.0, az: cy + 3.8, bx: cx - 6.0, bz: cy + 6.0, buttresses: false },
-    );
-    // East flank + East rubble niche
-    walls.push(
-      { ax: cx + 6.0, az: cy + 6.0, bx: cx + 6.0, bz: cy + 3.8, buttresses: false },
-      { ax: cx + 6.0, az: cy + 3.8, bx: cx + 11.2, bz: cy + 3.8, buttresses: false },
-      { ax: cx + 11.2, az: cy + 3.8, bx: cx + 11.2, bz: cy - 3.8, buttresses: true, buttressSide: 1 },
-      { ax: cx + 11.2, az: cy - 3.8, bx: cx + 6.0, bz: cy - 3.8, buttresses: false },
-      { ax: cx + 6.0, az: cy - 3.8, bx: cx + 6.0, bz: cy - 6.0, buttresses: false },
-    );
-    // North apse + shoulders
-    walls.push(
-      { ax: cx - 6.0, az: cy + 6.0, bx: cx - 4.8, bz: cy + 6.0, buttresses: false },
-      { ax: cx + 4.8, az: cy + 6.0, bx: cx + 6.0, bz: cy + 6.0, buttresses: false },
-      { ax: cx - 4.8, az: cy + 6.0, bx: cx - 4.8, bz: cy + 12.5, buttresses: true, buttressSide: 1 },
-      { ax: cx + 4.8, az: cy + 12.5, bx: cx + 4.8, bz: cy + 6.0, buttresses: true, buttressSide: 1 },
-      { ax: cx - 4.8, az: cy + 12.5, bx: cx - 2.0, bz: cy + 12.5, buttresses: false },
-      { ax: cx + 2.0, az: cy + 12.5, bx: cx + 4.8, bz: cy + 12.5, buttresses: false },
-    );
-
-    arches.push(
-      { x: cx, z: cy - 11.5, rotY: 0, openingW: 2.8, height: 2.75, depth: 1.12, sealed: true, sealSide: -1 },
-      { x: cx, z: cy + 12.5, rotY: 0, openingW: 2.8, height: 2.85, depth: 1.12, sealed: true, sealSide: 1 },
-      { x: cx - 6.0, z: cy, rotY: Math.PI * 0.5, openingW: 3.8, height: 2.7, depth: 1.05, sealed: false },
-      { x: cx + 6.0, z: cy, rotY: Math.PI * 0.5, openingW: 3.8, height: 2.7, depth: 1.05, sealed: false },
-    );
-
-    // 4 massive vaulted crossing piers
+  } else {
     for (const sx of [-1, 1] as const) {
-      for (const sz of [-1, 1] as const) {
-        pillars.push({
-          x: cx + sx * 3.5,
-          z: cy + sz * 3.5,
-          radius: 0.50,
-          height: 4.1,
-          intact: true,
-        });
+      for (const sz of [-5.2, 9.2] as const) {
+        pillars.push({ x: cx + sx * 6.8, z: cy + sz, radius: 0.48, height: 4.1, intact: true });
       }
     }
+  }
+  pillars.push(
+    { x: cx - 3.8, z: cy + 20.8, radius: 0.44, height: 3.85, intact: true },
+    { x: cx + 3.8, z: cy + 20.8, radius: 0.44, height: 3.85, intact: true },
+  );
 
-    const loreSide = -sideFlip;
+  // Room 3 Boon & Lore Sanctum flanking columns
+  pillars.push(
+    { x: ax(19.0), z: cy + 8.0, radius: 0.44, height: 3.9, intact: true },
+    { x: ax(25.0), z: cy + 8.0, radius: 0.44, height: 3.9, intact: true },
+    { x: ax(19.0), z: cy - 3.8, radius: 0.42, height: 2.4 + rand() * 0.7, intact: false },
+  );
+
+  // Room 4 Octagonal Puzzle Chamber corner vault columns
+  pillars.push(
+    { x: bx(19.8), z: cy - 2.6, radius: 0.42, height: 3.8, intact: true },
+    { x: bx(25.2), z: cy - 2.6, radius: 0.42, height: 3.8, intact: true },
+    { x: bx(19.8), z: cy + 6.6, radius: 0.42, height: 3.8, intact: true },
+    { x: bx(25.2), z: cy + 6.6, radius: 0.42, height: 3.8, intact: true },
+  );
+
+  // Atmospheric spilled masonry rubble tucked cleanly into corners (never blocking doors)
+  rubble.push(
+    { x: cx - 6.0, z: cy - 29.2, count: 4, spread: 1.1 },
+    { x: cx + 6.0, z: cy - 18.6, count: 4, spread: 1.0 },
+    { x: cx - 9.6, z: cy - 8.2, count: 5, spread: 1.3 },
+    { x: cx + 9.6, z: cy + 12.2, count: 5, spread: 1.3 },
+    { x: cx, z: cy + 24.4, count: 4, spread: 1.2 },
+    { x: ax(26.0), z: cy - 6.5, count: 4, spread: 1.0 },
+    { x: bx(26.8), z: cy - 1.8, count: 3, spread: 0.9 },
+  );
+  if (archetype === 'cross_vault') {
     rubble.push(
-      { x: cx + sideFlip * 9.3, z: cy + 0.4, count: 6, spread: 1.4 },
-      { x: cx + loreSide * 9.8, z: cy + 2.4, count: 3, spread: 0.8 },
+      { x: cx - 5.4, z: cy - 1.8, count: 3, spread: 0.9 },
+      { x: cx + 5.4, z: cy + 5.8, count: 3, spread: 0.9 },
     );
-
-    torches.push(
-      { x: cx - 2.82, z: cy - 2.82, y: 2.3, rotY: Math.PI * 0.25 },
-      { x: cx + 2.82, z: cy - 2.82, y: 2.3, rotY: Math.PI * 0.75 },
-      { x: cx - 2.82, z: cy + 2.82, y: 2.3, rotY: -Math.PI * 0.25 },
-      { x: cx + 2.82, z: cy + 2.82, y: 2.3, rotY: -Math.PI * 0.75 },
-    );
-
-    return {
-      archetype,
-      centerX: cx,
-      centerZ: cy,
-      minX: cx - 11.2 + 0.85,
-      maxX: cx + 11.2 - 0.85,
-      minZ: cy - 11.5 + 0.95,
-      maxZ: cy + 12.5 - 0.95,
-      spawnX: cx,
-      spawnZ: cy - 8.4,
-      exitArchX: cx,
-      exitArchZ: cy - 10.9,
-      guardX: cx,
-      guardZ: cy,
-      loreX: cx + loreSide * 8.4,
-      loreZ: cy - 0.3,
-      boonX: cx,
-      boonZ: cy + 9.2,
-      floors,
-      walls,
-      arches,
-      pillars,
-      rubble,
-      torches,
-    };
   }
 
-  // Archetype 4: Split-Hall Cloister — central broken wall divider with two arched flanking corridors converging on the altar.
-  const halfW = 9.5;
-  const halfL = 11.0;
-
-  floors.push(
-    { x: cx, z: cy, width: halfW * 2 + 1.2, length: halfL * 2 + 1.2, yOffset: 0.08, material: 'dark' },
-    { x: cx - 5.0, z: cy - 1.0, width: 3.0, length: 12.0, yOffset: 0.20, material: 'wall' },
-    { x: cx + 5.0, z: cy - 1.0, width: 3.0, length: 12.0, yOffset: 0.20, material: 'wall' },
-    { x: cx, z: cy + 7.2, width: 7.4, length: 5.0, yOffset: 0.24, material: 'trim' },
-  );
-
-  // Outer perimeter walls
-  walls.push(
-    { ax: cx - halfW, az: cy - halfL, bx: cx - halfW, bz: cy + halfL, buttresses: true, buttressSide: 1 },
-    { ax: cx + halfW, az: cy + halfL, bx: cx + halfW, bz: cy - halfL, buttresses: true, buttressSide: 1 },
-    { ax: cx - halfW, az: cy + halfL, bx: cx - 2.0, bz: cy + halfL, buttresses: false },
-    { ax: cx + 2.0, az: cy + halfL, bx: cx + halfW, bz: cy + halfL, buttresses: false },
-    { ax: cx - halfW, az: cy - halfL, bx: cx - 2.0, bz: cy - halfL, buttresses: false },
-    { ax: cx + 2.0, az: cy - halfL, bx: cx + halfW, bz: cy - halfL, buttresses: false },
-    // Central broken stone divider bisecting the middle of the cloister
-    {
-      ax: cx,
-      az: cy - 4.4,
-      bx: cx,
-      bz: cy + 2.6,
-      thickness: 1.25,
-      minH: 2.2,
-      maxH: 3.25,
-      buttresses: false,
-      capStartBroken: true,
-      capEndBroken: true,
-    },
-    // Transverse cloister wall stubs framing the two arched flanking corridors at z = -1.0
-    { ax: cx - halfW, az: cy - 1.0, bx: cx - 7.1, bz: cy - 1.0, thickness: 1.05, minH: 2.8, maxH: 3.5, buttresses: false },
-    { ax: cx - 2.9, az: cy - 1.0, bx: cx - 0.65, bz: cy - 1.0, thickness: 1.05, minH: 2.8, maxH: 3.5, buttresses: false },
-    { ax: cx + 0.65, az: cy - 1.0, bx: cx + 2.9, bz: cy - 1.0, thickness: 1.05, minH: 2.8, maxH: 3.5, buttresses: false },
-    { ax: cx + 7.1, az: cy - 1.0, bx: cx + halfW, bz: cy - 1.0, thickness: 1.05, minH: 2.8, maxH: 3.5, buttresses: false },
-  );
-
-  arches.push(
-    { x: cx, z: cy - halfL, rotY: 0, openingW: 2.8, height: 2.75, depth: 1.12, sealed: true, sealSide: -1 },
-    { x: cx, z: cy + halfL, rotY: 0, openingW: 2.8, height: 2.85, depth: 1.12, sealed: true, sealSide: 1 },
-    { x: cx - 5.0, z: cy - 1.0, rotY: 0, openingW: 3.6, height: 2.7, depth: 1.08, sealed: false },
-    { x: cx + 5.0, z: cy - 1.0, rotY: 0, openingW: 3.6, height: 2.7, depth: 1.08, sealed: false },
-  );
-
-  pillars.push(
-    { x: cx - 5.2, z: cy - 6.8, radius: 0.44, height: 3.75, intact: true },
-    { x: cx + 5.2, z: cy - 6.8, radius: 0.44, height: 3.75, intact: true },
-    { x: cx - 5.0, z: cy + 6.4, radius: 0.46, height: 3.9, intact: true },
-    { x: cx + 5.0, z: cy + 6.4, radius: 0.46, height: 3.9, intact: true },
-  );
-
-  rubble.push(
-    { x: cx, z: cy - 5.1, count: 4, spread: 1.0 },
-    { x: cx, z: cy + 3.2, count: 4, spread: 1.0 },
-  );
-
-  const loreSide = -sideFlip;
+  // -------------------------------------------------------------------------
+  // 8. 12 IRON TORCH SCONCES ACROSS ALL 4 ROOMS AT y = 2.6 (NEAREST-4 POOLED)
+  // -------------------------------------------------------------------------
   torches.push(
-    { x: cx - 1.9, z: cy - 1.75, y: 2.2, rotY: -Math.PI * 0.5 },
-    { x: cx + 1.9, z: cy - 1.75, y: 2.2, rotY: -Math.PI * 0.5 },
-    { x: cx - 4.35, z: cy + 6.4, y: 2.25, rotY: 0 },
-    { x: cx + 4.35, z: cy + 6.4, y: 2.25, rotY: Math.PI },
+    // Room 1 Entry Antechamber (2)
+    { x: cx - 4.1, z: cy - 26.2, y: 2.6, rotY: 0 },
+    { x: cx + 4.1, z: cy - 26.2, y: 2.6, rotY: Math.PI },
+    // South Arched Corridor (1)
+    { x: cx - 2.65, z: cy - 13.5, y: 2.6, rotY: 0 },
+    // Room 2 Main Nave & North Apse (5)
+    { x: cx - 5.1, z: cy - 5.4, y: 2.6, rotY: 0 },
+    { x: cx + 5.1, z: cy - 5.4, y: 2.6, rotY: Math.PI },
+    { x: cx - 5.1, z: cy + 9.4, y: 2.6, rotY: 0 },
+    { x: cx + 5.1, z: cy + 9.4, y: 2.6, rotY: Math.PI },
+    { x: cx, z: cy + 25.4, y: 2.6, rotY: -Math.PI * 0.5 },
+    // Room 3 Boon & Lore Sanctum (2)
+    { x: ax(19.6), z: cy + 8.0, y: 2.6, rotY: wingA > 0 ? 0 : Math.PI },
+    { x: ax(26.4), z: cy - 4.5, y: 2.6, rotY: wingA > 0 ? Math.PI : 0 },
+    // Room 4 Octagonal Sealed Puzzle Chamber (2)
+    { x: bx(20.4), z: cy + 6.2, y: 2.6, rotY: wingB > 0 ? -Math.PI * 0.25 : -Math.PI * 0.75 },
+    { x: bx(27.5), z: cy + 2.0, y: 2.6, rotY: wingB > 0 ? Math.PI : 0 },
   );
+
+  // -------------------------------------------------------------------------
+  // 9. MULTI-ROOM GUARD ROSTER (3 IN ROOM 2 MAIN NAVE + 1 ELITE IN ROOM 3)
+  // -------------------------------------------------------------------------
+  const isL1 = levelIndex === 1;
+  guards.push(
+    // Room 2 Main Nave patrolling guards (3)
+    {
+      x: cx - 4.2,
+      z: cy - 2.0,
+      assetId: isL1 ? 'hollow_husk' : 'blight_stalker',
+    },
+    {
+      x: cx + 4.4,
+      z: cy + 5.6,
+      assetId: 'hollow_husk',
+    },
+    {
+      x: cx,
+      z: cy + 17.5,
+      assetId: 'ash_caster',
+    },
+    // Room 3 Boon & Lore Sanctum elite guardian (1)
+    {
+      x: ax(21.6),
+      z: cy + 3.4,
+      assetId: isL1 ? 'hollow_husk' : 'colonnade_lancer',
+      elite: true,
+      maxHp: isL1 ? 115 : 140,
+      scale: isL1 ? 1.24 : 1.18,
+      damage: isL1 ? 18 : 20,
+    },
+  );
+
+  const puzzlePedestalPos = { x: bx(22.5), z: cy + 2.0 };
+  const boonX = ax(22.0);
+  const boonZ = cy + 10.2;
+  const loreX = ax(23.2);
+  const loreZ = cy - 4.6;
 
   return {
     archetype,
     centerX: cx,
     centerZ: cy,
-    minX: cx - halfW + 0.85,
-    maxX: cx + halfW - 0.85,
-    minZ: cy - halfL + 0.95,
-    maxZ: cy + halfL - 0.95,
+    minX: cx - 28.0,
+    maxX: cx + 28.0,
+    minZ: cy - 30.2,
+    maxZ: cy + 26.2,
     spawnX: cx,
-    spawnZ: cy - 8.2,
+    spawnZ: cy - 26.5,
     exitArchX: cx,
-    exitArchZ: cy - 10.4,
-    guardX: cx,
-    guardZ: cy + 4.8,
-    loreX: cx + loreSide * 5.0,
-    loreZ: cy + 2.4,
-    boonX: cx,
-    boonZ: cy + 7.6,
+    exitArchZ: cy - 30.2,
+    guardX: ax(21.6),
+    guardZ: cy + 3.4,
+    guards,
+    loreX,
+    loreZ,
+    boonX,
+    boonZ,
+    puzzlePedestalPos,
     floors,
     walls,
     arches,

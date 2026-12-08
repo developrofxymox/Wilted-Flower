@@ -56,6 +56,7 @@ import type { CustomPngAsset, LevelData, PlacedEntity } from '../data/levelTypes
 const HITSTOP_NORMAL = 0.050;
 const HITSTOP_HEAVY = 0.075;
 const HITSTOP_PARRY = 0.095;
+const HITSTOP_MAX = 0.14;
 const SHAKE_DURATION = 0.22;
 const INPUT_BUFFER_DURATION = 0.14;
 const ATTACK_LUNGE_IMPULSE = 8.5;
@@ -93,6 +94,8 @@ const RADIANT_BURST_DURATION = 2.5;
 // Right-click parry tuning.
 const PARRY_COOLDOWN = 0.55;
 const PARRY_WINDOW = 0.30;
+/** Extra +30ms reactive grace around boss swing zeniths so parrying on visual arrival feels crisp. */
+const PARRY_ZENITH_GRACE = 0.030;
 const PARRY_STAMINA_COST = 10;
 const PARRY_SUCCESS_COOLDOWN = 0.15;
 const PARRY_STAMINA_REFUND = 35;
@@ -234,6 +237,9 @@ export class Engine {
   private shakeIntensity = 0;
   private knockbackX = 0;
   private knockbackY = 0;
+  /** Smooth non-damaging AOE pushback velocity (decays at exp(-6.5*dt) for ~6.5u reset). */
+  private pushbackX = 0;
+  private pushbackY = 0;
   private lungeVx = 0;
   private lungeVy = 0;
   private readonly spawnPoint = new THREE.Vector2(0, 0);
@@ -298,13 +304,24 @@ export class Engine {
   private dungeonFadePhase: 'none' | 'fade_out' | 'fade_in' = 'none';
   private dungeonFadeTimer = 0;
   private dungeonFadeTarget: 'enter' | 'exit' = 'enter';
-  private activeDungeonInteract: 'enter' | 'exit' | 'lore' | 'boon' | null = null;
+  private activeDungeonInteract:
+    | 'enter'
+    | 'exit'
+    | 'lore'
+    | 'boon'
+    | 'puzzle'
+    | 'roadside_shrine'
+    | null = null;
   private loreEchoActive = false;
   private loreEchoTimer = 0;
+  private loreEchoAnchorX = 0;
+  private loreEchoAnchorZ = 0;
+  private loreEchoRequiresDungeon = true;
 
   // Parry state + live aim direction (world space) for projectile deflects.
   private parryCooldown = 0;
   private parryActiveTimer = 0;
+  private parryGraceTimer = 0;
   private parryFlashTimer = 0;
   private parryJustSucceeded = false;
   public aimX = 0;
@@ -314,6 +331,7 @@ export class Engine {
   private camPunchX = 0;
   private camPunchZ = 0;
   private audioContext: AudioContext | null = null;
+  private clangNoiseBuffer: AudioBuffer | null = null;
 
   constructor(container: HTMLElement) {
     this.container = container;
@@ -428,6 +446,10 @@ export class Engine {
           this.applyPlayerKnockback(knockDirX * 3.4, knockDirZ * 3.4);
           this.triggerShake(0.22);
         }
+      },
+      onPushback: (impulseX, impulseZ) => {
+        this.applyPlayerPushback(impulseX, impulseZ);
+        this.triggerShake(0.14, 0.16);
       },
       onParryDeflect: (projX, projZ, dirX, dirZ) => {
         this.enemies.spawnClashSpark(this.playerPos.x, this.playerPos.y, projX, projZ);
@@ -638,7 +660,7 @@ export class Engine {
   }
 
   private getPlayerGroundY(x = this.playerPos.x, y = this.playerPos.y): number {
-    if (!this.terrain) return 0;
+    if (this.inDungeon || !this.terrain) return 0;
     return Math.max(-0.48, this.terrain.getHeightAt(x, y));
   }
 
@@ -778,6 +800,24 @@ export class Engine {
   public warmupShaders(): void {
     this.camera.updateMatrixWorld(true);
     syncV2SurfacePlayer(this.playerPos, this.camera, this.getPlayerGroundY());
+
+    // Populate live enemy/boss 3D models BEFORE shader compilation so new vibrant blade
+    // shaders (normalKind: null) and enemy rigs compile behind the black curtain instead of
+    // stalling on the first active gameplay frame.
+    const ctx = this.frameCtx;
+    ctx.dt = 0;
+    ctx.elapsed = this.clock.getElapsedTime();
+    ctx.playerPos.x = this.playerPos.x;
+    ctx.playerPos.y = this.playerPos.y;
+    this.enemyLayer.update(ctx);
+
+    // Temporarily expose all 7 HazardPool InstancedMeshes + EnemyLayer pooled combat VFX
+    // (inactive instances sit at scale 0, y = -100) so WebGL/ANGLE pre-compiles both their
+    // regular and overrideMaterial (charMaskRT / depthOnly) shader variants up front.
+    this.hazardPool.setWarmupVisible(true);
+    this.enemyLayer.setWarmupVisible(true);
+    this.postProcess.invalidateSceneCache();
+
     this.renderer.compile(this.scene, this.camera);
     if (!this.inDungeon) {
       if (this.grassScene.children.length > 0) {
@@ -804,6 +844,9 @@ export class Engine {
     rp.weatherScene = this.inDungeon ? null : this.weatherScene;
     rp.characterObjects = this.fillCharacterObjects();
     this.postProcess.render(rp);
+
+    this.hazardPool.setWarmupVisible(false);
+    this.enemyLayer.setWarmupVisible(false);
   }
 
   /** Apply a level's theme to the lighting rig + post-process (called on load). */
@@ -916,9 +959,14 @@ export class Engine {
     this.hud.showArrivalWhisper(text);
   }
 
-  /** Show a non-blocking boss voice caption (opening standoff or phase transition, 3.8s). */
+  /** Show a non-blocking boss voice caption (opening standoff or phase transition). */
   public showBossDialogue(speaker: string, line: string, durationMs = 3800): void {
     this.hud.showBossDialogue(speaker, line, durationMs);
+  }
+
+  /** Hide the non-blocking boss voice caption box immediately. */
+  public hideBossDialogue(): void {
+    this.hud.hideBossDialogue();
   }
 
   /** Active canonical level id (e.g. 'act1_hollow', 'act4_colonnade'). */
@@ -926,9 +974,35 @@ export class Engine {
     return this.activeTheme.id;
   }
 
-  /** True while the player's active parry window is open. */
-  public isParryActive(): boolean {
-    return this.parryActiveTimer > 0;
+  /** True if `(x, y)` lies safely inside the active valley, wheatfield, or dungeon bounds. */
+  public isPointInPlayableBounds(x: number, y: number, margin = 1.2): boolean {
+    if (this.inDungeon) {
+      const layout = this.levelManager?.getDungeonLayout();
+      const minX = (layout ? layout.minX : DUNGEON_CHAMBER.centerX - DUNGEON_CHAMBER.width * 0.5 + 0.85) + margin * 0.5;
+      const maxX = (layout ? layout.maxX : DUNGEON_CHAMBER.centerX + DUNGEON_CHAMBER.width * 0.5 - 0.85) - margin * 0.5;
+      const minZ = (layout ? layout.minZ : DUNGEON_CHAMBER.centerZ - DUNGEON_CHAMBER.length * 0.5 + 0.95) + margin * 0.5;
+      const maxZ = (layout ? layout.maxZ : DUNGEON_CHAMBER.centerZ + DUNGEON_CHAMBER.length * 0.5 - 0.95) - margin * 0.5;
+      return x >= minX && x <= maxX && y >= minZ && y <= maxZ;
+    }
+    const valleyBounds = this.levelManager?.getValleyBounds();
+    if (valleyBounds) {
+      return (
+        Math.abs(x) <= valleyBounds.halfWidth - margin &&
+        Math.abs(y) <= valleyBounds.halfLength - margin
+      );
+    }
+    const worldRadius = this.activeTheme.id === 'act3_wheatfield' ? 50 : WORLD_BOUNDS;
+    return x * x + y * y <= (worldRadius - margin) * (worldRadius - margin);
+  }
+
+  /** True if `(x, y)` falls in the river channel (used to avoid teleporting mages into water). */
+  public isPointInWater(x: number, y: number): boolean {
+    return this.terrain ? this.terrain.isInRiver(x, y) : false;
+  }
+
+  /** True while the player's active parry window (or +30ms boss zenith grace) is open. */
+  public isParryActive(withZenithGrace = false): boolean {
+    return this.parryActiveTimer > 0 || (withZenithGrace && this.parryGraceTimer > 0);
   }
 
   /** Parry payoff: refund stamina, cut cooldown, 95ms hitstop + flash + blade glint. */
@@ -968,6 +1042,7 @@ export class Engine {
 
   /** Nudge the camera in a world direction, clamped and decaying cleanly in ~0.10s. */
   public triggerCameraPunch(dirX: number, dirY: number, amount: number): void {
+    if (!Number.isFinite(dirX) || !Number.isFinite(dirY) || !Number.isFinite(amount)) return;
     this.camPunchX += dirX * amount;
     this.camPunchZ += -dirY * amount;
     const mag = Math.hypot(this.camPunchX, this.camPunchZ);
@@ -1019,13 +1094,16 @@ export class Engine {
         osc.stop(now + 0.24);
       }
 
-      // Bright noise attack for the initial "clang" transient.
-      const noiseFrames = Math.max(1, Math.floor(ctx.sampleRate * 0.04));
-      const buffer = ctx.createBuffer(1, noiseFrames, ctx.sampleRate);
-      const data = buffer.getChannelData(0);
-      for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+      // Bright noise attack for the initial "clang" transient (cached once to avoid audio allocs).
+      if (!this.clangNoiseBuffer) {
+        const noiseFrames = Math.max(1, Math.floor(ctx.sampleRate * 0.04));
+        const buffer = ctx.createBuffer(1, noiseFrames, ctx.sampleRate);
+        const data = buffer.getChannelData(0);
+        for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+        this.clangNoiseBuffer = buffer;
+      }
       const noise = ctx.createBufferSource();
-      noise.buffer = buffer;
+      noise.buffer = this.clangNoiseBuffer;
       const high = ctx.createBiquadFilter();
       high.type = 'highpass';
       high.frequency.setValueAtTime(3200, now);
@@ -1042,21 +1120,32 @@ export class Engine {
     }
   }
 
-  /** Freeze the simulation for a few frames on a melee connect or parry. */
+  /** Freeze the simulation briefly on a melee connect or parry (strictly clamped to [0, 0.14]s). */
   public triggerHitstop(duration = HITSTOP_NORMAL): void {
-    this.hitstopTimer = Math.max(this.hitstopTimer, duration);
+    if (!Number.isFinite(duration) || duration <= 0) return;
+    const current = Number.isFinite(this.hitstopTimer) ? this.hitstopTimer : 0;
+    this.hitstopTimer = Math.min(HITSTOP_MAX, Math.max(current, duration));
   }
 
   /** Nudge the camera for a short, decaying shake. */
   public triggerShake(intensity = 0.18, duration = SHAKE_DURATION): void {
-    this.shakeIntensity = Math.max(this.shakeIntensity, intensity);
-    this.shakeTimer = Math.max(this.shakeTimer, duration);
+    if (!Number.isFinite(intensity) || !Number.isFinite(duration)) return;
+    this.shakeIntensity = Math.min(0.65, Math.max(this.shakeIntensity, Math.max(0, intensity)));
+    this.shakeTimer = Math.min(0.6, Math.max(this.shakeTimer, Math.max(0, duration)));
   }
 
   /** Add a knockback velocity to the player (decays smoothly in the sim step). */
   public applyPlayerKnockback(vx: number, vy: number): void {
-    this.knockbackX = vx;
-    this.knockbackY = vy;
+    if (!Number.isFinite(vx) || !Number.isFinite(vy)) return;
+    this.knockbackX = THREE.MathUtils.clamp(vx, -80, 80);
+    this.knockbackY = THREE.MathUtils.clamp(vy, -80, 80);
+  }
+
+  /** Apply a smooth non-damaging AOE pushback velocity (decays across ~6-7 units cleanly). */
+  public applyPlayerPushback(vx: number, vy: number): void {
+    if (!Number.isFinite(vx) || !Number.isFinite(vy)) return;
+    this.pushbackX = THREE.MathUtils.clamp(vx, -80, 80);
+    this.pushbackY = THREE.MathUtils.clamp(vy, -80, 80);
   }
 
   /** Reset transient combat state when (re)loading a level. */
@@ -1066,6 +1155,8 @@ export class Engine {
     this.shakeIntensity = 0;
     this.knockbackX = 0;
     this.knockbackY = 0;
+    this.pushbackX = 0;
+    this.pushbackY = 0;
     this.lungeVx = 0;
     this.lungeVy = 0;
     this.bufferedAction = 'none';
@@ -1077,6 +1168,7 @@ export class Engine {
     this.radiantBurstTimer = 0;
     this.parryCooldown = 0;
     this.parryActiveTimer = 0;
+    this.parryGraceTimer = 0;
     this.parryFlashTimer = 0;
     this.parryJustSucceeded = false;
     this.camPunchX = 0;
@@ -1193,7 +1285,10 @@ export class Engine {
       this.player3D.renderPortrait(
         this.renderer,
         elapsed,
-        !this.startScreenActive && !this.deathScreenActive && !this.victoryScreenActive,
+        !this.startScreenActive &&
+          !this.deathScreenActive &&
+          !this.victoryScreenActive &&
+          !this.inventoryOpen,
       );
       for (let i = 0; i < this.layers.length; i++) {
         this.layers[i].preRender?.(this.renderer);
@@ -1289,17 +1384,20 @@ export class Engine {
     }
     while (stack.length > 0) {
       const obj = stack.pop()!;
+      if (!obj.visible) continue;
       const mesh = obj as THREE.Mesh;
       if (mesh.isMesh) {
         const material = mesh.material;
         if (Array.isArray(material)) {
           for (let m = 0; m < material.length; m++) {
             const mat = material[m];
-            mats.push(mat);
-            sides.push(mat.side);
-            mat.side = THREE.DoubleSide;
+            if (mat.side !== THREE.DoubleSide) {
+              mats.push(mat);
+              sides.push(mat.side);
+              mat.side = THREE.DoubleSide;
+            }
           }
-        } else {
+        } else if (material.side !== THREE.DoubleSide) {
           mats.push(material);
           sides.push(material.side);
           material.side = THREE.DoubleSide;
@@ -1385,8 +1483,12 @@ export class Engine {
     }
 
     // Combat feedback timers decay on wall-clock time even while hitstop holds.
-    this.hitstopTimer = Math.max(0, this.hitstopTimer - dt);
-    this.shakeTimer = Math.max(0, this.shakeTimer - dt);
+    if (!Number.isFinite(this.hitstopTimer) || this.hitstopTimer <= 0) {
+      this.hitstopTimer = 0;
+    } else {
+      this.hitstopTimer = Math.min(HITSTOP_MAX, Math.max(0, this.hitstopTimer - dt));
+    }
+    this.shakeTimer = Number.isFinite(this.shakeTimer) ? Math.max(0, this.shakeTimer - dt) : 0;
     this.radiantBurstTimer = Math.max(0, this.radiantBurstTimer - dt);
     this.parryFlashTimer = Math.max(0, this.parryFlashTimer - dt);
     this.potionPulseTimer = Math.max(0, this.potionPulseTimer - dt);
@@ -1447,7 +1549,19 @@ export class Engine {
       this.enemies.updateEffectsOnly(dt);
       this.updateFollowCamera(dt, state.moveX, false);
     } else {
-      this.updateGameplay(dt, state);
+      try {
+        this.updateGameplay(dt, state);
+      } catch (err) {
+        // Failsafe: never allow an unexpected gameplay exception to abort layers.update() or render().
+        console.error('[Engine] Recovered from gameplay tick error:', err);
+        this.hitstopTimer = 0;
+        this.knockbackX = 0;
+        this.knockbackY = 0;
+        this.pushbackX = 0;
+        this.pushbackY = 0;
+        this.lungeVx = 0;
+        this.lungeVy = 0;
+      }
     }
 
     const ctx = this.frameCtx;
@@ -1652,6 +1766,14 @@ export class Engine {
     this.weapon.setWeaponAsset(`weapon_${this.inventory.equippedWeaponId}` as WeaponAssetId);
     this.enemies.swordDamage = Math.round(combat.swordDamage * this.getRunDamageMultiplier());
 
+    // During a boss's pre-fight standoff dialogue, E or Space advances the dialogue line cleanly.
+    if (this.enemies.isBossInStandoffDialogue()) {
+      const advanceStandoff = this.input.consumeInteract() || this.input.consumeDash();
+      if (advanceStandoff) {
+        this.enemies.advanceBossStandoffDialogue();
+      }
+    }
+
     // Poll slash / dash / parry into the 140ms single-slot combat input buffer.
     this.pollCombatInputBuffer(dt);
 
@@ -1674,7 +1796,10 @@ export class Engine {
     this.parryCooldown = Math.max(0, this.parryCooldown - dt);
 
     const moving = Math.hypot(state.moveX, state.moveY) > 0.05;
-    const wading = this.terrain ? this.terrain.isInRiver(this.playerPos.x, this.playerPos.y) : false;
+    const wading =
+      !this.inDungeon && this.terrain
+        ? this.terrain.isInRiver(this.playerPos.x, this.playerPos.y)
+        : false;
     // Blight Dash skims the river: no slowdown and no cold-water damage.
     const blightSkim = this.stats.isDashing && this.stats.isBlightDash;
     const effWading = wading && !blightSkim;
@@ -1702,6 +1827,9 @@ export class Engine {
 
     const sprinting = state.sprint && canSprint && !this.stats.isDashing;
 
+    const prevPlayerX = Number.isFinite(this.playerPos.x) ? this.playerPos.x : this.spawnPoint.x;
+    const prevPlayerY = Number.isFinite(this.playerPos.y) ? this.playerPos.y : this.spawnPoint.y;
+
     // Movement: dash overrides normal movement for its short duration.
     if (this.stats.isDashing) {
       this.playerPos.x += this.dashDirX * this.stats.dashSpeed * dt;
@@ -1715,17 +1843,35 @@ export class Engine {
         combat.speedMultiplier *
         (effWading ? 0.45 : 1) *
         (this.weapon.isSwinging ? 0.52 : 1);
-      this.playerPos.x += (state.moveX * speed + this.knockbackX + this.lungeVx) * dt;
-      this.playerPos.y += (state.moveY * speed + this.knockbackY + this.lungeVy) * dt;
+      this.playerPos.x += (state.moveX * speed + this.knockbackX + this.pushbackX + this.lungeVx) * dt;
+      this.playerPos.y += (state.moveY * speed + this.knockbackY + this.pushbackY + this.lungeVy) * dt;
     }
 
-    // High-friction decay on knockback and melee micro-lunge impulses.
+    if (!Number.isFinite(this.playerPos.x) || !Number.isFinite(this.playerPos.y)) {
+      this.playerPos.set(prevPlayerX, prevPlayerY);
+      this.knockbackX = 0;
+      this.knockbackY = 0;
+      this.pushbackX = 0;
+      this.pushbackY = 0;
+      this.lungeVx = 0;
+      this.lungeVy = 0;
+    }
+
+    // High-friction decay on knockback, smooth wind pushback, and melee micro-lunge impulses.
     const knockDecay = Math.exp(-14 * dt);
     this.knockbackX *= knockDecay;
     this.knockbackY *= knockDecay;
     if (Math.abs(this.knockbackX) < 0.01 && Math.abs(this.knockbackY) < 0.01) {
       this.knockbackX = 0;
       this.knockbackY = 0;
+    }
+
+    const pushDecay = Math.exp(-6.5 * dt);
+    this.pushbackX *= pushDecay;
+    this.pushbackY *= pushDecay;
+    if (Math.abs(this.pushbackX) < 0.01 && Math.abs(this.pushbackY) < 0.01) {
+      this.pushbackX = 0;
+      this.pushbackY = 0;
     }
 
     const lungeDecay = Math.exp(-ATTACK_LUNGE_DECAY * dt);
@@ -1811,9 +1957,14 @@ export class Engine {
     hp.isParryActive = this.parryActiveTimer > 0;
     this.hazardPool.update(dt, hp, this.enemies, this.terrain, this.collision);
 
+    const prevParryTimer = this.parryActiveTimer;
     this.parryActiveTimer = Math.max(0, this.parryActiveTimer - dt);
-    if (this.parryActiveTimer <= 0) {
+    if (prevParryTimer > 0 && this.parryActiveTimer <= 0) {
+      // Open +30ms zenith reactive grace right as the core parry window closes.
+      this.parryGraceTimer = PARRY_ZENITH_GRACE;
       this.parryJustSucceeded = false;
+    } else if (this.parryGraceTimer > 0) {
+      this.parryGraceTimer = Math.max(0, this.parryGraceTimer - dt);
     }
 
     // Track live boss position for defeat feedback, then detect boss defeat & Sun Seal Portal transition.
@@ -1874,14 +2025,18 @@ export class Engine {
       return;
     }
 
-    // Auto-dismiss Lore Echo caption after 6.5s or if the player walks > 4.5 units away.
+    // Auto-dismiss Lore Echo / Pedestal / Roadside Shrine caption after 6.5s or walking > 4.5u away.
     if (this.loreEchoActive) {
       this.loreEchoTimer -= dt;
-      const layout = this.levelManager?.getDungeonLayout();
-      const loreX = layout ? layout.loreX : DUNGEON_CHAMBER.loreX;
-      const loreZ = layout ? layout.loreZ : DUNGEON_CHAMBER.loreZ;
-      const distFromLore = Math.hypot(this.playerPos.x - loreX, this.playerPos.y - loreZ);
-      if (this.loreEchoTimer <= 0 || distFromLore > LORE_ECHO_MAX_DIST || !this.inDungeon) {
+      const distFromLore = Math.hypot(
+        this.playerPos.x - this.loreEchoAnchorX,
+        this.playerPos.y - this.loreEchoAnchorZ,
+      );
+      if (
+        this.loreEchoTimer <= 0 ||
+        distFromLore > LORE_ECHO_MAX_DIST ||
+        (this.loreEchoRequiresDungeon && !this.inDungeon)
+      ) {
         this.dismissLoreEcho();
       }
     }
@@ -2154,6 +2309,7 @@ export class Engine {
     if (!this.stats.spendStamina(PARRY_STAMINA_COST)) return false;
 
     this.parryActiveTimer = PARRY_WINDOW + (this.claimedBoons.has('parry') ? 0.035 : 0);
+    this.parryGraceTimer = 0;
     this.parryCooldown = PARRY_COOLDOWN;
     this.parryJustSucceeded = false;
     this.weapon.parry();
@@ -2172,8 +2328,8 @@ export class Engine {
 
     const activeDef = lm.getActiveDefinition();
 
-    // Underground Mini-Dungeon interactions (Exit Archway, Lore Echo Waystone, Boon Altar).
-    if (this.inDungeon && activeDef) {
+    // Underground Multi-Room Crypt interactions (Exit Archway, Boon Altar, Lore Waystone, Puzzle Seal).
+    if (this.inDungeon && activeDef && activeDef.dungeon) {
       this.currentInteract = null;
       this.roninInteract = false;
       lm.setInteractableHighlight(null);
@@ -2185,6 +2341,8 @@ export class Engine {
       const loreZ = layout ? layout.loreZ : DUNGEON_CHAMBER.loreZ;
       const boonX = layout ? layout.boonX : DUNGEON_CHAMBER.boonX;
       const boonZ = layout ? layout.boonZ : DUNGEON_CHAMBER.boonZ;
+      const puzzleX = layout ? layout.puzzlePedestalPos.x : DUNGEON_CHAMBER.puzzleX;
+      const puzzleZ = layout ? layout.puzzlePedestalPos.z : DUNGEON_CHAMBER.puzzleZ;
 
       const dExit = Math.hypot(
         this.playerPos.x - exitArchX,
@@ -2197,6 +2355,10 @@ export class Engine {
       const dBoon = Math.hypot(
         this.playerPos.x - boonX,
         this.playerPos.y - boonZ,
+      );
+      const dPuzzle = Math.hypot(
+        this.playerPos.x - puzzleX,
+        this.playerPos.y - puzzleZ,
       );
       const boonClaimed = this.claimedBoons.has(activeDef.dungeon.boon);
 
@@ -2217,15 +2379,20 @@ export class Engine {
         this.hud.setInteractPrompt(this.loreEchoActive ? '[E] Dismiss' : '[E] Listen');
         return;
       }
+      if (dPuzzle <= 2.7) {
+        this.activeDungeonInteract = 'puzzle';
+        this.hud.setInteractPrompt(this.loreEchoActive ? '[E] Dismiss' : '[E] Inspect');
+        return;
+      }
 
       this.activeDungeonInteract = null;
       this.hud.setInteractPrompt(null);
       return;
     }
 
-    // Outdoor Mini-Dungeon entrance archway check.
+    // Outdoor Multi-Room Crypt entrance archway check (Levels 1 & 2 only).
     const dungeonEntrance = lm.getDungeonEntrance();
-    if (dungeonEntrance && activeDef) {
+    if (dungeonEntrance && activeDef?.dungeon) {
       const backX = Math.sin(dungeonEntrance.rotY);
       const backY = -Math.cos(dungeonEntrance.rotY);
       const mouthX = dungeonEntrance.x - backX * 1.1;
@@ -2236,6 +2403,25 @@ export class Engine {
         this.activeDungeonInteract = 'enter';
         lm.setInteractableHighlight(null);
         this.hud.setInteractPrompt(`[E] Enter — ${activeDef.dungeon.name}`);
+        return;
+      }
+    }
+
+    // Outdoor weathered Buried Shrine Waystone check (Level 3 Ronin secret lore).
+    const roadsideShrine = activeDef?.roadsideShrine;
+    if (roadsideShrine) {
+      const dShrine = Math.hypot(
+        this.playerPos.x - roadsideShrine.x,
+        this.playerPos.y - roadsideShrine.z,
+      );
+      if (dShrine <= 2.8) {
+        this.currentInteract = null;
+        this.roninInteract = false;
+        this.activeDungeonInteract = 'roadside_shrine';
+        lm.setInteractableHighlight(null);
+        this.hud.setInteractPrompt(
+          this.loreEchoActive ? '[E] Dismiss' : '[E] Read Inscription',
+        );
         return;
       }
     }
@@ -2253,10 +2439,20 @@ export class Engine {
       }
     }
 
-    // The Ronin (pre-fight) can be spoken to before the duel starts.
+    // Active center-arena boss standoff dialogue can be advanced with [E] or [Space].
+    if (this.enemies.isBossInStandoffDialogue()) {
+      this.currentInteract = null;
+      this.roninInteract = false;
+      lm.setInteractableHighlight(null);
+      this.hud.setInteractPrompt('[E / Space] Continue');
+      return;
+    }
+
+    // Legacy Ronin (only when lacking a BossController) can be spoken to before the duel starts.
     const ronin = this.enemies.getBoss();
     const roninNear =
       !!ronin &&
+      !ronin.bossController &&
       ronin.assetId === 'the_ronin' &&
       ronin.roninPhase === 0 &&
       Math.hypot(ronin.x - this.playerPos.x, ronin.y - this.playerPos.y) <= INTERACT_RANGE;
@@ -2297,7 +2493,7 @@ export class Engine {
     const lm = this.levelManager;
     const activeDef = lm?.getActiveDefinition() ?? null;
 
-    if (this.activeDungeonInteract === 'enter' && activeDef) {
+    if (this.activeDungeonInteract === 'enter' && activeDef?.dungeon) {
       this.beginDungeonFade('enter');
       return;
     }
@@ -2306,22 +2502,62 @@ export class Engine {
       this.beginDungeonFade('exit');
       return;
     }
-    if (this.activeDungeonInteract === 'lore' && activeDef) {
+    if (this.activeDungeonInteract === 'lore' && activeDef?.dungeon) {
       if (this.loreEchoActive) {
         this.dismissLoreEcho();
       } else {
+        const layout = lm?.getDungeonLayout();
         this.loreEchoActive = true;
         this.loreEchoTimer = LORE_ECHO_DURATION;
+        this.loreEchoAnchorX = layout ? layout.loreX : DUNGEON_CHAMBER.loreX;
+        this.loreEchoAnchorZ = layout ? layout.loreZ : DUNGEON_CHAMBER.loreZ;
+        this.loreEchoRequiresDungeon = true;
         this.hud.showLoreEcho(`LORE ECHO — ${activeDef.dungeon.name}`, activeDef.dungeon.lore);
+      }
+      return;
+    }
+    if (this.activeDungeonInteract === 'puzzle') {
+      if (this.loreEchoActive) {
+        this.dismissLoreEcho();
+      } else {
+        const layout = lm?.getDungeonLayout();
+        this.loreEchoActive = true;
+        this.loreEchoTimer = LORE_ECHO_DURATION;
+        this.loreEchoAnchorX = layout ? layout.puzzlePedestalPos.x : DUNGEON_CHAMBER.puzzleX;
+        this.loreEchoAnchorZ = layout ? layout.puzzlePedestalPos.z : DUNGEON_CHAMBER.puzzleZ;
+        this.loreEchoRequiresDungeon = true;
+        this.hud.showLoreEcho(
+          'DORMANT SEAL PEDESTAL',
+          'Three dormant runes wait for an offering not yet found.',
+        );
+      }
+      return;
+    }
+    if (this.activeDungeonInteract === 'roadside_shrine' && activeDef?.roadsideShrine) {
+      if (this.loreEchoActive) {
+        this.dismissLoreEcho();
+      } else {
+        const shrine = activeDef.roadsideShrine;
+        this.loreEchoActive = true;
+        this.loreEchoTimer = LORE_ECHO_DURATION;
+        this.loreEchoAnchorX = shrine.x;
+        this.loreEchoAnchorZ = shrine.z;
+        this.loreEchoRequiresDungeon = false;
+        this.hud.showLoreEcho(shrine.title, shrine.lore);
         if (activeDef.id === 'act3_wheatfield') {
           this.foundRoninShrine = true;
         }
       }
       return;
     }
-    if (this.activeDungeonInteract === 'boon' && activeDef) {
+    if (this.activeDungeonInteract === 'boon' && activeDef?.dungeon) {
       this.dismissLoreEcho();
-      this.claimDungeonBoon(activeDef.dungeon.boon, activeDef.dungeon.boonName, activeDef.dungeon.boonDescription, activeDef.id);
+      this.claimDungeonBoon(
+        activeDef.dungeon.boon,
+        activeDef.dungeon.boonName,
+        activeDef.dungeon.boonDescription,
+        activeDef.id,
+      );
       return;
     }
 
@@ -2487,7 +2723,7 @@ export class Engine {
     const lm = this.levelManager;
     const def = lm?.getActiveDefinition();
     const entrance = lm?.getDungeonEntrance();
-    if (!lm || !def || !entrance) return;
+    if (!lm || !def || !def.dungeon || !entrance) return;
 
     // Save safe return spot directly in front of the outdoor archway threshold.
     const backX = Math.sin(entrance.rotY);
@@ -2498,37 +2734,41 @@ export class Engine {
     this.savedOutdoorRenderConfig = { ...this.renderConfig };
     this.inDungeon = true;
 
-    // Tight claustrophobic lantern reveal + dimmed cold crypt ambient lighting.
-    this.renderConfig.proximityDecay = 0.38;
-    this.renderConfig.fogOpacity = 0.16;
-    this.renderConfig.playerAuraRadius = 2.65;
-    this.renderConfig.playerAuraIntensity = 2.35;
+    // Warm-charcoal crypt ambient fill + bright golden torchlight visibility across rooms.
+    this.renderConfig.proximityDecay = 0.20;
+    this.renderConfig.fogOpacity = 0.14;
+    this.renderConfig.playerAuraRadius = 3.6;
+    this.renderConfig.playerAuraIntensity = 2.45;
     this.renderConfig.blackBloomStrength = 0.72;
     this.renderConfig.whiteBloomStrength = 0.65;
 
-    this.moonLight.intensity = 0.42;
-    this.moonLight.color.set('#748aa8');
-    this.hemiLight.intensity = 0.28;
-    this.hemiLight.color.set('#384a62');
-    this.hemiLight.groundColor.set('#080b10');
-    this.lanternLight.intensity = 2.0;
-    this.lanternLight.distance = 8.0;
+    this.moonLight.intensity = 0.45;
+    this.moonLight.color.set('#7a6a58');
+    this.hemiLight.intensity = 0.60;
+    this.hemiLight.color.set('#2e241a');
+    this.hemiLight.groundColor.set('#1e1710');
+    this.lanternLight.intensity = 2.6;
+    this.lanternLight.distance = 10.5;
     this.postProcess.setBgColor(this.cryptVoidColorScratch);
-
-    this.applyRenderConfig();
-    syncV2SurfaceLighting(this.moonLight.color, this.hemiLight.color, this.sunOffset);
-    lm.setDungeonMode(true, this.claimedBoons.has(def.dungeon.boon));
 
     this.knockbackX = 0;
     this.knockbackY = 0;
+    this.pushbackX = 0;
+    this.pushbackY = 0;
     this.lungeVx = 0;
     this.lungeVy = 0;
     this.hazardPool.clear();
+
     const layout = lm.getDungeonLayout();
-    this.setPlayerPosition(
-      layout ? layout.spawnX : DUNGEON_CHAMBER.spawnX,
-      layout ? layout.spawnZ : DUNGEON_CHAMBER.spawnZ,
-    );
+    const spawnX = layout ? layout.spawnX : DUNGEON_CHAMBER.spawnX;
+    const spawnZ = layout ? layout.spawnZ : DUNGEON_CHAMBER.spawnZ;
+    this.setPlayerPosition(spawnX, spawnZ);
+
+    this.applyRenderConfig();
+    syncV2SurfaceLighting(this.moonLight.color, this.hemiLight.color, this.sunOffset);
+    // Pass exact dungeon spawn so the 4 pooled golden PointLights immediately bind to the nearest sconces.
+    lm.setDungeonMode(true, this.claimedBoons.has(def.dungeon.boon), spawnX, spawnZ);
+
     this.renderer.compile(this.scene, this.camera);
     this.hud.showArrivalWhisper(def.dungeon.name);
   }
@@ -2552,11 +2792,13 @@ export class Engine {
     this.applyRenderConfig();
     this.syncPalette();
     if (lm) {
-      lm.setDungeonMode(false, def ? this.claimedBoons.has(def.dungeon.boon) : false);
+      lm.setDungeonMode(false, def?.dungeon ? this.claimedBoons.has(def.dungeon.boon) : false);
     }
 
     this.knockbackX = 0;
     this.knockbackY = 0;
+    this.pushbackX = 0;
+    this.pushbackY = 0;
     this.lungeVx = 0;
     this.lungeVy = 0;
     this.hazardPool.clear();
@@ -2647,8 +2889,11 @@ export class Engine {
     this.hud.setVisible(false);
     this.drainGameplayInput();
     const boonNames: string[] = [];
+    let totalBoons = 0;
     for (let i = 0; i < LEVEL_DEFINITIONS.length; i++) {
       const dungeon = LEVEL_DEFINITIONS[i].dungeon;
+      if (!dungeon) continue;
+      totalBoons++;
       if (this.claimedBoons.has(dungeon.boon)) {
         boonNames.push(dungeon.boonName);
       }
@@ -2656,7 +2901,7 @@ export class Engine {
     this.victoryScreen.show({
       elapsedSeconds: this.runElapsedSeconds,
       boonNames,
-      totalBoons: LEVEL_DEFINITIONS.length,
+      totalBoons,
     });
   }
 

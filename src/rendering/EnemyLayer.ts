@@ -238,6 +238,31 @@ export class EnemyLayer implements IRenderLayer {
     this.updateShockwaves();
   }
 
+  /**
+   * Temporarily expose pooled combat VFX meshes (`parrySparkMesh`, 1 clash ring, 1 shockwave)
+   * during `Engine.warmupShaders()` so WebGL compiles their instanced & overrideMaterial shaders
+   * behind the black transition curtain instead of stalling on the first parry/blink/hit.
+   */
+  public setWarmupVisible(warmup: boolean): void {
+    if (warmup) {
+      this.parrySparkMesh.visible = true;
+      if (this.clashMeshes.length > 0) {
+        this.clashMeshes[0].position.set(0, -100, 0);
+        this.clashMeshes[0].scale.setScalar(0.001);
+        this.clashMeshes[0].visible = true;
+      }
+      if (this.shockwaveMeshes.length > 0) {
+        this.shockwaveMeshes[0].position.set(0, -100, 0);
+        this.shockwaveMeshes[0].scale.setScalar(0.001);
+        this.shockwaveMeshes[0].visible = true;
+      }
+    } else {
+      this.parrySparkMesh.visible = this.hadActiveSparks;
+      if (this.clashMeshes.length > 0) this.clashMeshes[0].visible = false;
+      if (this.shockwaveMeshes.length > 0) this.shockwaveMeshes[0].visible = false;
+    }
+  }
+
   public dispose(): void {
     for (const entry of this.entries.values()) {
       this.disposeEntry(entry);
@@ -308,23 +333,31 @@ export class EnemyLayer implements IRenderLayer {
     const model = entry.model;
     const groundY = this.sampleGroundY(enemy.x, enemy.y);
 
-    // Face movement, or the player when stationary.
+    // Face movement, south during composed pre-arena standoff, or the player when stationary.
     let fx = enemy.vx;
     let fy = enemy.vy;
     let fLen = Math.hypot(fx, fy);
     if (fLen < 0.001) {
-      fx = ctx.playerPos.x - enemy.x;
-      fy = ctx.playerPos.y - enemy.y;
-      fLen = Math.hypot(fx, fy) || 1;
+      if (enemy.bossController?.isWaitingAtCenter) {
+        // Calmly face south toward the approaching player (-Y in 2D => +Z in Three.js).
+        fx = 0;
+        fy = -1;
+        fLen = 1;
+      } else {
+        fx = ctx.playerPos.x - enemy.x;
+        fy = ctx.playerPos.y - enemy.y;
+        fLen = Math.hypot(fx, fy) || 1;
+      }
     }
     const fwdX = fx / fLen;
     const fwdY = fy / fLen;
     model.rotation.y = Math.atan2(fx, -fy);
 
-    // Telegraph wind-up: 0.26s silver-amber (#ffe6a8) parry glint on parryable moves,
-    // or distinct deep crimson (#ff4a3d) telegraph pulse on unparryable / crimson-to-amber windups.
+    // Telegraph wind-up: 0.26s silver-amber (#ffe6a8) parry glint building right at the peak
+    // of windup on parryable moves, or distinct deep crimson (#ff4a3d) pulse on unparryable moves.
     const telegraph = enemy.state === 'telegraph';
     const attacking = enemy.state === 'attack';
+    const blinking = enemy.state === 'blink_out';
     const phaseTransition = enemy.state === 'phase_transition';
     const isParryableMove = enemy.bossController ? enemy.bossController.isCurrentMoveParryable : true;
     const isCrimsonToAmber = enemy.bossController ? enemy.bossController.isCurrentMoveCrimsonToAmber : false;
@@ -334,8 +367,13 @@ export class EnemyLayer implements IRenderLayer {
     const glintNorm = glint
       ? Math.max(0, Math.min(1, 1 - enemy.stateTimer / MELEE_TELEGRAPH_GLINT_WINDOW))
       : 0;
+    // Build smoothly to full crescendo right at the peak of windup (glintNorm -> 1.0).
+    const glintBuild = glint ? Math.sin(glintNorm * Math.PI * 0.5) : 0;
     const coilDur = Math.max(0.18, enemy.telegraphDuration ?? 0.48);
     const coilNorm = telegraph ? Math.max(0, Math.min(1, 1 - enemy.stateTimer / coilDur)) : 0;
+    const blinkNorm = blinking
+      ? Math.max(0, Math.min(1, 1 - enemy.stateTimer / Math.max(0.08, enemy.telegraphDuration ?? 0.22)))
+      : 0;
 
     // Slight coiled pull-back pose along -facing during windup, then forward lunge pitch on attack.
     const isRonin = enemy.assetId === 'the_ronin';
@@ -356,7 +394,12 @@ export class EnemyLayer implements IRenderLayer {
     if (enemy.scaleOverride === undefined) {
       if (enemy.assetId === 'castle_warden') baseScale = 1.35;
     }
-    if (telegraph && !hasRig) {
+    if (blinking) {
+      // Spectral vanish pinch-and-stretch during the 0.22s blink-out telegraph.
+      const pinchXZ = Math.max(0.12, 1.0 - blinkNorm * 0.84);
+      const stretchY = 1.0 + blinkNorm * 0.45;
+      model.scale.set(baseScale * pinchXZ, baseScale * stretchY, baseScale * pinchXZ);
+    } else if (telegraph && !hasRig) {
       // Subtle athletic crouch-coil compression before springing forward.
       const squashY = 1.0 - 0.08 * coilNorm;
       const expandXZ = 1.0 + 0.06 * coilNorm;
@@ -389,16 +432,19 @@ export class EnemyLayer implements IRenderLayer {
           const pulse = 0.55 + 0.45 * Math.sin(ctx.elapsed * 26);
           mat.emissive.setRGB(1.0, 0.90, 0.62);
           mat.emissiveIntensity = Math.min(1.02, ref.baseIntensity + 0.45 + 0.48 * pulse);
+        } else if (blinking) {
+          // Eerie spectral ghostfire cyan-teal shimmer during mage blink telegraph.
+          mat.emissive.setRGB(0.37, 0.95, 0.90);
+          mat.emissiveIntensity = Math.min(1.02, ref.baseIntensity + 0.42 + 0.56 * blinkNorm);
         } else if (telegraph) {
           if (unparryableTelegraph) {
             // Distinct deep crimson (#ff4a3d) telegraph pulse on unparryable slams / gap-closers / casts.
             mat.emissive.setRGB(1.0, 0.290, 0.239);
             mat.emissiveIntensity = Math.min(1.02, ref.baseIntensity + 0.36 + telegraphPulse * 0.58);
           } else if (glint) {
-            // Silver-amber #ffe6a8 windup cue, clamped <= 1.05 luminance (no bloom fireflies).
-            const peak = Math.sin(glintNorm * Math.PI);
+            // Silver-amber #ffe6a8 windup cue building right at windup peak (clamped <= 1.05 luma).
             mat.emissive.setRGB(1.0, 0.902, 0.659);
-            mat.emissiveIntensity = Math.min(1.02, ref.baseIntensity + (0.42 + 0.56 * peak));
+            mat.emissiveIntensity = Math.min(1.02, ref.baseIntensity + (0.34 + 0.66 * glintBuild));
           } else {
             mat.emissive.setRGB(0.95, 0.82, 0.48);
             mat.emissiveIntensity = Math.min(0.65, ref.baseIntensity + telegraphPulse * 0.42);
@@ -412,11 +458,10 @@ export class EnemyLayer implements IRenderLayer {
         } else {
           mat.emissive.copy(ref.baseEmissive);
           mat.emissiveIntensity = ref.baseIntensity;
-          // The Ronin's blade gleams brighter as the fight deepens.
+          // The Ronin's burning crimson-amber blade intensifies slightly in Phase 2 (clamped <= 1.02).
           if (ref.isBlade && enemy.assetId === 'the_ronin') {
             const glow = enemy.roninGlow ?? 0;
-            mat.emissive.setRGB(0.85, 0.92, 1.0);
-            mat.emissiveIntensity = 0.35 + glow * 0.68;
+            mat.emissiveIntensity = Math.min(1.02, ref.baseIntensity + glow * 0.22);
           }
         }
       }
@@ -429,16 +474,23 @@ export class EnemyLayer implements IRenderLayer {
       this.applyRoninRig(entry, enemy, ctx);
     }
 
-    // Weapon/shoulder windup glint star: #ffe6a8 parry glint vs #ff3b2f crimson unparryable cue.
+    // Weapon/shoulder windup glint star: #ffe6a8 parry glint building right at windup peak,
+    // vs #ff3b2f crimson unparryable cue, vs spectral cyan during mage blink vanish.
     const star = entry.glintStar;
     const starMat = star.material as THREE.MeshBasicMaterial;
     if (glint) {
-      const pop = Math.pow(Math.max(0.01, Math.sin(glintNorm * Math.PI)), 0.55);
+      const pop = Math.pow(Math.max(0.05, glintBuild), 0.7);
       starMat.color.setHex(GLINT_AMBER_HEX);
       star.visible = true;
-      star.scale.setScalar((0.36 + pop * 0.72) / baseScale);
+      star.scale.setScalar((0.36 + pop * 0.82) / baseScale);
       star.rotation.z = glintNorm * Math.PI * 0.75;
       starMat.opacity = 0.45 + 0.55 * pop;
+    } else if (blinking) {
+      starMat.color.setHex(0x5ef2e6);
+      star.visible = true;
+      star.scale.setScalar((0.55 + blinkNorm * 0.95) / baseScale);
+      star.rotation.z = ctx.elapsed * 9.0;
+      starMat.opacity = 0.55 + 0.45 * Math.sin(blinkNorm * Math.PI);
     } else if (unparryableTelegraph) {
       const pulse = 0.5 + 0.5 * Math.sin(ctx.elapsed * 28);
       starMat.color.setHex(TELEGRAPH_CRIMSON_HEX);
@@ -458,7 +510,13 @@ export class EnemyLayer implements IRenderLayer {
       ring.visible = true;
       ring.position.set(enemy.x, groundY + 0.15, -enemy.y);
       ring.scale.setScalar(0.55 + glintNorm * 1.15);
-      ringMat.opacity = Math.sin(glintNorm * Math.PI) * 0.72;
+      ringMat.opacity = (0.28 + 0.54 * glintBuild);
+    } else if (blinking) {
+      ringMat.color.setHex(0x5ef2e6);
+      ring.visible = true;
+      ring.position.set(enemy.x, groundY + 0.15, -enemy.y);
+      ring.scale.setScalar(1.25 - blinkNorm * 0.85);
+      ringMat.opacity = 0.78 * (1 - blinkNorm * 0.35);
     } else if (unparryableTelegraph) {
       ringMat.color.setHex(TELEGRAPH_CRIMSON_HEX);
       ring.visible = true;
@@ -665,6 +723,10 @@ export class EnemyLayer implements IRenderLayer {
     } else if (enemy.staggerTimer > 0 || enemy.stunTimer > 0) {
       anim.state = 'stagger';
       anim.stateProgress = 0.5;
+    } else if (enemy.state === 'blink_out') {
+      anim.state = 'spiral_cast';
+      const dur = Math.max(0.08, enemy.telegraphDuration ?? 0.22);
+      anim.stateProgress = Math.max(0, Math.min(1, 1 - enemy.stateTimer / dur));
     } else if (enemy.state === 'backstep') {
       anim.state = 'dash';
       anim.stateProgress = Math.max(0, Math.min(1, 1 - enemy.stateTimer / 0.2));
@@ -802,7 +864,16 @@ export class EnemyLayer implements IRenderLayer {
           ((mat.emissive.r > 0.01 || mat.emissive.g > 0.01 || mat.emissive.b > 0.01) &&
             mat.emissiveIntensity > 0.5);
 
-        if (isEmissive) {
+        if (isBlade) {
+          // Preserve vibrant per-boss blade colors without washing them out via level tint overrides.
+          if (mat.userData.v2Patched !== true) {
+            applyV2SurfacePatch(mat, {
+              normalKind: null,
+              normalScale,
+              isCharacter: true,
+            });
+          }
+        } else if (isEmissive) {
           if (emissiveColor) {
             mat.color.copy(emissiveColor);
             mat.emissive.copy(emissiveColor);
@@ -813,7 +884,7 @@ export class EnemyLayer implements IRenderLayer {
           }
           if (mat.userData.v2Patched !== true) {
             applyV2SurfacePatch(mat, {
-              normalKind: isBlade ? null : normalKind,
+              normalKind,
               normalScale,
               isCharacter: true,
             });
