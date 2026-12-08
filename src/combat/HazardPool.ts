@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import type { TerrainGrid } from '../core/TerrainGrid';
 import type { CollisionSystem } from '../core/CollisionSystem';
 
-export const MAX_HAZARD_PROJECTILES = 64;
+export const MAX_HAZARD_PROJECTILES = 96;
 export const MAX_HAZARD_RINGS = 8;
 export const MAX_HAZARD_ZONES = 12;
 const ARENA_RING_SLOT = MAX_HAZARD_RINGS - 1;
@@ -124,7 +124,7 @@ export interface HazardEnemyBridge {
 /**
  * Self-contained, zero-allocation combat hazard & bullet-hell pool backed by
  * 3 `THREE.InstancedMesh` draw calls total:
- * 1. Color-coded projectiles (pool size 64): crimson unparryable, cyan parryable, gold deflected.
+ * 1. Color-coded projectiles (pool size 96): crimson unparryable, cyan parryable, gold deflected.
  * 2. Expanding ground-hugging shockwave rings (pool size 8): jump/dash-through ring hazard.
  * 3. Timed ground zones / brambles / line beams (pool size 12): telegraph pulse -> active -> fade.
  */
@@ -163,7 +163,7 @@ export class HazardPool {
   constructor() {
     this.object3D.name = 'combat_hazard_pool';
 
-    // 1. Pre-allocate 64 projectile slots + 1 InstancedMesh draw call.
+    // 1. Pre-allocate 96 projectile slots + 1 InstancedMesh draw call.
     for (let i = 0; i < MAX_HAZARD_PROJECTILES; i++) {
       this.projectiles.push({
         active: false,
@@ -289,7 +289,7 @@ export class HazardPool {
 
   // --- Zero-allocation Emitters ----------------------------------------------
 
-  /** Spawn a single color-coded projectile from the 64-slot pool (recycles oldest if full). */
+  /** Spawn a single color-coded projectile from the 96-slot pool (recycles oldest if full). */
   public spawnProjectile(
     x: number,
     z: number,
@@ -445,6 +445,82 @@ export class HazardPool {
       sourceEnemyId,
       postureDamage,
     );
+  }
+
+  /**
+   * Zero-allocation counter-rotating double-spiral step: emits 4 orbs per step
+   * (`angleCW`, `angleCW + PI`, `angleCCW`, `angleCCW + PI`) so players weave through
+   * crossing crimson lanes while watching for periodic electric-cyan deflect orbs.
+   */
+  public spawnDoubleSpiralStep(
+    x: number,
+    z: number,
+    angleCW: number,
+    angleCCW: number,
+    speed: number,
+    parryable: boolean,
+    damage = 13,
+    sourceEnemyId: string | null = null,
+    postureDamage = DEFLECT_DEFAULT_POSTURE,
+  ): void {
+    const cwX = Math.cos(angleCW) * speed;
+    const cwZ = Math.sin(angleCW) * speed;
+    const ccwX = Math.cos(angleCCW) * speed;
+    const ccwZ = Math.sin(angleCCW) * speed;
+
+    this.spawnProjectile(x, z, cwX, cwZ, parryable, damage, 0.31, 4.0, sourceEnemyId, postureDamage);
+    this.spawnProjectile(x, z, -cwX, -cwZ, false, damage, 0.31, 4.0, sourceEnemyId, postureDamage);
+    this.spawnProjectile(x, z, ccwX, ccwZ, false, damage, 0.31, 4.0, sourceEnemyId, postureDamage);
+    this.spawnProjectile(x, z, -ccwX, -ccwZ, parryable, damage, 0.31, 4.0, sourceEnemyId, postureDamage);
+  }
+
+  /**
+   * Zero-allocation sweeping wall emitter: spawns `count` orbs in a straight line
+   * perpendicular to `aimAngle` marching forward in unison — deep crimson except
+   * `parryIndex` (and optional `secondParryIndex`) marked electric cyan (`parryable: true`).
+   */
+  public spawnSweepingWall(
+    x: number,
+    z: number,
+    aimAngle: number,
+    wallWidth: number,
+    count: number,
+    speed: number,
+    parryIndex: number,
+    secondParryIndex = -1,
+    damage = 15,
+    sourceEnemyId: string | null = null,
+    postureDamage = DEFLECT_DEFAULT_POSTURE,
+  ): void {
+    const n = Math.max(1, Math.min(MAX_HAZARD_PROJECTILES, count | 0));
+    const fwdX = Math.cos(aimAngle);
+    const fwdZ = Math.sin(aimAngle);
+    const perpX = -fwdZ;
+    const perpZ = fwdX;
+    const vx = fwdX * speed;
+    const vz = fwdZ * speed;
+    const spawnFwd = 0.85;
+
+    for (let i = 0; i < n; i++) {
+      const frac = n === 1 ? 0 : i / (n - 1) - 0.5;
+      const offset = frac * wallWidth;
+      const ox = x + fwdX * spawnFwd + perpX * offset;
+      const oz = z + fwdZ * spawnFwd + perpZ * offset;
+      const isParryable =
+        i === parryIndex || (secondParryIndex >= 0 && i === secondParryIndex);
+      this.spawnProjectile(
+        ox,
+        oz,
+        vx,
+        vz,
+        isParryable,
+        damage,
+        0.34,
+        3.8,
+        sourceEnemyId,
+        postureDamage,
+      );
+    }
   }
 
   /** Spawn an expanding ground-hugging shockwave ring (dash through to avoid). */

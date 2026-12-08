@@ -1,5 +1,10 @@
 import type { TreeKind } from '../rendering/ForestLayer';
-import { LEVEL_DEFINITIONS, type LevelDefinition, type RuinKitWeights } from './LevelDefinitions';
+import {
+  LEVEL_DEFINITIONS,
+  type BossRunUpStyle,
+  type LevelDefinition,
+  type RuinKitWeights,
+} from './LevelDefinitions';
 
 export interface Level1GenConfig {
   seed: number;
@@ -53,6 +58,9 @@ export interface TreePlacement {
   worldX: number;
   worldY: number;
   scale?: number;
+  /** Optional trunk lean tilt in radians (e.g. Level 2 Deadwood Tunnel). */
+  leanX?: number;
+  leanZ?: number;
 }
 
 export interface ExtraExclusionZone {
@@ -104,6 +112,19 @@ export interface BossArena {
   radius: number;
 }
 
+/** Dedicated quiet, enemy-free 26-32u pre-boss approach leading into the south gate of `bossArena`. */
+export interface BossRunUp {
+  startX: number;
+  /** Gameplay North-South start coordinate (south mouth of the approach). */
+  startZ: number;
+  endX: number;
+  /** Gameplay North-South end coordinate (south arena threshold). */
+  endZ: number;
+  /** Playable approach width in world units. */
+  width: number;
+  style: BossRunUpStyle;
+}
+
 /** Coordinates slightly north of the boss arena center where the Sun Seal Portal activates. */
 export interface PortalPos {
   x: number;
@@ -136,6 +157,7 @@ export interface GeneratedLevel1World {
   skirmishNodes: SkirmishNode[];
   dungeonEntrance: DungeonEntrance | null;
   bossArena: BossArena;
+  bossRunUp: BossRunUp;
   portalPos: PortalPos;
   boundaryColliders: BoundaryCollider[];
   ruinPads: RuinPad[];
@@ -620,6 +642,7 @@ interface ValleyTreeOpts {
   groveNoise: Noise2D;
   spawn: { x: number; y: number };
   bossArena: BossArena;
+  bossRunUp: BossRunUp;
   skirmishNodes: readonly SkirmishNode[];
   dungeonEntrance: DungeonEntrance | null;
   ruinPads: readonly RuinPad[];
@@ -645,6 +668,7 @@ function generateValleyTrees(opts: ValleyTreeOpts): TreePlacement[] {
     groveNoise,
     spawn,
     bossArena,
+    bossRunUp,
     skirmishNodes,
     dungeonEntrance,
     ruinPads,
@@ -692,7 +716,15 @@ function generateValleyTrees(opts: ValleyTreeOpts): TreePlacement[] {
     if (pathMask > 0.22) return true;
 
     if (Math.hypot(wx - spawn.x, wy - spawn.y) < 7.2) return true;
-    if (Math.hypot(wx - bossArena.x, wy - bossArena.z) < bossArena.radius + 2.2) return true;
+    if (Math.hypot(wx - bossArena.x, wy - bossArena.z) < bossArena.radius + 3.2) return true;
+    // Keep Poisson forest clear of the dedicated pre-boss run-up framing corridor.
+    if (
+      wy >= bossRunUp.startZ - 2.0 &&
+      wy <= bossRunUp.endZ + 2.5 &&
+      Math.abs(wx - bossRunUp.startX) < bossRunUp.width * 0.5 + 4.4
+    ) {
+      return true;
+    }
 
     for (let i = 0; i < skirmishNodes.length; i++) {
       const sk = skirmishNodes[i];
@@ -897,59 +929,80 @@ export function generateGuidedValley(
   const wallNoise = createNoise2D(config.seed + 1217);
   const layoutRand = createMulberry32(config.seed ^ 0x4f1bbcdc);
 
-  // 1. Key South→North landmarks (gameplay Y: south = -length*0.42, north = +length*0.38).
+  // 1. Key South→North landmarks (gameplay Y: south = -length*0.42, north boss arena + 26-32u run-up).
   const spawn = { x: 0, y: -valleyLength * 0.42 };
   const bossArena: BossArena = {
     x: 0,
-    z: valleyLength * 0.38,
+    z: isSolemnApproach ? 34.0 : Math.round(valleyLength * 0.34),
     radius: t.bossArenaRadius,
   };
+  // North breach / north dais focal point of each boss arena.
   const portalPos: PortalPos = {
     x: bossArena.x,
-    z: bossArena.z + bossArena.radius * 0.56,
+    z: bossArena.z + bossArena.radius * 0.72,
   };
 
-  // 10-unit calm breathing approach leading directly south of the boss arena.
+  // Dedicated 26-32u quiet, enemy-free pre-boss run-up leading straight into the south arena gate.
+  const runUpLen = clamp(t.bossRunUpLength, 26, 32);
   const approachEndY = bossArena.z - bossArena.radius;
-  const approachStartY = approachEndY - 10.0;
+  const approachStartY = approachEndY - runUpLen;
+  const runUpWidth =
+    t.bossRunUpStyle === 'sunken_causeway'
+      ? 6.2
+      : t.bossRunUpStyle === 'deadwood_tunnel'
+        ? 5.2
+        : t.bossRunUpStyle === 'viaduct_promenade'
+          ? 7.6
+          : 7.4;
+  const bossRunUp: BossRunUp = {
+    startX: 0,
+    startZ: approachStartY,
+    endX: bossArena.x,
+    endZ: approachEndY,
+    width: runUpWidth,
+    style: t.bossRunUpStyle,
+  };
 
-  // Optional meandering West→East river crossing just south of the breathing approach (Level 1).
-  const riverBaseY = approachStartY - 5.0;
+  // Optional meandering West→East river crossing just south of the Sunken Causeway mouth (Level 1).
+  const riverBaseY = approachStartY - 5.5;
   const river = t.hasRiver ? buildCrossValleyRiver(config, worldSize, riverBaseY, riverNoise) : null;
   const fordQuery = river ? queryCrossRiver(0, riverBaseY, river, worldSize) : null;
   const fordPoint = fordQuery
     ? { x: fordQuery.centerX, y: fordQuery.centerY }
-    : { x: 0, y: approachStartY - 3.0 };
+    : { x: 0, y: approachStartY - 3.5 };
 
   // 2. Structured skirmish nodes (2 open clearings on L1/L2/L4; empty on L5).
+  //    Guaranteed strictly south of `bossRunUp.startZ` so ZERO skirmish enemies spawn in the run-up.
   const skirmishNodes: SkirmishNode[] = [];
   const lateralAmp = Math.min(8.5, halfWid * 0.28);
   const firstSide = def.index % 2 === 1 ? -1 : 1;
+  const maxSafeSkirmishZ = (t.hasRiver ? riverBaseY - 12.0 : approachStartY - 14.5);
 
   if (t.skirmishCount >= 1) {
-    const s1y = -valleyLength * 0.19;
+    const s1y = Math.min(-valleyLength * 0.24, maxSafeSkirmishZ - 24.0);
     const s1x = firstSide * (lateralAmp * (0.62 + layoutRand() * 0.26));
     skirmishNodes.push({ x: s1x, z: s1y, radius: 7.4, packSize: 3 });
   }
   if (t.skirmishCount >= 2) {
-    const s2y = t.hasRiver ? -valleyLength * 0.01 : valleyLength * 0.06;
+    const s2y = Math.min(-valleyLength * 0.08, maxSafeSkirmishZ);
     const s2x = -firstSide * (lateralAmp * (0.58 + layoutRand() * 0.28));
     skirmishNodes.push({ x: s2x, z: s2y, radius: 7.8, packSize: 3 });
   }
 
   // 3. Mid-path dungeon spur socket branching laterally to a recessed gothic archway pad.
-  const dungeonSide = firstSide; // branches cleanly into the wider flank opposite the second skirmish
+  //    On Level 5 (The Ascent), tuck Chamber of the First Seed gently off the mid-ascent.
+  const dungeonSide = isSolemnApproach ? -1 : firstSide;
   const spurJunctionY = isSolemnApproach
-    ? -valleyLength * 0.06
-    : t.hasRiver
-      ? -valleyLength * 0.09
-      : -valleyLength * 0.06;
+    ? approachStartY + runUpLen * 0.44
+    : skirmishNodes.length >= 2
+      ? (skirmishNodes[0].z + skirmishNodes[1].z) * 0.5
+      : -valleyLength * 0.14;
   const spurJunctionX = isSolemnApproach ? 0 : -dungeonSide * 1.8;
 
   const dungeonEntrance: DungeonEntrance | null = t.hasDungeonEntrance
     ? {
-        x: dungeonSide * Math.min(halfWid * 0.56, 15.2),
-        z: spurJunctionY + 2.5,
+        x: dungeonSide * (isSolemnApproach ? 13.8 : Math.min(halfWid * 0.56, 15.2)),
+        z: spurJunctionY + (isSolemnApproach ? 1.0 : 2.5),
         // Archway faces back toward the spur path (Math.PI/2 rotates an X-aligned arch to face ±X).
         rotY: dungeonSide > 0 ? Math.PI * 0.5 : -Math.PI * 0.5,
       }
@@ -1034,7 +1087,15 @@ export function generateGuidedValley(
   const ruinPads: RuinPad[] = [];
   const canPlacePad = (px: number, pz: number, r: number): boolean => {
     if (Math.hypot(px - spawn.x, pz - spawn.y) < r + 7.0) return false;
-    if (Math.hypot(px - bossArena.x, pz - bossArena.z) < bossArena.radius + r - 1.5) return false;
+    if (Math.hypot(px - bossArena.x, pz - bossArena.z) < bossArena.radius + r + 3.0) return false;
+    // Keep the bespoke 26-32u pre-boss run-up corridor completely clear of generic ruin pads.
+    if (
+      pz >= approachStartY - r - 2.0 &&
+      pz <= approachEndY + r + 2.0 &&
+      Math.abs(px) < runUpWidth * 0.5 + r + 4.5
+    ) {
+      return false;
+    }
     if (river) {
       const rq = queryCrossRiver(px, pz, river, worldSize);
       if (rq.absDist < rq.halfWidth + r + 2.4) return false;
@@ -1070,28 +1131,19 @@ export function generateGuidedValley(
     }
   }
 
-  // 5C. Approach archway / column gate framing the 10-unit breathing approach into the boss arena.
+  // 5C. Scenic valley landmarks along the lower/mid approach (bespoke run-ups & arenas are built in RuinsAndRocks.ts).
   if (isSolemnApproach) {
-    // Level 5: twin ruined sun-temple arches straddling the ceremonial ascending avenue.
-    const archYs = [-valleyLength * 0.24, approachStartY + 1.5];
-    for (const ay of archYs) {
-      ruinPads.push({
-        x: 0,
-        z: ay,
-        radius: 5.2,
-        kind: 'arch',
-        rotY: 0,
-      });
-    }
-  } else if (def.ruinKitWeights.arch > 0.15) {
-    // Level 4: broken viaduct arch straddling the breathing approach + mid-ridge viaduct arch.
+    // Level 5: solemn ruined sun-temple arch framing the southern entry before The Ascent.
+    const southArchY = spawn.y + 13.5;
     ruinPads.push({
       x: 0,
-      z: approachStartY + 3.5,
-      radius: 5.4,
+      z: southArchY,
+      radius: 5.2,
       kind: 'arch',
       rotY: 0,
     });
+  } else if (def.ruinKitWeights.arch > 0.15) {
+    // Level 4: mid-ridge viaduct arch along the lower valley approach.
     const midArchY = -valleyLength * 0.30;
     if (canPlacePad(firstSide * 2.2, midArchY, 5.2)) {
       ruinPads.push({
@@ -1103,21 +1155,21 @@ export function generateGuidedValley(
       });
     }
   } else {
-    // Level 1 & 2: ruined abbey / keep landmark framing the approach flank.
+    // Level 1 & 2: ruined abbey / keep landmark framing the lower valley flank.
     const flankX = -firstSide * 10.5;
-    const flankY = river ? fordPoint.y - 10.5 : approachStartY - 4.0;
+    const flankY = river ? fordPoint.y - 14.5 : approachStartY - 18.0;
     const kind: RuinPadKind = def.index === 1 ? 'keep' : 'wreck';
     if (canPlacePad(flankX, flankY, 6.4)) {
       ruinPads.push({ x: flankX, z: flankY, radius: 6.4, kind });
     }
   }
 
-  // 5D. Additional trailside biome ruins on Levels 1, 2, 4.
+  // 5D. Additional trailside biome ruins on Levels 1, 2, 4 (strictly south of the run-up).
   if (!isSolemnApproach) {
     const scenicSpots: ReadonlyArray<readonly [number, number]> = [
       [-firstSide * 11.5, -valleyLength * 0.31],
-      [firstSide * 11.2, valleyLength * 0.04],
-      [-firstSide * 10.8, approachStartY + 4.5],
+      [firstSide * 11.2, -valleyLength * 0.14],
+      [-firstSide * 10.8, approachStartY - 12.0],
     ];
     for (let i = 0; i < scenicSpots.length; i++) {
       const [sx, sz] = scenicSpots[i];
@@ -1161,11 +1213,12 @@ export function generateGuidedValley(
   };
 
   const spawnTargetH = clamp(sampleRawHeight(spawn.x, spawn.y), 0.55, 1.35);
-  const bossTargetH = clamp(
-    sampleRawHeight(bossArena.x, bossArena.z),
-    0.72,
-    Math.max(1.2, config.hillMaxHeight * 0.86),
-  );
+  const runUpStartH = clamp(sampleRawHeight(0, approachStartY), 0.55, 1.32);
+  const bossTargetH = isSolemnApproach
+    ? clamp(Math.max(runUpStartH + 1.15, 1.95), 1.5, 2.35)
+    : def.index === 4
+      ? clamp(Math.max(runUpStartH + 0.55, 1.55), 1.15, 2.45)
+      : clamp(sampleRawHeight(bossArena.x, bossArena.z), 0.78, Math.max(1.25, config.hillMaxHeight * 0.84));
   const skirmishTargets = skirmishNodes.map((sk) => ({
     sk,
     targetH: clamp(sampleRawHeight(sk.x, sk.z), 0.62, Math.max(0.95, config.hillMaxHeight * 0.82)),
@@ -1201,11 +1254,27 @@ export function generateGuidedValley(
         h = h + (spawnTargetH - h) * wSpawn * 0.85;
       }
 
-      // 7B. Flatten North Boss Arena clearing.
+      // 7B. Gently ramp heightMap along the 26-32u pre-boss run-up so paved decks and feet stay flush.
+      const runUpHalfW = bossRunUp.width * 0.5;
+      if (wy >= approachStartY - 4.5 && wy <= approachEndY + 3.0) {
+        const ax = Math.abs(wx - bossRunUp.startX);
+        const rampOuterX = runUpHalfW + 6.5;
+        if (ax < rampOuterX) {
+          const wX = 1.0 - smoothstep(runUpHalfW + 1.2, rampOuterX, ax);
+          const wY =
+            smoothstep(approachStartY - 4.5, approachStartY + 1.5, wy) *
+            (1.0 - smoothstep(approachEndY - 1.5, approachEndY + 3.0, wy));
+          const rampT = smoothstep(approachStartY, approachEndY, wy);
+          const rampH = runUpStartH + (bossTargetH - runUpStartH) * rampT;
+          h = h + (rampH - h) * wX * wY;
+        }
+      }
+
+      // 7B2. Flatten North Boss Arena clearing completely across the full combat radius + rim apron.
       const dBoss = Math.hypot(wx - bossArena.x, wy - bossArena.z);
-      const bossOuter = bossArena.radius + 6.5;
+      const bossOuter = bossArena.radius + 7.5;
       if (dBoss < bossOuter) {
-        const wBoss = 1.0 - smoothstep(bossArena.radius * 0.92, bossOuter, dBoss);
+        const wBoss = 1.0 - smoothstep(bossArena.radius + 1.2, bossOuter, dBoss);
         h = h + (bossTargetH - h) * wBoss;
       }
 
@@ -1307,11 +1376,51 @@ export function generateGuidedValley(
           (0.88 + 0.12 * Math.sin(wx * 0.35 - wy * 0.28));
       }
 
+      // Channel A grass override mask: suppress grass crisply on paved stone causeways,
+      // promenades, octagonal temple terraces, and the Sun-Dial Sanctum floor inlays.
+      let grassOverride = GRASS_OVERRIDE_NEUTRAL;
+      const inRunUpY = wy >= approachStartY - 0.8 && wy <= approachEndY + 1.4;
+      const absRunUpX = Math.abs(wx - bossRunUp.startX);
+
+      if (t.bossRunUpStyle === 'sunken_causeway') {
+        // Level 1: grass-free causeway deck & gate stones; sparse perimeter meadow tufts in courtyard.
+        if (inRunUpY && absRunUpX <= 3.15) {
+          grassOverride = 0;
+        } else if (dBoss < 11.8) {
+          grassOverride = 0;
+        }
+      } else if (t.bossRunUpStyle === 'deadwood_tunnel') {
+        // Level 2: clean dark ash-meadow floor in center of Blight Amphitheater for readable brambles.
+        if (dBoss < 14.2) {
+          grassOverride = 0;
+        }
+      } else if (t.bossRunUpStyle === 'viaduct_promenade') {
+        // Level 4: grass-free elevated viaduct promenade + octagonal limestone temple terrace.
+        const adx = Math.abs(wx - bossArena.x);
+        const adz = Math.abs(wy - bossArena.z);
+        const octDist = Math.max(adx, adz, (adx + adz) * Math.SQRT1_2);
+        if ((inRunUpY && absRunUpX <= 4.1) || octDist <= bossArena.radius + 0.5) {
+          grassOverride = 0;
+        }
+      } else if (t.bossRunUpStyle === 'the_ascent') {
+        // Level 5: grass-free paved ceremonial avenue + Sun-Dial Sanctum floor; lush flower borders flanking The Ascent.
+        if ((inRunUpY && absRunUpX <= 3.7) || dBoss <= bossArena.radius + 0.6) {
+          grassOverride = 0;
+        } else if (
+          wy >= approachStartY + 1.0 &&
+          wy <= approachEndY - 1.5 &&
+          absRunUpX >= 3.95 &&
+          absRunUpX <= 7.8
+        ) {
+          grassOverride = 255;
+        }
+      }
+
       const bIdx = idx * 4;
       terrainData[bIdx + 0] = 255;
       terrainData[bIdx + 1] = Math.round(clamp(blightVal, 0, 1) * 255);
       terrainData[bIdx + 2] = Math.round(clamp(pathMask, 0, 1) * 255);
-      terrainData[bIdx + 3] = GRASS_OVERRIDE_NEUTRAL;
+      terrainData[bIdx + 3] = grassOverride;
     }
   }
 
@@ -1612,65 +1721,14 @@ export function generateGuidedValley(
     }
   }
 
-  // 9C. Trailside columns, boss arena perimeter colonnade ring, & Level 5 twin ceremonial colonnades.
+  // 9C. Trailside weathered columns along the lower/mid valley trails (strictly south of bossRunUp;
+  //     each biome's bespoke run-up & boss arena stonework is built in RuinsAndRocks.ts).
   const roadPillars: RoadPillarPlacement[] = [];
   const pillarRand = createMulberry32(config.seed ^ 0x85ebca6b);
 
-  // Boss arena perimeter ring: sculpted fluted columns framing the north arena with a wide southern opening.
-  const ringCount = isSolemnApproach ? 14 : def.index === 4 ? 12 : 10;
-  const ringRadius = bossArena.radius + 0.6;
-  for (let i = 0; i < ringCount; i++) {
-    // Open southern entry arc centered at -PI/2 (angle -2.02..-1.12 stays wide open for the approach).
-    const tNorm = i / (ringCount - 1);
-    const ang = -Math.PI * 0.34 + tNorm * Math.PI * 1.68;
-    const px = bossArena.x + Math.cos(ang) * ringRadius;
-    const pz = bossArena.z + Math.sin(ang) * ringRadius;
-    const fallen = !isSolemnApproach && pillarRand() < 0.22;
-    roadPillars.push({
-      x: px,
-      z: pz,
-      rotY: ang + Math.PI * 0.5,
-      brokenHeight: isSolemnApproach
-        ? 2.8 + pillarRand() * 1.15
-        : fallen
-          ? 1.85 + pillarRand() * 0.7
-          : 1.75 + pillarRand() * 1.75,
-      fallen,
-    });
-  }
-
-  // Framing gate pillars at the south mouth of the 10-unit breathing approach.
-  for (const side of [-1, 1] as const) {
-    roadPillars.push({
-      x: side * (isSolemnApproach ? 5.2 : 4.2),
-      z: approachEndY - 0.5,
-      rotY: pillarRand() * Math.PI * 2,
-      brokenHeight: isSolemnApproach ? 3.4 : 2.6 + pillarRand() * 0.8,
-      fallen: false,
-    });
-  }
-
-  if (isSolemnApproach) {
-    // Level 5: twin fluted colonnades lining both sides of the solemn ascending southern approach.
-    for (let cy = spawn.y + 8.5; cy < approachEndY - 3.0; cy += 5.4) {
-      // Leave clean opening for the dungeon side spur.
-      if (dungeonEntrance && Math.abs(cy - spurJunctionY) < 4.4) continue;
-      for (const side of [-1, 1] as const) {
-        const px = side * 5.2;
-        if (hitsRuinPad(px, cy, 0.8)) continue;
-        const fallen = pillarRand() < 0.14;
-        roadPillars.push({
-          x: px,
-          z: cy,
-          rotY: side > 0 ? Math.PI * 0.5 : -Math.PI * 0.5,
-          brokenHeight: fallen ? 2.1 + pillarRand() * 0.6 : 2.6 + pillarRand() * 1.15,
-          fallen,
-        });
-      }
-    }
-  } else {
+  if (!isSolemnApproach) {
     const pillarDensityHigh = def.ruinKitWeights.pillars >= 0.45;
-    const minPillarSpacing = pillarDensityHigh ? 4.8 : 7.4;
+    const minPillarSpacing = pillarDensityHigh ? 5.0 : 7.6;
 
     const tryPushRoadPillar = (
       px: number,
@@ -1679,12 +1737,14 @@ export function generateGuidedValley(
       forceStanding = false,
     ): boolean => {
       if (Math.abs(px) > extent || Math.abs(pz) > extent) return false;
+      // Keep random trailside pillars strictly south of the dedicated pre-boss run-up & arena.
+      if (pz >= approachStartY - 2.2) return false;
       if (sampleHeightAt(px, pz) < 0.35) return false;
       const pm = samplePathAt(px, pz);
       if (pm < 0.12 || pm > 0.46) return false;
       if (hitsRuinPad(px, pz, 1.8)) return false;
       if (Math.hypot(px - spawn.x, pz - spawn.y) < 5.8) return false;
-      if (Math.hypot(px - bossArena.x, pz - bossArena.z) < bossArena.radius + 1.5) return false;
+      if (Math.hypot(px - bossArena.x, pz - bossArena.z) < bossArena.radius + 2.5) return false;
       if (hitsExtra(px, pz, 1.2)) return false;
 
       for (let j = 0; j < roadPillars.length; j++) {
@@ -1771,12 +1831,63 @@ export function generateGuidedValley(
     groveNoise,
     spawn,
     bossArena,
+    bossRunUp,
     skirmishNodes,
     dungeonEntrance,
     ruinPads,
     extraExclusions: treeExclusions,
     evalCorridorHalfW,
   });
+
+  // 10B. Level 2 (The Ashen Orchard): Deadwood Tunnel leaning gnarled blight trees +
+  //      Blight Amphitheater perimeter ring of 10 oversized charred blight trunks.
+  if (t.bossRunUpStyle === 'deadwood_tunnel') {
+    const deadwoodRand = createMulberry32(config.seed ^ 0x6b9d3123);
+    // Dense leaning gnarled blight trees flanking both sides of the 28u Deadwood Tunnel.
+    for (let z = approachStartY + 1.5; z <= approachEndY - 1.5; z += 3.2) {
+      const progress = (z - approachStartY) / Math.max(1, approachEndY - approachStartY);
+      // Narrowing dark track: trees crowd slightly closer as the tunnel deepens.
+      const corridorHalf = 4.4 - progress * 0.85;
+      for (const side of [-1, 1] as const) {
+        const tx = side * (corridorHalf + deadwoodRand() * 1.35);
+        const tz = z + (deadwoodRand() - 0.5) * 1.2;
+        trees.push({
+          kind: 'wilted',
+          worldX: tx,
+          worldY: tz,
+          scale: 1.15 + deadwoodRand() * 0.42,
+          // Angle trunks inward over the track (+Z lean bends -X right / +X left).
+          leanZ: side * (0.24 + deadwoodRand() * 0.16),
+          leanX: (deadwoodRand() - 0.5) * 0.12,
+        });
+      }
+    }
+
+    // 10 oversized charred blight tree trunks ringing the wide oval Blight Amphitheater
+    // (leaving the south entrance and north portal breach cleanly open).
+    const ampCount = 10;
+    for (let i = 0; i < ampCount; i++) {
+      const frac = i / (ampCount - 1);
+      // Sweep around East -> North-East, skip North breach, then North-West -> West.
+      const ang =
+        i < 5
+          ? -Math.PI * 0.34 + (i / 4) * (Math.PI * 0.72)
+          : Math.PI * 0.62 + ((i - 5) / 4) * (Math.PI * 0.72);
+      const rx = bossArena.radius + 1.8 + (deadwoodRand() - 0.5) * 0.9;
+      const rz = bossArena.radius + 1.2 + (deadwoodRand() - 0.5) * 0.9;
+      const tx = bossArena.x + Math.cos(ang) * rx;
+      const tz = bossArena.z + Math.sin(ang) * rz;
+      trees.push({
+        kind: 'wilted',
+        worldX: tx,
+        worldY: tz,
+        scale: 1.55 + deadwoodRand() * 0.38,
+        // Gentle inward lean framing the amphitheater bowl.
+        leanZ: Math.cos(ang) * (0.14 + frac * 0.04),
+        leanX: Math.sin(ang) * 0.10,
+      });
+    }
+  }
 
   return {
     levelId: def.id,
@@ -1794,6 +1905,7 @@ export function generateGuidedValley(
     skirmishNodes,
     dungeonEntrance,
     bossArena,
+    bossRunUp,
     portalPos,
     boundaryColliders,
     ruinPads,

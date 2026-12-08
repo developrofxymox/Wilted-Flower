@@ -9,7 +9,18 @@ export type BossAttackKind =
   | 'bramble'
   | 'radial_burst'
   | 'fan_volley'
-  | 'spiral_barrage';
+  | 'spiral_barrage'
+  | 'double_spiral'
+  | 'sweeping_wall'
+  | 'leap_slam'
+  | 'dash_slash';
+
+export interface BossComboBranch {
+  moveId: string;
+  weight: number;
+  minPhase?: number;
+  maxRange?: number;
+}
 
 export type BossWeaponKind =
   | 'greatsword'
@@ -47,6 +58,24 @@ export interface BossMoveDef {
   chainTo?: string;
   /** Minimum phase index required to follow `chainTo` (defaults to 0). */
   chainMinPhase?: number;
+  /** Optional dynamic combo follow-up branches rolled at the end of `active` (zero allocations). */
+  branches?: readonly BossComboBranch[];
+  /** Probability of branching into `branches` in Phase 1 (boosted +0.20 in Phase 2/3). */
+  branchChance?: number;
+  /** Marks this move as an agile gap-closer used to punish kiting (`dist > 9.5` for `> 1.7s`). */
+  isGapCloser?: boolean;
+  /** Marks this move as a reactive punisher triggered when the player drinks a healing flask. */
+  isFlaskPunisher?: boolean;
+  /** Width of a `'sweeping_wall'` projectile line in world units. */
+  wallWidth?: number;
+  /** Primary electric-cyan parryable orb index inside a `'sweeping_wall'`. */
+  wallParryIndex?: number;
+  /** Optional secondary electric-cyan parryable orb index inside a `'sweeping_wall'`. */
+  wallSecondParryIndex?: number;
+  /** If true, `'bramble'` spawns its timed snare ring directly around the player's position. */
+  brambleCenterOnPlayer?: boolean;
+  /** If true, early windup pulses crimson before snapping to silver-amber in the final 0.26s parry cue. */
+  crimsonToAmberFlash?: boolean;
   bulletCount?: number;
   bulletSpeed?: number;
   spreadRad?: number;
@@ -111,10 +140,15 @@ export interface BossCombatContext {
 const PHASE_SHIFT_DURATION = 0.85;
 const STAGGER_DURATION = 1.6;
 const STAGGER_DAMAGE_MULT = 1.5;
-const POSTURE_DECAY_DELAY = 4.2;
-const POSTURE_DECAY_PER_SEC = 9.0;
+const POSTURE_DECAY_DELAY = 3.8;
+const POSTURE_DECAY_RATIO_PER_SEC = 0.08;
 const SPIRAL_STEP_INTERVAL = 0.085;
 const SPIRAL_RAD_PER_STEP = 0.44;
+const DOUBLE_SPIRAL_STEP_INTERVAL = 0.145;
+const DOUBLE_SPIRAL_RAD_PER_STEP = 0.34;
+const KITING_RANGE_THRESHOLD = 9.5;
+const KITING_TRIGGER_SECONDS = 1.7;
+const PUNISH_COOLDOWN_SECONDS = 2.6;
 
 /**
  * Reusable data-driven multi-phase boss state machine (zero per-frame allocations).
@@ -137,8 +171,12 @@ export class BossController {
   private moveHitConsumed = false;
   private hasSpokenOpening = false;
   private spiralAngle = 0;
+  private spiralAngleCCW = 0;
   private spiralAccum = 0;
   private spiralStepCount = 0;
+  private kitingTimer = 0;
+  private pendingFlaskPunish = false;
+  private punishCooldown = 0;
   private aimDirX = 0;
   private aimDirZ = 1;
   private arenaX = 0;
@@ -156,6 +194,18 @@ export class BossController {
     this.arenaX = x;
     this.arenaZ = z;
     this.arenaRadius = Math.max(8, radius);
+  }
+
+  public get arenaCenterX(): number {
+    return this.arenaX;
+  }
+
+  public get arenaCenterZ(): number {
+    return this.arenaZ;
+  }
+
+  public get arenaRadiusVal(): number {
+    return this.arenaRadius;
   }
 
   public get currentPhaseIndex(): number {
@@ -200,6 +250,16 @@ export class BossController {
     return this.activeMove ? this.activeMove.parryable : true;
   }
 
+  public get isCurrentMoveCrimsonToAmber(): boolean {
+    return this.activeMove?.crimsonToAmberFlash === true;
+  }
+
+  /** Notify the boss that the player just drank a healing flask so it can queue a punisher. */
+  public notifyPlayerFlask(): void {
+    if (this.state === 'idle' || this.state === 'stagger' || this.state === 'phase_shift') return;
+    this.pendingFlaskPunish = true;
+  }
+
   public get isMoveHitConsumed(): boolean {
     return this.moveHitConsumed;
   }
@@ -242,8 +302,12 @@ export class BossController {
     this.moveHitConsumed = false;
     this.hasSpokenOpening = false;
     this.spiralAngle = 0;
+    this.spiralAngleCCW = 0;
     this.spiralAccum = 0;
     this.spiralStepCount = 0;
+    this.kitingTimer = 0;
+    this.pendingFlaskPunish = false;
+    this.punishCooldown = 0;
     this.arenaConstricted = false;
   }
 
@@ -335,13 +399,19 @@ export class BossController {
 
     const kind = this.activeMove?.attackKind;
     if (this.state === 'windup') {
-      if (kind === 'slam_ring') {
+      if (kind === 'slam_ring' || kind === 'leap_slam') {
         out.state = 'slam';
         out.progress = u * 0.36;
-      } else if (kind === 'thrust') {
+      } else if (kind === 'thrust' || kind === 'dash_slash') {
         out.state = 'thrust';
         out.progress = u * 0.28;
-      } else if (kind === 'radial_burst' || kind === 'fan_volley' || kind === 'spiral_barrage') {
+      } else if (
+        kind === 'radial_burst' ||
+        kind === 'fan_volley' ||
+        kind === 'spiral_barrage' ||
+        kind === 'double_spiral' ||
+        kind === 'sweeping_wall'
+      ) {
         out.state = 'spiral_cast';
         out.progress = u * 0.25;
       } else {
@@ -352,13 +422,19 @@ export class BossController {
     }
 
     if (this.state === 'active') {
-      if (kind === 'slam_ring') {
+      if (kind === 'slam_ring' || kind === 'leap_slam') {
         out.state = 'slam';
         out.progress = 0.38 + u * 0.34;
       } else if (kind === 'thrust') {
         out.state = 'thrust';
         out.progress = 0.30 + u * 0.42;
-      } else if (kind === 'radial_burst' || kind === 'fan_volley' || kind === 'spiral_barrage') {
+      } else if (
+        kind === 'radial_burst' ||
+        kind === 'fan_volley' ||
+        kind === 'spiral_barrage' ||
+        kind === 'double_spiral' ||
+        kind === 'sweeping_wall'
+      ) {
         out.state = 'spiral_cast';
         out.progress = 0.25 + u * 0.75;
       } else {
@@ -397,12 +473,17 @@ export class BossController {
       }
     }
 
-    // 2. Passive posture decay after sustained pause without parries/deflections.
+    // 2. Gradual posture decay: after 3.8s without posture damage, drain at 8% of maxPosture/s.
     if (this.posture > 0 && this.state !== 'stagger') {
       this.timeSincePostureHit += dt;
       if (this.timeSincePostureHit >= POSTURE_DECAY_DELAY) {
-        this.posture = Math.max(0, this.posture - POSTURE_DECAY_PER_SEC * dt);
+        const decayPerSec = this.def.maxPosture * POSTURE_DECAY_RATIO_PER_SEC;
+        this.posture = Math.max(0, this.posture - decayPerSec * dt);
       }
+    }
+
+    if (this.punishCooldown > 0) {
+      this.punishCooldown = Math.max(0, this.punishCooldown - dt);
     }
 
     const dx = ctx.playerX - enemy.x;
@@ -412,6 +493,16 @@ export class BossController {
     const nz = dz / dist;
     const phase = this.currentPhase;
     const rateMult = Math.max(0.25, phase.attackRateMult);
+    const allowBulletHell = phase.enableBulletHell === true;
+
+    // Track kiting duration whenever aggroed and player stays > 9.5u outside melee range.
+    if (this.state !== 'idle' && this.state !== 'phase_shift' && this.state !== 'stagger') {
+      if (dist > KITING_RANGE_THRESHOLD) {
+        this.kitingTimer += dt;
+      } else {
+        this.kitingTimer = Math.max(0, this.kitingTimer - dt * 2.0);
+      }
+    }
 
     switch (this.state) {
       case 'phase_shift': {
@@ -444,7 +535,9 @@ export class BossController {
         enemy.vx = 0;
         enemy.vy = 0;
         enemy.state = 'idle';
-        if (dist <= aggroRange) {
+        // Stay poised in the arena until the player crosses the south arena threshold.
+        const distToArena = Math.hypot(ctx.playerX - this.arenaX, ctx.playerZ - this.arenaZ);
+        if (distToArena <= this.arenaRadius + 1.5) {
           this.state = 'chase';
           enemy.state = 'chase';
           if (!this.hasSpokenOpening) {
@@ -459,14 +552,30 @@ export class BossController {
       }
 
       case 'chase': {
-        if (dist > aggroRange * 1.9) {
+        const distToArena = Math.hypot(ctx.playerX - this.arenaX, ctx.playerZ - this.arenaZ);
+        if (distToArena > Math.max(this.arenaRadius + 9.0, aggroRange * 1.9)) {
           this.state = 'idle';
           enemy.state = 'idle';
           enemy.vx = 0;
           enemy.vy = 0;
+          this.kitingTimer = 0;
+          this.pendingFlaskPunish = false;
           break;
         }
-        const chosen = this.pickWeightedMove(dist, phase.enableBulletHell === true);
+        if (
+          this.punishCooldown <= 0 &&
+          (this.pendingFlaskPunish || this.kitingTimer > KITING_TRIGGER_SECONDS)
+        ) {
+          const punisher = this.pickPunisherMove(dist, this.pendingFlaskPunish, allowBulletHell);
+          if (punisher) {
+            this.pendingFlaskPunish = false;
+            this.kitingTimer = 0;
+            this.punishCooldown = PUNISH_COOLDOWN_SECONDS;
+            this.startMoveWindup(punisher, enemy, nx, nz, rateMult, ctx);
+            break;
+          }
+        }
+        const chosen = this.pickWeightedMove(dist, allowBulletHell);
         if (chosen) {
           this.startMoveWindup(chosen, enemy, nx, nz, rateMult, ctx);
         } else {
@@ -496,11 +605,27 @@ export class BossController {
         this.stateTimer -= dt;
         enemy.stateTimer = Math.max(0, this.stateTimer);
 
-        if (move && move.attackKind === 'spiral_barrage') {
-          this.tickSpiralBarrage(dt, move, enemy, ctx);
+        if (move) {
+          if (move.attackKind === 'spiral_barrage') {
+            this.tickSpiralBarrage(dt, move, enemy, ctx);
+          } else if (move.attackKind === 'double_spiral') {
+            this.tickDoubleSpiral(dt, move, enemy, ctx);
+          }
         }
 
         if (this.stateTimer <= 0) {
+          // Dynamic combo branching / feints (zero allocations): Phase 2/3 boosts branch probability +20%.
+          if (move?.branches && move.branches.length > 0) {
+            const baseChance = move.branchChance ?? 0.55;
+            const effChance = Math.min(0.95, baseChance + (this.phaseIndex >= 1 ? 0.20 : 0));
+            if (this.nextRand() < effChance) {
+              const branched = this.pickBranchMove(move.branches, dist, allowBulletHell);
+              if (branched) {
+                this.startMoveWindup(branched, enemy, nx, nz, rateMult, ctx);
+                break;
+              }
+            }
+          }
           if (move?.chainTo && this.phaseIndex >= (move.chainMinPhase ?? 0)) {
             const nextMove = this.findMoveById(move.chainTo);
             if (nextMove) {
@@ -508,7 +633,9 @@ export class BossController {
               break;
             }
           }
-          const rec = (move ? move.recovery : 0.62) / rateMult;
+          // Tighten neutral recovery cadence by ~25% in Phase 2 and ~35% in Phase 3.
+          const phaseCadenceMult = this.phaseIndex >= 2 ? 0.65 : this.phaseIndex === 1 ? 0.75 : 1.0;
+          const rec = ((move ? move.recovery : 0.62) * phaseCadenceMult) / rateMult;
           this.state = 'recovery';
           this.stateDuration = rec;
           this.stateTimer = rec;
@@ -529,6 +656,24 @@ export class BossController {
         enemy.state = 'recover';
         this.stateTimer -= dt;
         enemy.stateTimer = Math.max(0, this.stateTimer);
+
+        // Allow reactive flask / kiting punishers to interrupt the final 40% of recovery.
+        if (
+          this.punishCooldown <= 0 &&
+          this.stateDuration > 0 &&
+          this.stateTimer <= this.stateDuration * 0.40 &&
+          (this.pendingFlaskPunish || this.kitingTimer > KITING_TRIGGER_SECONDS)
+        ) {
+          const punisher = this.pickPunisherMove(dist, this.pendingFlaskPunish, allowBulletHell);
+          if (punisher) {
+            this.pendingFlaskPunish = false;
+            this.kitingTimer = 0;
+            this.punishCooldown = PUNISH_COOLDOWN_SECONDS;
+            this.startMoveWindup(punisher, enemy, nx, nz, rateMult, ctx);
+            break;
+          }
+        }
+
         if (this.stateTimer <= 0) {
           this.state = dist <= aggroRange * 1.6 ? 'chase' : 'idle';
           enemy.state = this.state;
@@ -547,6 +692,8 @@ export class BossController {
     this.moveFired = false;
     this.moveHitConsumed = true;
     this.posture = 0;
+    this.kitingTimer = 0;
+    this.pendingFlaskPunish = false;
 
     enemy.state = 'phase_transition';
     enemy.stateTimer = PHASE_SHIFT_DURATION;
@@ -655,12 +802,14 @@ export class BossController {
     const aimAngle = Math.atan2(nz, nx);
     const dmg = move.damage ?? enemy.damageOverride ?? 20;
 
-    if (move.attackKind === 'arc' || move.attackKind === 'thrust') {
-      enemy.attackHitRadius = move.hitRadius ?? (move.attackKind === 'arc' ? 2.5 : 1.85);
+    if (move.attackKind === 'arc' || move.attackKind === 'thrust' || move.attackKind === 'dash_slash') {
+      enemy.attackHitRadius =
+        move.hitRadius ??
+        (move.attackKind === 'arc' ? 2.5 : move.attackKind === 'dash_slash' ? 2.3 : 1.85);
       enemy.vx = moveX * move.lungeSpeed;
       enemy.vy = moveZ * move.lungeSpeed;
 
-      // Spire Vanguard Phase 2 delayed light-beam trail along thrust vector.
+      // Delayed golden light-beam trail along thrust / spear-charge vector.
       if (move.spawnBeamTrail && this.phaseIndex >= (move.beamMinPhase ?? 1)) {
         const beamLen = 9.5;
         const rotY = Math.atan2(moveX, -moveZ);
@@ -687,12 +836,12 @@ export class BossController {
     if (this.moveFired) return;
     this.moveFired = true;
 
-    if (move.attackKind === 'slam_ring') {
+    if (move.attackKind === 'slam_ring' || move.attackKind === 'leap_slam') {
       ctx.hazardPool.spawnShockwaveRing(
         enemy.x,
         enemy.y,
         move.ringMaxRadius ?? 12.0,
-        9.4,
+        9.6,
         0.72,
         dmg,
         move.zoneColorHex ?? this.def.trimColor,
@@ -704,6 +853,23 @@ export class BossController {
       const colorHex = move.zoneColorHex ?? 0x98b85c;
       if (count === 1) {
         ctx.hazardPool.spawnGroundCircle(ctx.playerX, ctx.playerZ, radius, 0.65, activeTime, dmg, colorHex);
+      } else if (move.brambleCenterOnPlayer) {
+        // Snare ring directly around the player's position (flask/kiting punisher).
+        ctx.hazardPool.spawnGroundCircle(ctx.playerX, ctx.playerZ, radius, 0.58, activeTime, dmg, colorHex);
+        const ringCount = count - 1;
+        const step = (Math.PI * 2) / Math.max(1, ringCount);
+        for (let i = 0; i < ringCount; i++) {
+          const ang = aimAngle + i * step;
+          ctx.hazardPool.spawnGroundCircle(
+            ctx.playerX + Math.cos(ang) * (radius * 1.45),
+            ctx.playerZ + Math.sin(ang) * (radius * 1.45),
+            radius * 0.86,
+            0.66,
+            activeTime,
+            dmg,
+            colorHex,
+          );
+        }
       } else {
         // Fan out 2-3 Blight Brambles across the retreating arc between boss and player.
         const perpX = -nz;
@@ -713,7 +879,7 @@ export class BossController {
         const half = (count - 1) * 0.5;
         for (let i = 0; i < count; i++) {
           const span = (i - half) * 3.1;
-          const fwdBias = (Math.abs(i - half) * 0.9);
+          const fwdBias = Math.abs(i - half) * 0.9;
           ctx.hazardPool.spawnGroundCircle(
             midX + perpX * span + nx * fwdBias,
             midZ + perpZ * span + nz * fwdBias,
@@ -751,9 +917,31 @@ export class BossController {
         enemy.id,
         move.postureOnDeflect,
       );
+    } else if (move.attackKind === 'sweeping_wall') {
+      const count = move.bulletCount ?? 7;
+      const parryIdx = move.wallParryIndex ?? Math.floor(count / 2);
+      const secondIdx = move.wallSecondParryIndex ?? -1;
+      ctx.hazardPool.spawnSweepingWall(
+        enemy.x,
+        enemy.y,
+        aimAngle,
+        move.wallWidth ?? 9.2,
+        count,
+        move.bulletSpeed ?? 8.4,
+        parryIdx,
+        secondIdx,
+        dmg,
+        enemy.id,
+        move.postureOnDeflect,
+      );
     } else if (move.attackKind === 'spiral_barrage') {
       this.spiralAngle = aimAngle;
       this.spiralAccum = SPIRAL_STEP_INTERVAL;
+      this.spiralStepCount = 0;
+    } else if (move.attackKind === 'double_spiral') {
+      this.spiralAngle = aimAngle;
+      this.spiralAngleCCW = aimAngle + Math.PI * 0.5;
+      this.spiralAccum = DOUBLE_SPIRAL_STEP_INTERVAL;
       this.spiralStepCount = 0;
     }
   }
@@ -786,6 +974,116 @@ export class BossController {
     }
   }
 
+  private tickDoubleSpiral(
+    dt: number,
+    move: BossMoveDef,
+    enemy: Enemy,
+    ctx: BossCombatContext,
+  ): void {
+    this.spiralAccum += dt;
+    const parryEvery = move.parryEveryN ?? 4;
+    const dmg = move.damage ?? 13;
+    const speed = move.bulletSpeed ?? 7.8;
+    while (this.spiralAccum >= DOUBLE_SPIRAL_STEP_INTERVAL) {
+      this.spiralAccum -= DOUBLE_SPIRAL_STEP_INTERVAL;
+      const isParryable = parryEvery > 0 && this.spiralStepCount % parryEvery === 0;
+      ctx.hazardPool.spawnDoubleSpiralStep(
+        enemy.x,
+        enemy.y,
+        this.spiralAngle,
+        this.spiralAngleCCW,
+        speed,
+        isParryable,
+        dmg,
+        enemy.id,
+        move.postureOnDeflect,
+      );
+      this.spiralAngle += DOUBLE_SPIRAL_RAD_PER_STEP;
+      this.spiralAngleCCW -= DOUBLE_SPIRAL_RAD_PER_STEP;
+      this.spiralStepCount += 1;
+    }
+  }
+
+  /** Zero-allocation weighted roll over a move's dynamic combo `branches`. */
+  private pickBranchMove(
+    branches: readonly BossComboBranch[],
+    dist: number,
+    allowBulletHell: boolean,
+  ): BossMoveDef | null {
+    let totalWeight = 0;
+    for (let i = 0; i < branches.length; i++) {
+      const b = branches[i];
+      if (this.phaseIndex < (b.minPhase ?? 0)) continue;
+      if (b.maxRange !== undefined && dist > b.maxRange) continue;
+      const target = this.findMoveById(b.moveId);
+      if (!target || !this.isBulletHellAllowed(target, allowBulletHell)) continue;
+      totalWeight += b.weight;
+    }
+    if (totalWeight <= 0) return null;
+
+    let roll = this.nextRand() * totalWeight;
+    for (let i = 0; i < branches.length; i++) {
+      const b = branches[i];
+      if (this.phaseIndex < (b.minPhase ?? 0)) continue;
+      if (b.maxRange !== undefined && dist > b.maxRange) continue;
+      const target = this.findMoveById(b.moveId);
+      if (!target || !this.isBulletHellAllowed(target, allowBulletHell)) continue;
+      roll -= b.weight;
+      if (roll <= 0) return target;
+    }
+    return null;
+  }
+
+  /** Zero-allocation reactive lookup for a flask punisher or gap-closer move. */
+  private pickPunisherMove(
+    dist: number,
+    preferFlask: boolean,
+    allowBulletHell: boolean,
+  ): BossMoveDef | null {
+    const moves = this.def.moves;
+    // Pass 1: match exact trigger tag (`isFlaskPunisher` when flask triggered, else `isGapCloser`).
+    // Pass 2: fallback to the complementary punisher tag if Pass 1 had no range/phase match.
+    for (let pass = 0; pass < 2; pass++) {
+      const wantFlask = pass === 0 ? preferFlask : !preferFlask;
+      let totalWeight = 0;
+      for (let i = 0; i < moves.length; i++) {
+        const m = moves[i];
+        const tagMatch = wantFlask ? m.isFlaskPunisher === true : m.isGapCloser === true;
+        if (!tagMatch) continue;
+        if (this.phaseIndex < m.minPhase) continue;
+        if (m.maxPhase !== undefined && this.phaseIndex > m.maxPhase) continue;
+        if (dist > m.maxRange + 4.0) continue;
+        if (!this.isBulletHellAllowed(m, allowBulletHell)) continue;
+        totalWeight += Math.max(10, m.weight);
+      }
+      if (totalWeight <= 0) continue;
+
+      let roll = this.nextRand() * totalWeight;
+      for (let i = 0; i < moves.length; i++) {
+        const m = moves[i];
+        const tagMatch = wantFlask ? m.isFlaskPunisher === true : m.isGapCloser === true;
+        if (!tagMatch) continue;
+        if (this.phaseIndex < m.minPhase) continue;
+        if (m.maxPhase !== undefined && this.phaseIndex > m.maxPhase) continue;
+        if (dist > m.maxRange + 4.0) continue;
+        if (!this.isBulletHellAllowed(m, allowBulletHell)) continue;
+        roll -= Math.max(10, m.weight);
+        if (roll <= 0) return m;
+      }
+    }
+    return null;
+  }
+
+  private isBulletHellAllowed(m: BossMoveDef, allowBulletHell: boolean): boolean {
+    if (allowBulletHell) return true;
+    return (
+      m.attackKind !== 'radial_burst' &&
+      m.attackKind !== 'spiral_barrage' &&
+      m.attackKind !== 'double_spiral' &&
+      m.attackKind !== 'sweeping_wall'
+    );
+  }
+
   /** Zero-allocation two-pass weighted roll over `this.def.moves`. */
   private pickWeightedMove(dist: number, allowBulletHell: boolean): BossMoveDef | null {
     const moves = this.def.moves;
@@ -811,12 +1109,7 @@ export class BossController {
     if (this.phaseIndex < m.minPhase) return false;
     if (m.maxPhase !== undefined && this.phaseIndex > m.maxPhase) return false;
     if (dist < m.minRange || dist > m.maxRange) return false;
-    if (
-      !allowBulletHell &&
-      (m.attackKind === 'radial_burst' || m.attackKind === 'spiral_barrage')
-    ) {
-      return false;
-    }
+    if (!this.isBulletHellAllowed(m, allowBulletHell)) return false;
     return m.weight > 0;
   }
 

@@ -18,8 +18,8 @@ import { applyV2SurfacePatch, type ProceduralNormalKind } from './ProceduralNorm
 
 /** Silver-amber (#ffe6a8) parry cue & spark color (clamped <= 1.1 luminance, zero bloom fireflies). */
 const GLINT_AMBER_HEX = 0xffe6a8;
-/** Crimson (#ff3b2f) unparryable bullet-hell / ring / graze telegraph cue. */
-const TELEGRAPH_CRIMSON_HEX = 0xff3b2f;
+/** Deep crimson (#ff4a3d) unparryable gap-closer / slam / bullet-hell telegraph cue. */
+const TELEGRAPH_CRIMSON_HEX = 0xff4a3d;
 const HIT_FLASH_ALBEDO = new THREE.Color(0xe8f2ff);
 
 /** Build a sharp 4-point crossed star geometry readable at 2x ASCII character density. */
@@ -322,14 +322,15 @@ export class EnemyLayer implements IRenderLayer {
     model.rotation.y = Math.atan2(fx, -fy);
 
     // Telegraph wind-up: 0.26s silver-amber (#ffe6a8) parry glint on parryable moves,
-    // or distinct crimson (#ff3b2f) telegraph pulse on unparryable bullet-hell / ring moves.
+    // or distinct deep crimson (#ff4a3d) telegraph pulse on unparryable / crimson-to-amber windups.
     const telegraph = enemy.state === 'telegraph';
     const attacking = enemy.state === 'attack';
     const phaseTransition = enemy.state === 'phase_transition';
     const isParryableMove = enemy.bossController ? enemy.bossController.isCurrentMoveParryable : true;
+    const isCrimsonToAmber = enemy.bossController ? enemy.bossController.isCurrentMoveCrimsonToAmber : false;
     const telegraphPulse = 0.5 + 0.5 * Math.sin(ctx.elapsed * 24);
     const glint = telegraph && isParryableMove && enemy.stateTimer <= MELEE_TELEGRAPH_GLINT_WINDOW;
-    const unparryableTelegraph = telegraph && !isParryableMove;
+    const unparryableTelegraph = telegraph && (!isParryableMove || (isCrimsonToAmber && !glint));
     const glintNorm = glint
       ? Math.max(0, Math.min(1, 1 - enemy.stateTimer / MELEE_TELEGRAPH_GLINT_WINDOW))
       : 0;
@@ -390,8 +391,8 @@ export class EnemyLayer implements IRenderLayer {
           mat.emissiveIntensity = Math.min(1.02, ref.baseIntensity + 0.45 + 0.48 * pulse);
         } else if (telegraph) {
           if (unparryableTelegraph) {
-            // Distinct crimson (#ff3b2f) telegraph pulse on unparryable bullet-hell / slam / graze moves.
-            mat.emissive.setRGB(1.0, 0.231, 0.184);
+            // Distinct deep crimson (#ff4a3d) telegraph pulse on unparryable slams / gap-closers / casts.
+            mat.emissive.setRGB(1.0, 0.290, 0.239);
             mat.emissiveIntensity = Math.min(1.02, ref.baseIntensity + 0.36 + telegraphPulse * 0.58);
           } else if (glint) {
             // Silver-amber #ffe6a8 windup cue, clamped <= 1.05 luminance (no bloom fireflies).

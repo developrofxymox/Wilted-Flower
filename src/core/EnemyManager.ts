@@ -220,6 +220,8 @@ export class EnemyManager implements HazardEnemyBridge {
     y: number;
     group?: string;
     bossId?: string;
+    bossArenaX?: number;
+    bossArenaZ?: number;
     bossArenaRadius?: number;
     bossName?: string;
     bossSubtitle?: string;
@@ -380,6 +382,14 @@ export class EnemyManager implements HazardEnemyBridge {
     return undefined;
   }
 
+  /** Notify the active boss that the player drank a healing flask (enables reactive punishers). */
+  public notifyPlayerFlask(): void {
+    const boss = this.getBoss();
+    if (!boss || !boss.bossController) return;
+    if (boss.assetId === 'the_ronin' && boss.roninPhase === 0) return;
+    boss.bossController.notifyPlayerFlask();
+  }
+
   /** True while any enemy in the given quest group is still alive. */
   hasAliveGroup(group: string): boolean {
     for (let i = 0; i < this.enemies.length; i++) {
@@ -400,6 +410,8 @@ export class EnemyManager implements HazardEnemyBridge {
         y: e.y,
         group: e.group,
         bossId: e.bossId,
+        bossArenaX: e.bossArenaX,
+        bossArenaZ: e.bossArenaZ,
         bossArenaRadius: e.bossArenaRadius,
         bossName: e.bossName,
         bossSubtitle: e.bossSubtitle,
@@ -492,6 +504,8 @@ export class EnemyManager implements HazardEnemyBridge {
     y: number;
     group?: string;
     bossId?: string;
+    bossArenaX?: number;
+    bossArenaZ?: number;
     bossArenaRadius?: number;
     bossName?: string;
     bossSubtitle?: string;
@@ -511,7 +525,11 @@ export class EnemyManager implements HazardEnemyBridge {
     let bossController: BossController | undefined;
     if (bossDef) {
       bossController = new BossController(bossDef, (this.idCounter * 2654435761) >>> 0);
-      bossController.setArenaBounds(x, y, spec.bossArenaRadius ?? 16.0);
+      bossController.setArenaBounds(
+        spec.bossArenaX ?? x,
+        spec.bossArenaZ ?? y,
+        spec.bossArenaRadius ?? 16.0,
+      );
     }
 
     this.enemies.push({

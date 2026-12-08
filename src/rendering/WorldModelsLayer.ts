@@ -828,7 +828,8 @@ function applyWorldAssetTonalCompression(
   const prevCompile = mat.onBeforeCompile;
   const prevKey = mat.customProgramCacheKey;
   const capLiteral = lumaCap.toFixed(2);
-  mat.customProgramCacheKey = () => `${prevKey.call(mat)}|v22-asset-tonal-lod-${capLiteral}`;
+  const floorCapLiteral = Math.min(lumaCap, 0.58).toFixed(2);
+  mat.customProgramCacheKey = () => `${prevKey.call(mat)}|v22-asset-tonal-lod-v2-${capLiteral}`;
   mat.onBeforeCompile = (shader, renderer) => {
     prevCompile.call(mat, shader, renderer);
     const tonalSnippet = `
@@ -838,11 +839,13 @@ function applyWorldAssetTonalCompression(
         vec3 baseTint = max(diffuseColor.rgb, vec3(0.14, 0.16, 0.18));
         vec3 shadowFloor = mix(vec3(0.0075, 0.0085, 0.0105), baseTint * 0.036, 0.45);
         assetCol = max(assetCol, shadowFloor);
-        // Soft highlight shoulder + linear luma cap to recover midtone ASCII detail and stop edge flicker.
+        // Soft highlight shoulder + linear luma cap (stricter on upward-facing floor/dais planes to stop shudder).
         assetCol = assetCol / (vec3(1.0) + assetCol * 0.55);
+        float assetUpFace = smoothstep(0.75, 0.92, normalize(vV22WorldNormal).y);
+        float effectiveCap = mix(${capLiteral}, ${floorCapLiteral}, assetUpFace);
         float assetLuma = dot(assetCol, vec3(0.299, 0.587, 0.114));
-        if (assetLuma > ${capLiteral}) {
-          assetCol *= ${capLiteral} / max(assetLuma, 0.001);
+        if (assetLuma > effectiveCap) {
+          assetCol *= effectiveCap / max(assetLuma, 0.001);
         }
         outgoingLight = assetCol;
       }

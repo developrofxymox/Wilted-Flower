@@ -26,6 +26,7 @@ import {
 import {
   generateDungeonLayout,
   generateGuidedValley,
+  type BossArena,
   type DungeonEntrance,
   type DungeonLayout,
   type ExtraExclusionZone,
@@ -173,17 +174,19 @@ export class LevelManager {
       });
     }
 
-    // 4. Multi-stage boss encounter seated cleanly at the center of the flattened north boss arena.
+    // 4. Multi-stage boss encounter poised cleanly center-north inside the flattened boss arena.
     const b = def.boss;
     entities.push({
       id: b.id,
       kind: 'enemy',
       assetId: b.assetId,
       x: world.bossArena.x,
-      y: world.bossArena.z,
+      y: world.bossArena.z + 3.2,
       group: 'boss',
       bossId: b.bossId,
-      bossArenaRadius: def.terrain.bossArenaRadius,
+      bossArenaX: world.bossArena.x,
+      bossArenaZ: world.bossArena.z,
+      bossArenaRadius: world.bossArena.radius,
       bossName: b.barTitle,
       bossSubtitle: b.barSubtitle,
       bossMaxHp: b.maxHp,
@@ -220,29 +223,31 @@ export class LevelManager {
   /** Level 3 (`act3_wheatfield`): preserved Sunset Wheatfield + great_sunset_tree + The Ronin duel. */
   public static createSunsetWheatfieldLevel(): LevelData {
     const def = getLevelDefinition('act3_wheatfield') ?? LEVEL_DEFINITIONS[2];
-    const terrain = TerrainGrid.bakeAct2Wheatfield();
+    const terrain = TerrainGrid.bakeAct2Wheatfield(256, def.terrain.worldSize);
 
     const entities: PlacedEntity[] = [
-      // The great tree anchors the north side of the dueling clearing (skipDepthPrepass preserved).
-      { id: 'great_tree', kind: 'building', assetId: 'great_sunset_tree', x: 0, y: 4.5 },
+      // The great tree anchors the north side of the expanded dueling clearing (skipDepthPrepass preserved).
+      { id: 'great_tree', kind: 'building', assetId: 'great_sunset_tree', x: 0, y: 16.0 },
 
-      // Weathered stone lanterns / boundary stones ringing the clearing.
-      { id: 'lantern_1', kind: 'prop', assetId: 'stone_lantern', x: -9.5, y: -1.5 },
-      { id: 'lantern_2', kind: 'prop', assetId: 'stone_lantern', x: 9.5, y: -1.5 },
-      { id: 'lantern_3', kind: 'prop', assetId: 'stone_lantern', x: -7.5, y: 7.5 },
-      { id: 'lantern_4', kind: 'prop', assetId: 'stone_lantern', x: 7.5, y: 7.5 },
-      { id: 'boundary_1', kind: 'prop', assetId: 'stone_lantern', x: -11.5, y: -5.5 },
-      { id: 'boundary_2', kind: 'prop', assetId: 'stone_lantern', x: 11.5, y: -5.5 },
+      // Weathered stone lanterns framing the expanded Great Tree Clearing & Lantern Walk threshold.
+      { id: 'lantern_1', kind: 'prop', assetId: 'stone_lantern', x: -12.5, y: -3.5 },
+      { id: 'lantern_2', kind: 'prop', assetId: 'stone_lantern', x: 12.5, y: -3.5 },
+      { id: 'lantern_3', kind: 'prop', assetId: 'stone_lantern', x: -10.8, y: 9.2 },
+      { id: 'lantern_4', kind: 'prop', assetId: 'stone_lantern', x: 10.8, y: 9.2 },
+      { id: 'boundary_1', kind: 'prop', assetId: 'stone_lantern', x: -5.8, y: -15.4 },
+      { id: 'boundary_2', kind: 'prop', assetId: 'stone_lantern', x: 5.8, y: -15.4 },
 
-      // The Ronin, standing calmly before the tree in his peaceful pre-fight state.
+      // The Ronin, standing calmly center-north before the shrine steps & Great Sunset Tree.
       {
         id: 'the_ronin',
         kind: 'enemy',
         assetId: 'the_ronin',
         x: 0,
-        y: 1.5,
+        y: 4.0,
         group: 'boss',
         bossId: def.boss.bossId,
+        bossArenaX: 0,
+        bossArenaZ: 0,
         bossArenaRadius: def.terrain.bossArenaRadius,
         bossName: def.boss.barTitle,
         bossSubtitle: def.boss.barSubtitle,
@@ -260,7 +265,7 @@ export class LevelManager {
       gridResolution: terrain.resolution,
       terrainBase64: terrain.toBase64(),
       forestSeed: def.seed,
-      spawn: { x: 0, y: -14 },
+      spawn: { x: 0, y: -45 },
       entities,
     };
   }
@@ -321,6 +326,15 @@ export class LevelManager {
   public getPortalPos(): PortalPos | null {
     if (this.valleyWorld) return this.valleyWorld.portalPos;
     if (this.activeDef?.fixedPortalPos) return this.activeDef.fixedPortalPos;
+    return null;
+  }
+
+  /** Active boss arena center and radius (used for camera breathing & threshold alignment). */
+  public getBossArena(): BossArena | null {
+    if (this.valleyWorld) return this.valleyWorld.bossArena;
+    if (this.activeDef?.id === 'act3_wheatfield') {
+      return { x: 0, z: 0, radius: this.activeDef.terrain.bossArenaRadius };
+    }
     return null;
   }
 
@@ -884,6 +898,21 @@ export class LevelManager {
           dungeonLayout: this.dungeonLayout,
           levelIndex: this.activeDef?.index ?? 1,
           seed: this.data.forestSeed || this.activeDef?.seed || 1337,
+          standaloneBossArena:
+            !procWorld && this.activeDef?.id === 'act3_wheatfield'
+              ? {
+                  arena: { x: 0, z: 0, radius: this.activeDef.terrain.bossArenaRadius },
+                  runUp: {
+                    startX: 0,
+                    startZ: -45.5,
+                    endX: 0,
+                    endZ: -this.activeDef.terrain.bossArenaRadius,
+                    width: 5.2,
+                    style: 'lantern_walk' as const,
+                  },
+                  dungeonEntrance: this.activeDef.dungeon.fixedEntrance ?? null,
+                }
+              : null,
         }
       : undefined;
     if (this.worldModels) {
@@ -928,14 +957,17 @@ export class LevelManager {
 
     if (this.valleyWorld) {
       for (const t of this.valleyWorld.trees) {
-        if (this.terrain.getHeightAt(t.worldX, t.worldY) < 0.32) continue;
-        if (this.terrain.getPathMask(t.worldX, t.worldY) > 0.25) continue;
+        const isCuratedRunUp = t.leanZ !== undefined || t.leanX !== undefined;
+        if (!isCuratedRunUp && this.terrain.getHeightAt(t.worldX, t.worldY) < 0.32) continue;
+        if (!isCuratedRunUp && this.terrain.getPathMask(t.worldX, t.worldY) > 0.25) continue;
         procedural.push({
           kind: t.kind,
           worldX: t.worldX,
           worldY: t.worldY,
           scale: t.scale,
           elevation: this.terrain.getHeightAt(t.worldX, t.worldY) - 0.12,
+          leanX: t.leanX,
+          leanZ: t.leanZ,
         });
       }
     } else {

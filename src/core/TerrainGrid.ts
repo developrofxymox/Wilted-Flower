@@ -450,14 +450,15 @@ export class TerrainGrid {
   }
 
   /**
-   * Bake the Act 2 golden sunset wheatfield: an 80x80 dry rolling plain with no
-   * river, a circular beaten-earth dueling clearing around (0,0), and a dirt
-   * approach path coming north from the south spawn.
+   * Bake Level 3 (The Burning Field) golden sunset wheatfield: a 108x108 dry plain
+   * with an expanded 17.5-unit Great Tree Clearing around (0, 0), a straight 28-unit
+   * Lantern Walk dirt cut from the south spawn (y = -45), and a short western spur
+   * to The Buried Shrine archway at (-12.5, -31.5).
    */
-  public static bakeAct2Wheatfield(resolution = 256, worldSize = 80): TerrainGrid {
+  public static bakeAct2Wheatfield(resolution = 256, worldSize = 108): TerrainGrid {
     const grid = new TerrainGrid(resolution, worldSize);
     const half = worldSize / 2;
-    const CLEARING_RADIUS = 10.5;
+    const CLEARING_RADIUS = 17.5;
 
     for (let iy = 0; iy < resolution; iy++) {
       const wy = ((iy + 0.5) / resolution) * worldSize - half;
@@ -470,16 +471,20 @@ export class TerrainGrid {
         // G — clean earth (no blight).
         grid.data[grid.index(ix, iy, 1)] = 0;
 
-        // B — circular dueling clearing + the southern dirt approach path.
+        // B — expanded Great Tree Clearing + 28u Lantern Walk + Buried Shrine spur.
         const clearingDist = Math.hypot(wx, wy);
-        const clearing = 1 - smoothstep(CLEARING_RADIUS - 1.5, CLEARING_RADIUS + 1.5, clearingDist);
-        const onPathY = wy > -25 && wy < -8;
-        const path = onPathY ? 1 - smoothstep(1.1, 2.4, Math.abs(wx)) : 0;
-        const mask = Math.max(clearing, path);
+        const clearing = 1 - smoothstep(CLEARING_RADIUS - 1.6, CLEARING_RADIUS + 1.6, clearingDist);
+        const onRunUpY = wy >= -48.5 && wy <= -15.0;
+        const runUpPath = onRunUpY ? 1 - smoothstep(1.4, 2.75, Math.abs(wx)) : 0;
+        const onShrineSpurX = wx <= 0.5 && wx >= -13.5;
+        const shrineSpur = onShrineSpurX ? 1 - smoothstep(1.25, 2.4, Math.abs(wy + 31.5)) : 0;
+        const shrinePad = 1 - smoothstep(2.4, 4.2, Math.hypot(wx + 12.5, wy + 31.5));
+        const mask = Math.max(clearing, runUpPath, shrineSpur, shrinePad);
         grid.data[grid.index(ix, iy, 2)] = Math.round(clamp(mask, 0, 1) * 255);
 
-        // A — neutral grass override (follow normal terrain rules).
-        grid.data[grid.index(ix, iy, 3)] = GRASS_OVERRIDE_NEUTRAL;
+        // A — suppress grass cleanly on the north shrine stone steps & torii apron, neutral elsewhere.
+        const onNorthSteps = Math.abs(wx) < 5.6 && wy > 10.6 && wy < 15.2;
+        grid.data[grid.index(ix, iy, 3)] = onNorthSteps ? 0 : GRASS_OVERRIDE_NEUTRAL;
       }
     }
 

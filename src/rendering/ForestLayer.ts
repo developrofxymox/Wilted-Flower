@@ -33,6 +33,9 @@ export interface TreePlacement {
   scale?: number;
   /** Seated vertical world elevation (defaults to 0 on flat terrains). */
   elevation?: number;
+  /** Optional world-space trunk lean tilt in radians (e.g. Level 2 Deadwood Tunnel). */
+  leanX?: number;
+  leanZ?: number;
 }
 
 function buildTreeAsset(kind: TreeKind, rows: string[], trunkHeight: number): TreeAsset {
@@ -304,6 +307,7 @@ function buildSpireStrokeAtlas(): { texture: THREE.CanvasTexture; count: number 
 
 const SPIRE_VERTEX_SHADER = /* glsl */ `
   attribute vec3 aTreeOrigin;
+  attribute float aTreeHeight;
   attribute vec3 aLocalPos;
   attribute vec2 aCardSize;
   attribute vec3 aCardAngles;   // (yaw, pitch, roll)
@@ -352,9 +356,27 @@ const SPIRE_VERTEX_SHADER = /* glsl */ `
   }
 
   void main() {
-    // Fast clip-space frustum cull per tree anchor so off-screen spires skip all trig/sway/raster work.
-    vec4 treeClip = projectionMatrix * viewMatrix * vec4(aTreeOrigin.x, aTreeOrigin.y + 3.0, aTreeOrigin.z, 1.0);
-    if (abs(treeClip.x) > treeClip.w * 1.28 || abs(treeClip.y) > treeClip.w * 1.42) {
+    // Dual-point clip-space frustum cull (tree base + crown apex) so tall spires never pop
+    // at viewport edges at any zoom level while still skipping ~80%+ off-screen cards.
+    vec3 anchorBase = aTreeOrigin;
+    vec3 anchorTop  = aTreeOrigin + vec3(0.0, aTreeHeight, 0.0);
+    vec4 baseClip = projectionMatrix * viewMatrix * vec4(anchorBase, 1.0);
+    vec4 topClip  = projectionMatrix * viewMatrix * vec4(anchorTop, 1.0);
+
+    bool bothBehind = (baseClip.w <= 0.05 && topClip.w <= 0.05);
+    bool bothInFront = (baseClip.w > 0.05 && topClip.w > 0.05);
+    bool culled = bothBehind;
+    if (bothInFront) {
+      vec2 baseNdc = baseClip.xy / baseClip.w;
+      vec2 topNdc  = topClip.xy / topClip.w;
+      bool outLeft   = (baseNdc.x < -1.45 && topNdc.x < -1.45);
+      bool outRight  = (baseNdc.x >  1.45 && topNdc.x >  1.45);
+      bool outBottom = (max(baseNdc.y, topNdc.y) < -1.25);
+      bool outTop    = (min(baseNdc.y, topNdc.y) >  1.35);
+      culled = outLeft || outRight || outBottom || outTop;
+    }
+
+    if (culled) {
       vUv = vec2(0.0);
       vHeightNorm = 0.0;
       vRadialNorm = 0.0;
@@ -705,6 +727,7 @@ export class ForestLayer implements IRenderLayer {
       rotY: number;
     }> = [];
     const origins: number[] = [];
+    const treeHeights: number[] = [];
     const localPositions: number[] = [];
     const cardSizes: number[] = [];
     const cardAngles: number[] = [];
@@ -715,6 +738,7 @@ export class ForestLayer implements IRenderLayer {
       ox: number,
       oy: number,
       oz: number,
+      treeH: number,
       lx: number,
       ly: number,
       lz: number,
@@ -732,6 +756,7 @@ export class ForestLayer implements IRenderLayer {
       dirZ: number,
     ): void => {
       origins.push(ox, oy, oz);
+      treeHeights.push(treeH);
       localPositions.push(lx, ly, lz);
       cardSizes.push(w, h);
       cardAngles.push(yaw, pitch, roll);
@@ -757,7 +782,8 @@ export class ForestLayer implements IRenderLayer {
         const geo = buildGnarledBlightTreeGeometry(seed);
         const yaw = ((Math.abs(seed) % 360) * Math.PI) / 180;
         blightPos.set(p.worldX, baseY, -p.worldY);
-        blightEuler.set(0, yaw, 0);
+        // Apply world-space lean around Z/X after random trunk yaw so Deadwood Tunnel trees arch over the track.
+        blightEuler.set(p.leanX ?? 0, yaw, p.leanZ ?? 0, 'ZXY');
         blightQuat.setFromEuler(blightEuler);
         blightScale.setScalar(scale);
         blightMat4.compose(blightPos, blightQuat, blightScale);
@@ -766,8 +792,8 @@ export class ForestLayer implements IRenderLayer {
 
         this.colliders.push({
           x: p.worldX,
-          y: p.worldY + 0.35 * scale,
-          radius: 0.65 * scale,
+          y: p.worldY + 0.25 * scale,
+          radius: 0.65 * Math.min(1.5, scale),
         });
         continue;
       }
@@ -801,6 +827,7 @@ export class ForestLayer implements IRenderLayer {
       const oy = baseY;
       const oz = -p.worldY;
       const totalHeight = 5.75 * scale * heightMul;
+      const cullHeight = totalHeight + 0.65 * scale * heightMul;
       const canopyStart = 1.18 * scale * heightMul;
       const canopySpan = totalHeight - canopyStart;
       const baseRadius = 1.08 * scale * widthMul;
@@ -826,7 +853,7 @@ export class ForestLayer implements IRenderLayer {
             const lx = Math.cos(ang) * rOff;
             const lz = Math.sin(ang) * rOff;
             pushCard(
-              ox, oy, oz,
+              ox, oy, oz, cullHeight,
               lx, ly, lz,
               cardW, cardH,
               ang + Math.PI * 0.5,
@@ -863,7 +890,7 @@ export class ForestLayer implements IRenderLayer {
           const glyph = tier >= 5 ? 4 : (glyphBase + c) % 4;
 
           pushCard(
-            ox, oy, oz,
+            ox, oy, oz, cullHeight,
             lx, ly, lz,
             outerCardW, outerCardH,
             yaw, pitch, roll,
@@ -890,7 +917,7 @@ export class ForestLayer implements IRenderLayer {
             const lz = Math.sin(ang) * innerR;
             const yaw = Math.atan2(lx, lz);
             pushCard(
-              ox, oy, oz,
+              ox, oy, oz, cullHeight,
               lx, ly - 0.08 * scale, lz,
               innerW, innerH,
               yaw, -0.10, 0.0,
@@ -917,6 +944,7 @@ export class ForestLayer implements IRenderLayer {
         const bMesh = new THREE.Mesh(mergedBlight, this.blightMat);
         bMesh.castShadow = true;
         bMesh.receiveShadow = true;
+        bMesh.frustumCulled = false;
         this.blightMesh = bMesh;
         this.object3D.add(bMesh);
       }
@@ -977,6 +1005,7 @@ export class ForestLayer implements IRenderLayer {
     geo.attributes.position = baseQuad.attributes.position;
     geo.attributes.uv = baseQuad.attributes.uv;
     geo.setAttribute('aTreeOrigin', new THREE.InstancedBufferAttribute(new Float32Array(origins), 3));
+    geo.setAttribute('aTreeHeight', new THREE.InstancedBufferAttribute(new Float32Array(treeHeights), 1));
     geo.setAttribute('aLocalPos', new THREE.InstancedBufferAttribute(new Float32Array(localPositions), 3));
     geo.setAttribute('aCardSize', new THREE.InstancedBufferAttribute(new Float32Array(cardSizes), 2));
     geo.setAttribute('aCardAngles', new THREE.InstancedBufferAttribute(new Float32Array(cardAngles), 3));

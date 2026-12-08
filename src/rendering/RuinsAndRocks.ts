@@ -3,6 +3,8 @@ import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js
 import type { TerrainGrid } from '../core/TerrainGrid';
 import {
   generateDungeonLayout,
+  type BossArena,
+  type BossRunUp,
   type DungeonEntrance,
   type DungeonLayout,
   type GeneratedLevel1World,
@@ -53,6 +55,12 @@ export interface ProceduralStructuresOptions {
   levelIndex?: number;
   /** Seed fallback when `world` is null (Level 3 wheatfield). */
   seed?: number;
+  /** Optional standalone boss arena + run-up spec when `world` is null (Level 3 wheatfield). */
+  standaloneBossArena?: {
+    arena: BossArena;
+    runUp: BossRunUp;
+    dungeonEntrance?: DungeonEntrance | null;
+  } | null;
 }
 
 export interface ProceduralWorldBuildResult {
@@ -89,13 +97,14 @@ function configureAntialiasedNormalMap(mat: THREE.MeshStandardMaterial): void {
 }
 
 /**
- * Apply the locked V2.2 tonal compression (~0.16 readable dark floor, ~0.72 highlight shoulder)
- * so ruins, pillars, and river boulders render with crisp stepped ASCII relief and zero flicker.
+ * Apply the locked V2.2 tonal compression (~0.16 readable dark floor, ~0.72 highlight shoulder,
+ * damped further on bright upward-facing arena floor/dais surfaces to prevent ASCII cell shudder)
+ * so ruins, pillars, arena slabs, and river boulders render with crisp, steady relief.
  */
 function applyV2TonalCompression(mat: THREE.MeshStandardMaterial): void {
   const prevCompile = mat.onBeforeCompile;
   const prevKey = mat.customProgramCacheKey;
-  mat.customProgramCacheKey = () => `${prevKey.call(mat)}|v22-ruin-tonal-lod`;
+  mat.customProgramCacheKey = () => `${prevKey.call(mat)}|v22-ruin-tonal-lod-v2`;
   mat.onBeforeCompile = (shader, renderer) => {
     prevCompile.call(mat, shader, renderer);
     const snippet = `
@@ -105,9 +114,11 @@ function applyV2TonalCompression(mat: THREE.MeshStandardMaterial): void {
         vec3 shadowFloor = mix(vec3(0.0075, 0.0085, 0.0105), baseTint * 0.036, 0.45);
         assetCol = max(assetCol, shadowFloor);
         assetCol = assetCol / (vec3(1.0) + assetCol * 0.55);
+        float assetUpFace = smoothstep(0.75, 0.92, normalize(vV22WorldNormal).y);
+        float lumaCap = mix(0.72, 0.58, assetUpFace);
         float assetLuma = dot(assetCol, vec3(0.299, 0.587, 0.114));
-        if (assetLuma > 0.72) {
-          assetCol *= 0.72 / max(assetLuma, 0.001);
+        if (assetLuma > lumaCap) {
+          assetCol *= lumaCap / max(assetLuma, 0.001);
         }
         outgoingLight = assetCol;
       }
@@ -129,6 +140,7 @@ function createPatchedMaterial(
   roughness: number,
   metalness = 0.04,
   vertexColors = false,
+  usePolygonOffset = false,
 ): THREE.MeshStandardMaterial {
   const mat = new THREE.MeshStandardMaterial({
     color: colorHex,
@@ -136,6 +148,9 @@ function createPatchedMaterial(
     metalness,
     flatShading: true,
     vertexColors,
+    polygonOffset: usePolygonOffset,
+    polygonOffsetFactor: usePolygonOffset ? -2 : 0,
+    polygonOffsetUnits: usePolygonOffset ? -2 : 0,
   });
   mat.userData.baseColor = mat.color.clone();
   applyV2SurfacePatch(mat, {
@@ -272,12 +287,21 @@ function applyTopWeatheringAO(geo: THREE.BufferGeometry): void {
     const n2 = Math.sin(wx * 3.1 - wz * 2.6 + 1.3);
     const patch = clamp(0.5 + 0.30 * n1 + 0.20 * n2, 0.0, 1.0);
 
-    // 25%..37% top-cap darkening with a subtle cool-moss tint bias.
+    // 25%..37% top-cap darkening with a subtle cool-moss tint bias, plus a <= 0.76
+    // ceiling on upward-facing floor/dais planes (`ny > 0.85`) to stop bright-slab shudder.
     const darken = (0.25 + patch * 0.12) * upMask;
     const idx = i * 3;
-    colors[idx] *= 1.0 - darken * 1.06;
-    colors[idx + 1] *= 1.0 - darken * 0.96;
-    colors[idx + 2] *= 1.0 - darken * 1.02;
+    let r = colors[idx] * (1.0 - darken * 1.06);
+    let g = colors[idx + 1] * (1.0 - darken * 0.96);
+    let b = colors[idx + 2] * (1.0 - darken * 1.02);
+    if (ny > 0.85) {
+      if (r > 0.76) r = 0.76;
+      if (g > 0.76) g = 0.76;
+      if (b > 0.76) b = 0.76;
+    }
+    colors[idx] = r;
+    colors[idx + 1] = g;
+    colors[idx + 2] = b;
   }
   colorAttr.needsUpdate = true;
 }
@@ -2463,6 +2487,763 @@ function buildRoadPillars(
 }
 
 /**
+ * Flush decorative stone paving slab seated `>= +0.08` above the flattened
+ * terrain pad (deeply skirted below ground so ramped approaches never show gaps
+ * and horizontal inlays never z-fight with `GroundLayer`).
+ */
+function addFlushSlab(
+  ctx: RuinBuildCtx,
+  wx: number,
+  wy: number,
+  width: number,
+  depth: number,
+  rotY: number,
+  mat: THREE.Material,
+  topLift = 0.08,
+): void {
+  const effectiveLift = Math.max(0.08, topLift);
+  const slabH = 0.2 + effectiveLift;
+  const geo = createTaperedBoxGeometry(width, depth, width * 0.985, depth * 0.985, slabH, 0, 0.025);
+  addSeatedMesh(ctx, geo, mat, wx, wy, slabH * 0.5, rotY, 0, 0, 1, 1, 1, {
+    baseDarkness: 0.14,
+  });
+}
+
+/**
+ * Weathered carved stone waystone / road marker (L1 Sunken Causeway & L3 Lantern Walk).
+ */
+function addWaystone(
+  ctx: RuinBuildCtx,
+  wx: number,
+  wy: number,
+  rotY: number,
+  rand: () => number,
+): void {
+  const plinthGeo = createTaperedBoxGeometry(0.84, 0.72, 0.74, 0.62, 0.26);
+  addSeatedMesh(ctx, plinthGeo, ctx.stoneDarkMat, wx, wy, 0.13, rotY, 0, 0, 1, 1, 1, {
+    baseDarkness: 0.46,
+  });
+  const h = 1.15 + rand() * 0.45;
+  const shaftGeo = createTaperedBoxGeometry(0.56, 0.42, 0.44, 0.34, h, (rand() - 0.5) * 0.04, 0.05);
+  addSeatedMesh(
+    ctx,
+    shaftGeo,
+    rand() < 0.5 ? ctx.stoneWallMat : ctx.stoneTrimMat,
+    wx,
+    wy,
+    0.24 + h * 0.5,
+    rotY,
+    (rand() - 0.5) * 0.06,
+    (rand() - 0.5) * 0.07,
+    1,
+    1,
+    1,
+    { baseDarkness: 0.38 },
+  );
+  // Subtle recessed dark lantern niche on the inward-facing side.
+  const nicheGeo = createTaperedBoxGeometry(0.24, 0.12, 0.22, 0.10, 0.28);
+  addSeatedMesh(
+    ctx,
+    nicheGeo,
+    ctx.stoneDarkMat,
+    wx,
+    wy,
+    0.24 + h * 0.62,
+    rotY,
+    0,
+    0,
+    1,
+    1,
+    1,
+    { baseDarkness: 0.2, uniformShade: 0.52 },
+  );
+  ctx.colliders.push({ x: wx, y: wy, radius: 0.44 });
+  ctx.grassExclusions.push({ x: wx, y: wy, radius: 0.72 });
+  ctx.grassDarkSpots.push({ x: wx, y: wy, radius: 1.5, strength: 0.32 });
+}
+
+/**
+ * Broken gatehouse watchtower framing the south gate of Level 1's Ruined Keep Courtyard.
+ */
+function addBrokenGateTower(
+  ctx: RuinBuildCtx,
+  wx: number,
+  wy: number,
+  rotY: number,
+  side: -1 | 1,
+  rand: () => number,
+): void {
+  const towerW = 2.75;
+  const towerH = 4.6 + rand() * 0.85;
+
+  // 1. Broad beveled stone footing.
+  const footGeo = createTaperedBoxGeometry(towerW + 0.55, towerW + 0.55, towerW + 0.2, towerW + 0.2, 0.65);
+  addSeatedMesh(ctx, footGeo, ctx.stoneDarkMat, wx, wy, 0.325, rotY, 0, 0, 1, 1, 1, {
+    baseDarkness: 0.50,
+  });
+
+  // 2. Main tapered watchtower body.
+  const bodyGeo = createTaperedBoxGeometry(towerW, towerW, towerW * 0.88, towerW * 0.88, towerH, 0, 0.08);
+  addSeatedMesh(ctx, bodyGeo, ctx.stoneWallMat, wx, wy, 0.45 + towerH * 0.5, rotY, 0, 0, 1, 1, 1, {
+    baseDarkness: 0.42,
+  });
+
+  // 3. Projecting buttress on outer & south-facing faces.
+  addWallButtress(ctx, wx, wy, rotY, -1, towerW * 0.82, towerH * 0.86);
+  addWallButtress(ctx, wx, wy, rotY + side * Math.PI * 0.5, -1, towerW * 0.82, towerH * 0.82);
+
+  // 4. Recessed dark arrow slit facing south down the Sunken Causeway.
+  const slitGeo = createTaperedBoxGeometry(0.28, 0.28, 0.24, 0.24, 1.25);
+  addSeatedMesh(ctx, slitGeo, ctx.stoneDarkMat, wx, wy - towerW * 0.46, 2.7, rotY, 0, 0, 1, 1, 1, {
+    baseDarkness: 0.2,
+    uniformShade: 0.42,
+  });
+
+  // 5. Broken crenellated parapet crown (3 staggered corner merlons, leaving one corner collapsed).
+  const cornerOff = towerW * 0.34;
+  const corners: Array<[number, number, number]> = [
+    [-cornerOff, -cornerOff, 0.82],
+    [cornerOff, -cornerOff, 0.65],
+    [side * cornerOff, cornerOff, 0.92],
+  ];
+  for (let c = 0; c < corners.length; c++) {
+    const [cx, cy, mh] = corners[c];
+    const mGeo = createTaperedBoxGeometry(0.76, 0.76, 0.68, 0.68, mh, (rand() - 0.5) * 0.06, 0.05);
+    addSeatedMesh(
+      ctx,
+      mGeo,
+      c % 2 === 0 ? ctx.stoneTrimMat : ctx.stoneWallMat,
+      wx + cx,
+      wy + cy,
+      0.45 + towerH + mh * 0.44,
+      rotY + (rand() - 0.5) * 0.1,
+      (rand() - 0.5) * 0.1,
+      (rand() - 0.5) * 0.1,
+      1,
+      1,
+      1,
+      { baseDarkness: 0.24 },
+    );
+  }
+  addOffsetAshlarTop(ctx, wx, wy, 1, 0, rotY, towerW * 0.78, towerW * 0.72, 0.45 + towerH, 4, rand);
+  addRubblePile(ctx, wx + side * 1.4, wy - 1.3, 6, 1.35, rand);
+
+  ctx.colliders.push({ x: wx, y: wy, radius: 1.72 });
+  ctx.grassExclusions.push({ x: wx, y: wy, radius: 2.15 });
+  ctx.grassDarkSpots.push({ x: wx, y: wy, radius: 3.4, strength: 0.48 });
+}
+
+/**
+ * Dramatic angled fallen stone/iron greatsword planted along Level 5's The Ascent.
+ */
+function addFallenBlade(
+  ctx: RuinBuildCtx,
+  wx: number,
+  wy: number,
+  rotY: number,
+  tiltX: number,
+  tiltZ: number,
+  scale: number,
+  rand: () => number,
+): void {
+  const bladeH = 2.65 * scale;
+  // Wide flat tapered blade plunging into the stone verge.
+  const bladeGeo = createTaperedBoxGeometry(0.38 * scale, 0.09 * scale, 0.22 * scale, 0.07 * scale, bladeH, 0, 0.02);
+  addSeatedMesh(ctx, bladeGeo, ctx.stoneDarkMat, wx, wy, bladeH * 0.46, rotY, tiltX, tiltZ, 1, 1, 1, {
+    baseDarkness: 0.46,
+    aoSpace: 'world',
+  });
+  // Flared crossguard near the upper third of the tilted sword.
+  const guardLocalY = bladeH * 0.88;
+  const gOffX = Math.sin(tiltZ) * -guardLocalY;
+  const gOffZ = Math.sin(tiltX) * guardLocalY;
+  const gx = wx + Math.cos(rotY) * gOffX + Math.sin(rotY) * gOffZ;
+  const gy = wy + Math.sin(rotY) * gOffX - Math.cos(rotY) * gOffZ;
+  const guardGeo = createTaperedBoxGeometry(0.96 * scale, 0.16 * scale, 0.84 * scale, 0.14 * scale, 0.16 * scale);
+  addSeatedMesh(ctx, guardGeo, ctx.stoneTrimMat, gx, gy, guardLocalY * Math.cos(tiltX) * Math.cos(tiltZ) + 0.06, rotY, tiltX, tiltZ, 1, 1, 1, {
+    baseDarkness: 0.22,
+    aoSpace: 'world',
+  });
+  // Hilt grip + pommel above guard.
+  const hiltGeo = createTaperedBoxGeometry(0.11 * scale, 0.11 * scale, 0.15 * scale, 0.15 * scale, 0.62 * scale);
+  addSeatedMesh(
+    ctx,
+    hiltGeo,
+    ctx.timberMat,
+    gx,
+    gy,
+    (guardLocalY + 0.34 * scale) * Math.cos(tiltX) * Math.cos(tiltZ) + 0.06,
+    rotY,
+    tiltX,
+    tiltZ,
+    1,
+    1,
+    1,
+    { baseDarkness: 0.26, aoSpace: 'world' },
+  );
+  // Small collar of shattered stone at the blade's impact base.
+  addRubblePile(ctx, wx, wy, 3, 0.55, rand, false);
+  ctx.colliders.push({ x: wx, y: wy, radius: 0.42 * scale });
+}
+
+/**
+ * Towering perimeter stone obelisk ringing Level 5's Sun-Dial Sanctum.
+ */
+function addStoneObelisk(
+  ctx: RuinBuildCtx,
+  wx: number,
+  wy: number,
+  rotY: number,
+  height: number,
+): void {
+  // Two-tier stepped plinth.
+  const p1Geo = createTaperedBoxGeometry(2.15, 2.15, 1.98, 1.98, 0.42);
+  addSeatedMesh(ctx, p1Geo, ctx.stoneDarkMat, wx, wy, 0.21, rotY, 0, 0, 1, 1, 1, {
+    baseDarkness: 0.48,
+  });
+  const p2Geo = createTaperedBoxGeometry(1.72, 1.72, 1.56, 1.56, 0.34);
+  addSeatedMesh(ctx, p2Geo, ctx.stoneWallMat, wx, wy, 0.40 + 0.17, rotY, 0, 0, 1, 1, 1, {
+    baseDarkness: 0.32,
+  });
+  // Tall tapered 4-sided obelisk shaft.
+  const shaftGeo = createTaperedBoxGeometry(1.26, 1.26, 0.72, 0.72, height, 0, 0.06);
+  addSeatedMesh(ctx, shaftGeo, ctx.stoneTrimMat, wx, wy, 0.72 + height * 0.5, rotY, 0, 0, 1, 1, 1, {
+    baseDarkness: 0.36,
+  });
+  // Sharp pyramidion crown.
+  const capH = 0.88;
+  const capGeo = createTaperedBoxGeometry(0.74, 0.74, 0.08, 0.08, capH);
+  addSeatedMesh(ctx, capGeo, ctx.stoneTrimMat, wx, wy, 0.72 + height + capH * 0.48, rotY, 0, 0, 1, 1, 1, {
+    baseDarkness: 0.14,
+  });
+  ctx.colliders.push({ x: wx, y: wy, radius: 1.12 });
+  ctx.grassExclusions.push({ x: wx, y: wy, radius: 1.45 });
+  ctx.grassDarkSpots.push({ x: wx, y: wy, radius: 2.6, strength: 0.40 });
+}
+
+/**
+ * Construct the biome-specific Boss Run-Up (28–32 units) and Bespoke Boss Arena for
+ * Levels 1–5. Every piece routes through `addSeatedMesh` into the exact same 5-material
+ * merge buckets so total static ruin draw calls remain <= 5 across the entire world.
+ */
+function buildBossRunUpAndArena(
+  ctx: RuinBuildCtx,
+  arena: BossArena,
+  runUp: BossRunUp,
+  dungeonEntrance: DungeonEntrance | null,
+  rand: () => number,
+): void {
+  const cx = arena.x;
+  const cz = arena.z;
+  const r = arena.radius;
+
+  if (runUp.style === 'sunken_causeway') {
+    // --- LEVEL 1: SUNKEN CAUSEWAY (28u) -> RUINED KEEP COURTYARD (r=17) ---
+    const spanLen = Math.max(8, runUp.endZ - runUp.startZ);
+    const slabStep = 3.5;
+    const slabCount = Math.max(4, Math.round(spanLen / slabStep));
+    const dz = spanLen / slabCount;
+
+    for (let i = 0; i < slabCount; i++) {
+      const sz = runUp.startZ + (i + 0.5) * dz;
+      const sx = runUp.startX + (runUp.endX - runUp.startX) * ((i + 0.5) / slabCount);
+      addFlushSlab(
+        ctx,
+        sx,
+        sz,
+        5.5 + (rand() - 0.5) * 0.3,
+        dz - 0.14,
+        0,
+        i % 2 === 0 ? ctx.stoneWallMat : ctx.stoneDarkMat,
+        0.04,
+      );
+      // Low weathered parapet curbs flanking the causeway (skip last slab before gate towers).
+      if (i < slabCount - 1) {
+        for (let side = -1; side <= 1; side += 2) {
+          if (rand() < 0.18) continue; // broken gap in curb
+          const curbX = sx + side * 3.15;
+          const curbH = 0.46 + rand() * 0.24;
+          const curbGeo = createTaperedBoxGeometry(0.56, dz - 0.22, 0.46, dz - 0.28, curbH, 0, 0.04);
+          addSeatedMesh(
+            ctx,
+            curbGeo,
+            i % 2 === 0 ? ctx.stoneDarkMat : ctx.stoneWallMat,
+            curbX,
+            sz,
+            curbH * 0.5,
+            0,
+            0,
+            (rand() - 0.5) * 0.06,
+            1,
+            1,
+            1,
+            { baseDarkness: 0.44 },
+          );
+          ctx.colliders.push({ x: curbX, y: sz, radius: 0.45 });
+        }
+      }
+    }
+
+    // 4 paired dim waystones lining the Sunken Causeway.
+    for (let w = 0; w < 4; w++) {
+      const wz = runUp.startZ + spanLen * (0.14 + w * 0.22);
+      for (let side = -1; side <= 1; side += 2) {
+        addWaystone(ctx, cx + side * 3.85, wz, side < 0 ? Math.PI * 0.5 : -Math.PI * 0.5, rand);
+      }
+    }
+
+    // Twin broken gatehouse watchtowers framing the courtyard south gate.
+    const gateZ = runUp.endZ + 0.5;
+    addBrokenGateTower(ctx, cx - 5.2, gateZ, 0, -1, rand);
+    addBrokenGateTower(ctx, cx + 5.2, gateZ, 0, 1, rand);
+
+    // Ruined Keep Courtyard: 10-segment high-relief jagged battlement ring (r = 17.6),
+    // keeping South Gate (-PI/2) and North Portal Breach (+PI/2) cleanly open.
+    const wallR = r + 0.65;
+    const sides = 10;
+    for (let k = 0; k < sides; k++) {
+      const a0 = -Math.PI * 0.5 + ((k + 0.5) / sides) * Math.PI * 2;
+      const a1 = -Math.PI * 0.5 + ((k + 1.5) / sides) * Math.PI * 2;
+      const midA = (a0 + a1) * 0.5;
+      // Leave South Gate (k = sides-1 / wrapped around -PI/2) and North Breach (around +PI/2) open.
+      const dSouth = Math.abs(Math.atan2(Math.sin(midA + Math.PI * 0.5), Math.cos(midA + Math.PI * 0.5)));
+      const dNorth = Math.abs(Math.atan2(Math.sin(midA - Math.PI * 0.5), Math.cos(midA - Math.PI * 0.5)));
+      if (dSouth < 0.36 || dNorth < 0.36) continue;
+
+      const ax = cx + Math.cos(a0) * wallR;
+      const az = cz + Math.sin(a0) * wallR;
+      const bx = cx + Math.cos(a1) * wallR;
+      const bz = cz + Math.sin(a1) * wallR;
+      addRuinedWallRun(ctx, ax, az, bx, bz, 1.15, 2.8, 4.3, true, rand, {
+        buttresses: true,
+        buttressSide: 1,
+        capStartBroken: dSouth < 0.95 || dNorth < 0.95,
+        capEndBroken: dSouth < 0.95 || dNorth < 0.95,
+      });
+    }
+
+    // 4 weathered corner fluted pillars + spilled corner rubble inside the keep courtyard.
+    for (let c = 0; c < 4; c++) {
+      const ang = Math.PI * 0.25 + c * Math.PI * 0.5;
+      const px = cx + Math.cos(ang) * (r * 0.72);
+      const pz = cz + Math.sin(ang) * (r * 0.72);
+      addSculptedColumn(
+        ctx,
+        px,
+        pz,
+        0.46,
+        3.4 + rand() * 1.4,
+        ang,
+        c % 2 === 0 ? ctx.stoneTrimMat : ctx.stoneWallMat,
+        false,
+        rand,
+        (rand() - 0.5) * 0.04,
+        (rand() - 0.5) * 0.04,
+      );
+      ctx.colliders.push({ x: px, y: pz, radius: 0.62 });
+      ctx.grassExclusions.push({ x: px, y: pz, radius: 0.95 });
+      // Spilled rubble tucked near the outer keep corner behind the pillar.
+      addRubblePile(ctx, cx + Math.cos(ang) * (r - 1.6), cz + Math.sin(ang) * (r - 1.6), 7, 1.8, rand);
+    }
+
+    // Flanking broken rubble outside the collapsed north breach (keeps portal clear).
+    addRubblePile(ctx, cx - 5.4, cz + r - 0.8, 6, 1.5, rand);
+    addRubblePile(ctx, cx + 5.4, cz + r - 0.8, 6, 1.5, rand);
+    return;
+  }
+
+  if (runUp.style === 'deadwood_tunnel') {
+    // --- LEVEL 2: DEADWOOD TUNNEL (28u) -> BLIGHT AMPHITHEATER (r=17.5) ---
+    // (Dense inward-leaning gnarled blight trees & 10 amphitheater trunks are placed by ForestLayer.)
+    const spanLen = Math.max(8, runUp.endZ - runUp.startZ);
+
+    // 3 broken abbey wall stubs alternating along the outer Deadwood Tunnel shoulders.
+    const stubs: Array<{ side: -1 | 1; frac: number; len: number }> = [
+      { side: -1, frac: 0.22, len: 4.6 },
+      { side: 1, frac: 0.54, len: 5.0 },
+      { side: -1, frac: 0.80, len: 4.2 },
+    ];
+    for (let s = 0; s < stubs.length; s++) {
+      const st = stubs[s];
+      const sz = runUp.startZ + spanLen * st.frac;
+      const sx = cx + st.side * 5.6;
+      addRuinedWallRun(ctx, sx, sz - st.len * 0.5, sx, sz + st.len * 0.5, 0.92, 1.45, 2.65, false, rand, {
+        buttresses: true,
+        buttressSide: st.side,
+        capStartBroken: true,
+        capEndBroken: true,
+      });
+      addRubblePile(ctx, sx - st.side * 0.9, sz, 4, 1.2, rand);
+    }
+    // Fallen grooved abbey column drums near the tunnel mouth into the amphitheater.
+    addFallenFlutedDrums(ctx, cx - 5.2, runUp.endZ - 1.6, 0.36, 2.2, 0.45, ctx.stoneDarkMat, rand);
+    addFallenFlutedDrums(ctx, cx + 5.3, runUp.endZ - 2.4, 0.34, 1.9, -0.52, ctx.stoneWallMat, rand);
+
+    // Blight Amphitheater: low broken abbey foundation walls + outer stone/root mounds
+    // around r = 18.2 (wide open south entrance & north breach, clean ash-meadow center).
+    const ringR = r + 0.85;
+    const arcs = 8;
+    for (let k = 0; k < arcs; k++) {
+      const a0 = -Math.PI * 0.5 + ((k + 0.5) / arcs) * Math.PI * 2;
+      const a1 = -Math.PI * 0.5 + ((k + 1.5) / arcs) * Math.PI * 2;
+      const midA = (a0 + a1) * 0.5;
+      const dSouth = Math.abs(Math.atan2(Math.sin(midA + Math.PI * 0.5), Math.cos(midA + Math.PI * 0.5)));
+      const dNorth = Math.abs(Math.atan2(Math.sin(midA - Math.PI * 0.5), Math.cos(midA - Math.PI * 0.5)));
+      if (dSouth < 0.42 || dNorth < 0.42) continue;
+
+      // Shorten each arc slightly to create organic broken foundation gaps between trees.
+      const trimA0 = a0 + 0.08;
+      const trimA1 = a1 - 0.08;
+      addRuinedWallRun(
+        ctx,
+        cx + Math.cos(trimA0) * ringR,
+        cz + Math.sin(trimA0) * ringR,
+        cx + Math.cos(trimA1) * ringR,
+        cz + Math.sin(trimA1) * ringR,
+        0.95,
+        0.95,
+        2.0,
+        false,
+        rand,
+        {
+          buttresses: true,
+          buttressSide: 1,
+          capStartBroken: true,
+          capEndBroken: true,
+        },
+      );
+      addRubblePile(ctx, cx + Math.cos(midA) * (r - 0.4), cz + Math.sin(midA) * (r - 0.4), 5, 1.5, rand);
+    }
+    return;
+  }
+
+  if (runUp.style === 'lantern_walk') {
+    // --- LEVEL 3: LANTERN WALK (28u) -> GREAT TREE CLEARING (r=17.5) ---
+    // 6 weathered stone waystones lining the wheatfield cut (west-middle offset north of Buried Shrine spur).
+    const waystonePairs: Array<[number, number, number]> = [
+      [-3.45, -39.5, Math.PI * 0.5],
+      [3.45, -39.5, -Math.PI * 0.5],
+      [-3.55, -28.8, Math.PI * 0.5],
+      [3.45, -31.5, -Math.PI * 0.5],
+      [-3.45, -22.8, Math.PI * 0.5],
+      [3.45, -22.8, -Math.PI * 0.5],
+    ];
+    for (let i = 0; i < waystonePairs.length; i++) {
+      const [wx, wz, rotY] = waystonePairs[i];
+      addWaystone(ctx, wx, wz, rotY, rand);
+    }
+
+    // 2 toppled fluted shrine pillars half-buried beside the Lantern Walk.
+    addFallenFlutedDrums(ctx, -5.5, -36.5, 0.36, 2.3, 0.35, ctx.stoneWallMat, rand);
+    addFallenFlutedDrums(ctx, 5.6, -26.2, 0.38, 2.5, -0.48, ctx.stoneTrimMat, rand);
+
+    // North edge of Great Tree Clearing behind The Ronin: low weathered shrine stone steps
+    // leading to the Sun Seal Portal at (0, 12.6) and Great Sunset Tree at (0, 16.0).
+    addFlushSlab(ctx, cx, cz + 11.4, 9.6, 2.5, 0, ctx.stoneWallMat, 0.08);
+    addFlushSlab(ctx, cx, cz + 13.4, 8.2, 2.4, 0, ctx.stoneTrimMat, 0.11);
+
+    // Twin broken torii-like stone lintel pillars framing the north edge behind The Ronin.
+    for (let side = -1; side <= 1; side += 2) {
+      const px = cx + side * 4.65;
+      const pz = cz + 13.8;
+      const pillarH = side < 0 ? 4.5 : 4.25;
+      addSculptedColumn(
+        ctx,
+        px,
+        pz,
+        0.44,
+        pillarH,
+        0,
+        ctx.stoneWallMat,
+        true,
+        rand,
+      );
+      // Cantilevered broken stone crossbeam lintel stub overhanging inward toward the center.
+      const stubLen = side < 0 ? 2.55 : 2.15;
+      const lintelX = px - side * (stubLen * 0.42);
+      const lintelY = 0.72 + pillarH + 0.42;
+      const lintelGeo = createTaperedBoxGeometry(stubLen, 0.82, stubLen * 0.94, 0.74, 0.52, -side * 0.08, 0.05);
+      addSeatedMesh(ctx, lintelGeo, ctx.stoneTrimMat, lintelX, pz, lintelY, 0, 0, side * 0.05, 1, 1, 1, {
+        baseDarkness: 0.22,
+      });
+      // Upper overhanging stone cap beam.
+      const capLen = stubLen * 1.12;
+      const capGeo = createTaperedBoxGeometry(capLen, 0.96, capLen * 1.05, 1.02, 0.28, -side * 0.06, 0.04);
+      addSeatedMesh(ctx, capGeo, ctx.stoneDarkMat, lintelX + side * 0.15, pz, lintelY + 0.38, 0, 0, side * 0.04, 1, 1, 1, {
+        baseDarkness: 0.18,
+      });
+      ctx.colliders.push({ x: px, y: pz, radius: 0.68 });
+      ctx.grassExclusions.push({ x: px, y: pz, radius: 1.05 });
+    }
+    return;
+  }
+
+  if (runUp.style === 'viaduct_promenade') {
+    // --- LEVEL 4: VIADUCT PROMENADE (30u) -> OCTAGONAL LIMESTONE TEMPLE TERRACE (r=17.5) ---
+    const spanLen = Math.max(10, runUp.endZ - runUp.startZ);
+    const slabCount = Math.max(5, Math.round(spanLen / 4.0));
+    const dz = spanLen / slabCount;
+
+    for (let i = 0; i < slabCount; i++) {
+      const sz = runUp.startZ + (i + 0.5) * dz;
+      // Elevated flush limestone promenade deck + raised outer coping strips.
+      addFlushSlab(ctx, cx, sz, 7.2, dz - 0.12, 0, i % 2 === 0 ? ctx.stoneTrimMat : ctx.stoneWallMat, 0.08);
+      for (let side = -1; side <= 1; side += 2) {
+        addFlushSlab(ctx, cx + side * 3.68, sz, 0.55, dz - 0.1, 0, ctx.stoneDarkMat, 0.115);
+      }
+    }
+
+    // Twin rows of tall 12-flute columns alternating intact capitals & snapped jagged shafts,
+    // with fallen grooved drums resting on the outer shoulders.
+    const colPairs = 6;
+    for (let i = 0; i < colPairs; i++) {
+      const czCol = runUp.startZ + spanLen * ((i + 0.45) / colPairs);
+      for (let side = -1; side <= 1; side += 2) {
+        const intact = (i + (side > 0 ? 1 : 0)) % 2 === 0;
+        const colH = intact ? 4.85 : 2.35 + rand() * 1.45;
+        const colX = cx + side * 4.55;
+        addSculptedColumn(
+          ctx,
+          colX,
+          czCol,
+          0.44,
+          colH,
+          side * 0.2,
+          intact ? ctx.stoneTrimMat : ctx.stoneWallMat,
+          intact,
+          rand,
+          intact ? 0 : (rand() - 0.5) * 0.05,
+          intact ? 0 : (rand() - 0.5) * 0.05,
+        );
+        ctx.colliders.push({ x: colX, y: czCol, radius: 0.58 });
+        if (!intact) {
+          addFallenFlutedDrums(
+            ctx,
+            cx + side * 7.05,
+            czCol + (rand() - 0.5) * 1.4,
+            0.39,
+            2.1 + rand() * 0.9,
+            rand() * Math.PI,
+            ctx.stoneWallMat,
+            rand,
+          );
+        }
+      }
+    }
+
+    // Octagonal Limestone Temple Terrace: flush floor inlay (center hub + 8 radial ribs + 8 outer border beams).
+    const octRadius = r - 0.5;
+    // Central octagonal medallion (4 rotated slabs staggered by 4mm so overlapping tops never z-fight).
+    for (let m = 0; m < 4; m++) {
+      addFlushSlab(ctx, cx, cz, 7.6, 3.2, (m * Math.PI) / 4, ctx.stoneTrimMat, 0.08 + m * 0.004);
+    }
+    addFlushSlab(ctx, cx, cz, 4.4, 4.4, Math.PI * 0.25, ctx.stoneDarkMat, 0.105);
+
+    for (let k = 0; k < 8; k++) {
+      const faceAngle = -Math.PI * 0.5 + (k * Math.PI) / 4;
+      const v0Angle = faceAngle - Math.PI / 8;
+      const v1Angle = faceAngle + Math.PI / 8;
+      const vx0 = cx + Math.cos(v0Angle) * octRadius;
+      const vz0 = cz + Math.sin(v0Angle) * octRadius;
+      const vx1 = cx + Math.cos(v1Angle) * octRadius;
+      const vz1 = cz + Math.sin(v1Angle) * octRadius;
+      const mx = (vx0 + vx1) * 0.5;
+      const mz = (vz0 + vz1) * 0.5;
+      const edgeLen = Math.hypot(vx1 - vx0, vz1 - vz0);
+      const tangentRotY = Math.atan2(vz1 - vz0, vx1 - vx0);
+
+      // Flush octagonal perimeter border slab (stagger alternating sides by 4mm at mitered corners).
+      addFlushSlab(ctx, mx, mz, edgeLen + 0.6, 2.3, tangentRotY, ctx.stoneTrimMat, 0.08 + (k % 2) * 0.004);
+      // Radial inlay rib from center hub to octagon vertex.
+      const ribMidR = octRadius * 0.58;
+      addFlushSlab(
+        ctx,
+        cx + Math.cos(v0Angle) * ribMidR,
+        cz + Math.sin(v0Angle) * ribMidR,
+        octRadius * 0.72,
+        1.15,
+        v0Angle,
+        ctx.stoneWallMat,
+        0.092,
+      );
+
+      // 8 perimeter buttressed broken viaduct arches!
+      // Face 0 (-PI/2 South Entrance) & Face 4 (+PI/2 North Portal Breach) are wide open walkable grand arches.
+      const isSouthOrNorth = k === 0 || k === 4;
+      const archR = r + 0.6;
+      const ax = cx + Math.cos(faceAngle) * archR;
+      const az = cz + Math.sin(faceAngle) * archR;
+      addGothicArchway(
+        ctx,
+        ax,
+        az,
+        tangentRotY,
+        isSouthOrNorth ? 7.4 : 5.4,
+        isSouthOrNorth ? 4.6 : 4.2,
+        1.2,
+        k === 0 || (!isSouthOrNorth && k % 2 === 1),
+        rand,
+      );
+      // Buttressed corner piers at every octagon vertex tying the viaduct arcade together.
+      const pierR = r + 0.75;
+      const px = cx + Math.cos(v0Angle) * pierR;
+      const pz = cz + Math.sin(v0Angle) * pierR;
+      const pierH = 3.8 + rand() * 1.1;
+      const pierGeo = createTaperedBoxGeometry(1.75, 1.75, 1.52, 1.52, pierH, 0, 0.07);
+      addSeatedMesh(ctx, pierGeo, ctx.stoneWallMat, px, pz, pierH * 0.5, v0Angle, 0, 0, 1, 1, 1, {
+        baseDarkness: 0.42,
+      });
+      addWallButtress(ctx, px, pz, v0Angle + Math.PI * 0.5, 1, 1.45, pierH * 0.84);
+      addOffsetAshlarTop(ctx, px, pz, Math.cos(v0Angle), Math.sin(v0Angle), v0Angle, 1.4, 1.4, pierH, 3, rand);
+      ctx.colliders.push({ x: px, y: pz, radius: 1.1 });
+
+      // Short low broken parapet curb spanning the bottom of non-entrance/non-portal arches
+      // so the arena perimeter feels tangibly enclosed while preserving vista sightlines.
+      if (!isSouthOrNorth) {
+        addRuinedWallRun(
+          ctx,
+          ax - Math.cos(tangentRotY) * 2.5,
+          az - Math.sin(tangentRotY) * 2.5,
+          ax + Math.cos(tangentRotY) * 2.5,
+          az + Math.sin(tangentRotY) * 2.5,
+          0.85,
+          0.95,
+          1.45,
+          false,
+          rand,
+          { buttresses: false, capStartBroken: false, capEndBroken: false },
+        );
+      }
+    }
+    return;
+  }
+
+  if (runUp.style === 'the_ascent') {
+    // --- LEVEL 5: THE ASCENT (32u) -> SUN-DIAL SANCTUM (r=18.0) ---
+    const spanLen = Math.max(12, runUp.endZ - runUp.startZ);
+    const slabCount = Math.max(7, Math.round(spanLen / 3.6));
+    const dz = spanLen / slabCount;
+
+    for (let i = 0; i < slabCount; i++) {
+      const sz = runUp.startZ + (i + 0.5) * dz;
+      // Segmented rising ivory-stone avenue slabs + dark inset sun-runner centerline.
+      addFlushSlab(ctx, cx, sz, 6.4, dz - 0.14, 0, ctx.stoneTrimMat, 0.08);
+      addFlushSlab(ctx, cx, sz, 1.5, dz - 0.24, 0, ctx.stoneDarkMat, 0.10);
+    }
+
+    // Twin rows of towering fluted columns + angled fallen stone/iron blades along road edges.
+    // Leave a clean opening on the west side near the Chamber of the First Seed dungeon spur.
+    const spurZ = dungeonEntrance ? dungeonEntrance.z - 1.0 : -999;
+    const colPairs = 6;
+    for (let i = 0; i < colPairs; i++) {
+      const czCol = runUp.startZ + spanLen * ((i + 0.42) / colPairs);
+      for (let side = -1; side <= 1; side += 2) {
+        if (side < 0 && Math.abs(czCol - spurZ) < 4.6) continue;
+        const intact = i % 3 !== 1;
+        const colH = intact ? 5.6 : 3.2 + rand() * 1.3;
+        const colX = cx + side * 4.55;
+        addSculptedColumn(
+          ctx,
+          colX,
+          czCol,
+          0.46,
+          colH,
+          0,
+          ctx.stoneTrimMat,
+          intact,
+          rand,
+        );
+        ctx.colliders.push({ x: colX, y: czCol, radius: 0.60 });
+      }
+    }
+
+    // Planted fallen stone/iron blades flanking The Ascent between columns.
+    const bladeCount = 10;
+    for (let b = 0; b < bladeCount; b++) {
+      const side: -1 | 1 = b % 2 === 0 ? -1 : 1;
+      const bz = runUp.startZ + spanLen * (0.08 + (b / (bladeCount - 1)) * 0.84);
+      if (side < 0 && Math.abs(bz - spurZ) < 4.8) continue;
+      const bx = cx + side * (3.75 + (b % 3) * 0.55);
+      addFallenBlade(
+        ctx,
+        bx,
+        bz,
+        (rand() - 0.5) * 0.85 + side * 0.35,
+        (rand() - 0.5) * 0.32,
+        -side * (0.24 + rand() * 0.22),
+        0.95 + rand() * 0.35,
+        rand,
+      );
+    }
+
+    // Sun-Dial Sanctum (r = 18.0): concentric ivory-stone floor rings + 8 radial sun-spoke inlays.
+    // Outer 3.5-unit ring (14.5..18.0) aligns directly with Pale Sovereign Phase 3 Noon Unbound!
+    for (let m = 0; m < 4; m++) {
+      addFlushSlab(ctx, cx, cz, 6.4, 2.8, (m * Math.PI) / 4, ctx.stoneTrimMat, 0.082 + m * 0.004);
+    }
+    addFlushSlab(ctx, cx, cz, 3.2, 3.2, Math.PI * 0.25, ctx.stoneDarkMat, 0.106);
+
+    const addConcentricRing = (
+      ringRadius: number,
+      ringWidth: number,
+      segs: number,
+      mat: THREE.Material,
+      lift: number,
+    ): void => {
+      const segArc = (Math.PI * 2 * ringRadius) / segs;
+      for (let s = 0; s < segs; s++) {
+        const ang = (s / segs) * Math.PI * 2;
+        const rx = cx + Math.cos(ang) * ringRadius;
+        const rz = cz + Math.sin(ang) * ringRadius;
+        // Stagger alternating ring segments by 4mm so overlapping ends never z-fight.
+        addFlushSlab(ctx, rx, rz, segArc + 0.16, ringWidth, ang + Math.PI * 0.5, mat, lift + (s % 2) * 0.004);
+      }
+    };
+
+    addConcentricRing(7.4, 1.05, 16, ctx.stoneWallMat, 0.08);
+    addConcentricRing(11.6, 1.05, 24, ctx.stoneWallMat, 0.08);
+    // Inscribed Phase 3 Noon Unbound constriction border at r = 14.5 (18.0 - 3.5).
+    addConcentricRing(14.5, 1.25, 28, ctx.stoneTrimMat, 0.105);
+    addConcentricRing(17.7, 1.45, 32, ctx.stoneDarkMat, 0.08);
+
+    // 8 radial sun-spoke inlays radiating from center medallion to outer curb.
+    for (let k = 0; k < 8; k++) {
+      const ang = (k * Math.PI) / 4;
+      const spokeMid = 10.4;
+      addFlushSlab(
+        ctx,
+        cx + Math.cos(ang) * spokeMid,
+        cz + Math.sin(ang) * spokeMid,
+        14.6,
+        0.95,
+        ang,
+        k % 2 === 0 ? ctx.stoneTrimMat : ctx.stoneWallMat,
+        0.094,
+      );
+    }
+
+    // 8 tall perimeter stone obelisks (offset PI/8 so South Entrance & North Portal stay wide open).
+    const obeliskR = r + 0.7;
+    for (let k = 0; k < 8; k++) {
+      const ang = -Math.PI * 0.5 + Math.PI / 8 + (k * Math.PI) / 4;
+      const ox = cx + Math.cos(ang) * obeliskR;
+      const oz = cz + Math.sin(ang) * obeliskR;
+      addStoneObelisk(ctx, ox, oz, ang + Math.PI * 0.5, 5.8 + (k % 2) * 0.7);
+    }
+
+    // 6 recessed broken sun-arches bridging between the obelisks (skipping South Entrance & North Portal).
+    const archR = r + 1.05;
+    for (let k = 0; k < 8; k++) {
+      const faceAng = -Math.PI * 0.5 + (k * Math.PI) / 4;
+      if (k === 0 || k === 4) continue; // wide open South Ascent & North focal point
+      const ax = cx + Math.cos(faceAng) * archR;
+      const az = cz + Math.sin(faceAng) * archR;
+      addGothicArchway(ctx, ax, az, faceAng + Math.PI * 0.5, 4.6, 3.9, 1.1, false, rand);
+    }
+  }
+}
+
+/**
  * Construct all Level 1 modular ruins (`keep`, `wreck`, `pillars`) and natural sculpted
  * stones (`riverBoulders`, `bankStones`, `hillOutcrops`, `roadPillars`) with V2.2
  * normal-mapped stone/rock relief, baked crevice vertex-color AO, exact 2D colliders,
@@ -2477,12 +3258,12 @@ export function buildLevel1ProceduralStructures(
   root.name = 'level1_procedural_ruins_and_rocks';
   const seed = world?.config.seed ?? options?.seed ?? 1337;
 
-  // 5 batched ruin & road-pillar materials with vertex-color AO enabled.
-  const stoneWallMat = createPatchedMaterial(0x5e6975, 'stone', 1.2, 0.86, 0.04, true);
-  const stoneDarkMat = createPatchedMaterial(0x36404a, 'stone', 1.25, 0.90, 0.03, true);
-  const stoneTrimMat = createPatchedMaterial(0x8895a3, 'stone', 1.05, 0.78, 0.05, true);
-  const rubbleMat = createPatchedMaterial(0x46515c, 'rock', 1.25, 0.92, 0.03, true);
-  const timberMat = createPatchedMaterial(0x412f22, 'bark', 1.15, 0.92, 0.02, true);
+  // 5 batched ruin & arena materials with vertex-color AO + polygonOffset (-2/-2) to prevent floor z-fighting.
+  const stoneWallMat = createPatchedMaterial(0x5e6975, 'stone', 1.2, 0.86, 0.04, true, true);
+  const stoneDarkMat = createPatchedMaterial(0x36404a, 'stone', 1.25, 0.90, 0.03, true, true);
+  const stoneTrimMat = createPatchedMaterial(0x8895a3, 'stone', 1.05, 0.78, 0.05, true, true);
+  const rubbleMat = createPatchedMaterial(0x46515c, 'rock', 1.25, 0.92, 0.03, true, true);
+  const timberMat = createPatchedMaterial(0x412f22, 'bark', 1.15, 0.92, 0.02, true, true);
 
   // 2 instanced natural-rock materials (InstancedMesh rock geometries carry no vertex color attr).
   const mossRockMat = createPatchedMaterial(0x2f3e38, 'rock', 1.30, 0.88, 0.04, false);
@@ -2553,6 +3334,18 @@ export function buildLevel1ProceduralStructures(
 
     // 3. Trailside broken 12-flute stone columns & half-buried fallen fluted drums.
     buildRoadPillars(ctx, world.roadPillars, rand);
+
+    // 3A. Biome-specific Boss Run-Up (28-32u) & Bespoke Boss Arena (merged into <= 5 draw calls).
+    buildBossRunUpAndArena(ctx, world.bossArena, world.bossRunUp, world.dungeonEntrance, rand);
+  } else if (options?.standaloneBossArena) {
+    // 3A (Level 3 Wheatfield). Lantern Walk waystones + north shrine steps & broken torii lintel.
+    buildBossRunUpAndArena(
+      ctx,
+      options.standaloneBossArena.arena,
+      options.standaloneBossArena.runUp,
+      options.standaloneBossArena.dungeonEntrance ?? options.extraDungeonEntrance ?? null,
+      rand,
+    );
   }
 
   // 3B. Optional standalone outdoor dungeon entrance archway (e.g. Level 3 wheatfield edge).

@@ -341,7 +341,7 @@ export function applyV2SurfacePatch(
 
   const isCharU = { value: isCharacter ? 1.0 : 0.0 };
   const isCanopyU = { value: isTreeCanopy ? 1.0 : 0.0 };
-  const cacheTag = `v22-proxnorm-${mat.type}-${isCharacter ? 'char' : isTreeCanopy ? 'canopy' : 'world'}-${normalKind ?? 'none'}`;
+  const cacheTag = `v22-proxnorm-v2-${mat.type}-${isCharacter ? 'char' : isTreeCanopy ? 'canopy' : 'world'}-${normalKind ?? 'none'}`;
 
   mat.customProgramCacheKey = () => cacheTag;
   mat.onBeforeCompile = (shader) => {
@@ -362,7 +362,17 @@ export function applyV2SurfacePatch(
     shader.vertexShader = shader.vertexShader.replace(
       '#include <common>',
       `#include <common>
-      varying vec3 vV22WorldPos;`,
+      varying vec3 vV22WorldPos;
+      varying vec3 vV22WorldNormal;`,
+    );
+    shader.vertexShader = shader.vertexShader.replace(
+      '#include <beginnormal_vertex>',
+      `#include <beginnormal_vertex>
+      vec3 v22WorldNormLocal = objectNormal;
+      #ifdef USE_INSTANCING
+        v22WorldNormLocal = mat3( instanceMatrix ) * v22WorldNormLocal;
+      #endif
+      vV22WorldNormal = normalize( mat3( modelMatrix ) * v22WorldNormLocal );`,
     );
     shader.vertexShader = shader.vertexShader.replace(
       '#include <begin_vertex>',
@@ -378,6 +388,7 @@ export function applyV2SurfacePatch(
       '#include <common>',
       `#include <common>
       varying vec3 vV22WorldPos;
+      varying vec3 vV22WorldNormal;
       uniform vec3 uPlayerPos;
       uniform vec3 uPlayerViewPos;
       uniform float uPlayerAuraRadius;
@@ -393,18 +404,38 @@ export function applyV2SurfacePatch(
       uniform float uIsTreeCanopy;`,
     );
 
+    // Clamp bright upward-facing floor/dais albedo slightly (<= 0.76) so horizontal limestone
+    // & ivory sun-dial slabs stay steady without high-luminance ASCII cell shuddering.
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <color_fragment>',
+      `#include <color_fragment>
+      if (uIsCharacter < 0.5) {
+        float v22FloorUp = smoothstep(0.75, 0.92, normalize(vV22WorldNormal).y);
+        if (v22FloorUp > 0.001) {
+          float v22MaxC = max(diffuseColor.r, max(diffuseColor.g, diffuseColor.b));
+          if (v22MaxC > 0.76) {
+            float v22Clamped = mix(v22MaxC, 0.76, v22FloorUp);
+            diffuseColor.rgb *= v22Clamped / max(v22MaxC, 0.0001);
+          }
+        }
+      }`,
+    );
+
     // Modulate tangent-space normal-map brick/stone relief near the player via proxReveal
-    // (0.45 far -> 1.35 near) without darkening distant world albedo or screen edges.
+    // (0.45 far -> 1.35 near) while damping upward-facing arena floor/dais normals by ~62%
+    // (`mix(1.0, 0.38, smoothstep(0.75, 0.92, vWorldNormal.y))`) to stop bright floor shuddering.
     shader.fragmentShader = shader.fragmentShader.replace(
       '#include <normal_fragment_maps>',
       `float v22DistToPlayer = length((uPlayerPos + vec3(0.0, 1.0, 0.0)) - vV22WorldPos);
       float v22ProxReveal = exp(-v22DistToPlayer * max(0.01, uProximityDecay));
+      float v22UpNormalMask = smoothstep(0.75, 0.92, normalize(vV22WorldNormal).y);
+      float v22UpNormalDamp = mix(1.0, 0.38, v22UpNormalMask);
       #ifdef USE_NORMALMAP_TANGENTSPACE
         vec3 mapN = texture2D( normalMap, vNormalMapUv ).xyz * 2.0 - 1.0;
         #if defined( USE_PACKED_NORMALMAP )
           mapN = vec3( mapN.xy, sqrt( saturate( 1.0 - dot( mapN.xy, mapN.xy ) ) ) );
         #endif
-        float v22NormalBoost = (uIsCharacter < 0.5) ? mix(0.45, 1.35, v22ProxReveal) : 1.0;
+        float v22NormalBoost = (uIsCharacter < 0.5) ? mix(0.45, 1.35, v22ProxReveal) * v22UpNormalDamp : 1.0;
         mapN.xy *= normalScale * v22NormalBoost;
         normal = normalize( tbn * mapN );
       #else

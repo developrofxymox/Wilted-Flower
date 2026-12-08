@@ -33,6 +33,8 @@ export interface PlacedEntity {
   rotation?: number;
   /** Optional boss encounter config (wired to BOSS_ROSTER[bossId] via BossController). */
   bossId?: string;
+  bossArenaX?: number;
+  bossArenaZ?: number;
   bossArenaRadius?: number;
   bossName?: string;
   bossSubtitle?: string;

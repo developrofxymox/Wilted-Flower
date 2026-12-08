@@ -287,6 +287,8 @@ export class Engine {
   private cachedBossSubKey = '';
   private cachedBossSubPhase = -1;
   private cachedBossSubtitle = '';
+  /** Smooth 0..1 camera breathing pull-back when standing inside a boss arena. */
+  private arenaZoomBlend = 0;
 
   // Off-map Mini-Dungeon chamber transition, clamped lantern lighting, and Lore Echo state.
   private inDungeon = false;
@@ -1758,7 +1760,7 @@ export class Engine {
           valleyBounds.halfLength,
         );
       } else {
-        const worldRadius = this.activeTheme.id === 'act3_wheatfield' ? 36 : WORLD_BOUNDS;
+        const worldRadius = this.activeTheme.id === 'act3_wheatfield' ? 50 : WORLD_BOUNDS;
         const distFromCenter = this.playerPos.length();
         if (distFromCenter > worldRadius) {
           this.playerPos.multiplyScalar(worldRadius / distFromCenter);
@@ -1894,8 +1896,21 @@ export class Engine {
     const boss = liveBoss;
     const bossCtrl = boss?.bossController;
     const bossIsRonin = boss?.assetId === 'the_ronin';
-    const bossInRange =
-      !!boss && Math.hypot(boss.x - this.playerPos.x, boss.y - this.playerPos.y) < BOSS_AGGRO_RANGE;
+    let bossInRange = false;
+    if (boss) {
+      if (bossCtrl) {
+        const distToArena = Math.hypot(
+          this.playerPos.x - bossCtrl.arenaCenterX,
+          this.playerPos.y - bossCtrl.arenaCenterZ,
+        );
+        bossInRange =
+          distToArena <= bossCtrl.arenaRadiusVal + 1.5 ||
+          (bossCtrl.currentState !== 'idle' && distToArena <= bossCtrl.arenaRadiusVal + 8.0);
+      } else {
+        bossInRange =
+          Math.hypot(boss.x - this.playerPos.x, boss.y - this.playerPos.y) < BOSS_AGGRO_RANGE;
+      }
+    }
     const bossVisible = bossIsRonin ? bossInRange && boss.roninPhase !== 0 : bossInRange;
     const bossName = bossCtrl
       ? bossCtrl.def.barTitle
@@ -1981,12 +1996,25 @@ export class Engine {
       this.camFocus.x += (this.playerPos.x - this.camFocus.x) * followDamp;
       this.camFocus.y += (this.playerPos.y - this.camFocus.y) * followDamp;
       this.camFocusY += (playerGroundY - this.camFocusY) * followDamp;
+
+      // Subtle continuous camera breathing pull-back inside boss arenas so the perimeter & volleys frame cleanly.
+      let arenaZoomTarget = 0;
+      if (!this.inDungeon) {
+        const arena = this.levelManager?.getBossArena();
+        if (arena) {
+          const dArena = Math.hypot(this.playerPos.x - arena.x, this.playerPos.y - arena.z);
+          if (dArena <= arena.radius + 1.8) {
+            arenaZoomTarget = 1;
+          }
+        }
+      }
+      this.arenaZoomBlend += (arenaZoomTarget - this.arenaZoomBlend) * (1 - Math.exp(-3.2 * dt));
     }
 
     this.camera.position.set(
       this.camFocus.x,
-      CAMERA_HEIGHT + this.camFocusY,
-      -this.camFocus.y + CAMERA_BACK,
+      CAMERA_HEIGHT + this.arenaZoomBlend * 1.5 + this.camFocusY,
+      -this.camFocus.y + CAMERA_BACK + this.arenaZoomBlend * 2.2,
     );
 
     if (this.cameraLeanEnabled) {
@@ -2689,6 +2717,7 @@ export class Engine {
 
     this.potionCooldown = POTION_COOLDOWN;
     this.potionPulseTimer = POTION_PULSE_DURATION;
+    this.enemies.notifyPlayerFlask();
     this.triggerScreenFlash(0.12);
     this.playPotionChime();
     this.hud.showToast(`Flask used (+${healed} HP)`);
