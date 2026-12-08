@@ -244,11 +244,11 @@ export class EnemyLayer implements IRenderLayer {
       seen.add(enemy.id);
       let entry = this.entries.get(enemy.id);
       if (!entry) {
-        entry = this.createEntry(enemy.id, enemy.assetId);
+        entry = this.createEntry(enemy.id, enemy.assetId, enemy.tintHex, enemy.emissiveHex);
         this.entries.set(enemy.id, entry);
       } else if (entry.assetId !== enemy.assetId) {
         this.disposeEntry(entry);
-        entry = this.createEntry(enemy.id, enemy.assetId);
+        entry = this.createEntry(enemy.id, enemy.assetId, enemy.tintHex, enemy.emissiveHex);
         this.entries.set(enemy.id, entry);
       }
       this.applyEnemy(entry, enemy, ctx);
@@ -304,9 +304,11 @@ export class EnemyLayer implements IRenderLayer {
           : 0.24
         : 0;
 
-    let baseScale = 1.0;
-    if (enemy.assetId === 'blight_stalker') baseScale = 1.7;
-    else if (enemy.assetId === 'castle_warden') baseScale = 1.35;
+    let baseScale = enemy.scaleOverride ?? 1.0;
+    if (enemy.scaleOverride === undefined) {
+      if (enemy.assetId === 'blight_stalker') baseScale = 1.7;
+      else if (enemy.assetId === 'castle_warden') baseScale = 1.35;
+    }
     if (telegraph) {
       // Subtle athletic crouch-coil compression before springing forward.
       const squashY = 1.0 - 0.08 * coilNorm;
@@ -649,7 +651,13 @@ export class EnemyLayer implements IRenderLayer {
     }
   }
 
-  private createEntry(id: string, assetId: string): EnemyModelEntry {    const factory = ENEMY_MODEL_FACTORIES[assetId as EnemyAssetId];
+  private createEntry(
+    id: string,
+    assetId: string,
+    tintHex?: number,
+    emissiveHex?: number,
+  ): EnemyModelEntry {
+    const factory = ENEMY_MODEL_FACTORIES[assetId as EnemyAssetId];
     const model = factory ? factory() : new THREE.Group();
     model.name = id;
     setCastShadow(model, true);
@@ -658,6 +666,8 @@ export class EnemyLayer implements IRenderLayer {
     const normalKind: ProceduralNormalKind =
       assetId === 'blight_sentinel' || assetId === 'castle_warden' ? 'bark' : 'armor';
     const normalScale = normalKind === 'bark' ? 1.55 : 1.05;
+    const tintColor = tintHex !== undefined ? new THREE.Color(tintHex) : null;
+    const emissiveColor = emissiveHex !== undefined ? new THREE.Color(emissiveHex) : null;
 
     const materials: EnemyMaterialRef[] = [];
     model.traverse((node) => {
@@ -670,7 +680,15 @@ export class EnemyLayer implements IRenderLayer {
           ((mat.emissive.r > 0.01 || mat.emissive.g > 0.01 || mat.emissive.b > 0.01) &&
             mat.emissiveIntensity > 0.5);
 
-        if (!isEmissive) {
+        if (isEmissive) {
+          if (emissiveColor) {
+            mat.color.copy(emissiveColor);
+            mat.emissive.copy(emissiveColor);
+          }
+        } else {
+          if (tintColor) {
+            mat.color.lerp(tintColor, 0.52);
+          }
           applyV2SurfacePatch(mat, {
             normalKind: isBlade ? null : normalKind,
             normalScale,

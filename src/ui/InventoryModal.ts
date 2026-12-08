@@ -5,6 +5,7 @@ import type { FogMode, V2RenderConfig, WaterMode } from '../rendering/V2RenderCo
 import { getItem } from '../data/items';
 import type { EquippableItem } from '../data/items';
 import type { CustomPngAsset, CustomPngKind, CustomPngStyle } from '../data/levelTypes';
+import { LEVEL_DEFINITIONS } from '../world/LevelDefinitions';
 
 interface QuestStep {
   label: string;
@@ -468,6 +469,11 @@ export class InventoryModal {
     const tuning = this.services.getTuning();
     const v2 = this.settings.getRenderConfig();
 
+    const builtInLevels = LEVEL_DEFINITIONS.map(
+      (def) =>
+        `<button class="inventory-modal__level ${activeLevel === def.id ? 'is-active' : ''}" data-level="${def.id}">${def.shortLabel} (${def.timeOfDay})</button>`,
+    ).join('');
+
     const customLevels = this.services
       .getCustomLevels()
       .map(
@@ -506,8 +512,7 @@ export class InventoryModal {
 
         <div class="inventory-modal__slot-label">LEVEL</div>
         <div class="inventory-modal__level-row">
-          <button class="inventory-modal__level ${activeLevel === 'act1_harbor' ? 'is-active' : ''}" data-level="act1_harbor">[1] Harbor Village (Night)</button>
-          <button class="inventory-modal__level ${activeLevel === 'act2_wheatfield' ? 'is-active' : ''}" data-level="act2_wheatfield">[2] Sunset Wheatfield (The Ronin)</button>
+          ${builtInLevels}
           ${customLevels}
         </div>
 

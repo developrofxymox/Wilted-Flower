@@ -34,14 +34,21 @@ export interface GrassOptions {
   swayAmp?: number;
   clearingCenter?: { x: number; y: number };
   clearingRadius?: number;
-  /** Level 2 swaps wildflowers to warm cream pollen heads / crimson poppies. */
+  /** Level 3 swaps wildflowers to warm cream pollen heads / crimson poppies. */
   warmWildflowers?: boolean;
+  /** Pinpoint wildflower density multiplier (scales progressively from Level 1 to Level 5). */
+  flowerDensity?: number;
+  /** Pinpoint wildflower scale multiplier (0.75 wilted specks -> 1.30 full sunlit blooms). */
+  flowerScale?: number;
+  /** Primary wildflower tint (wilted silver-grey -> pale blue -> ember-gold -> ivory-white). */
+  flowerTint?: THREE.Color;
   config?: Readonly<V2RenderConfig>;
 }
 
 const MAX_DARK_SPOTS = 24;
 const MAX_EXCLUSIONS = 32;
 const GRASS_RING = 36;
+const MAX_FLOWER_INSTANCES = 1600;
 // 126 x 126 jittered uniform grid = 15,876 quads (~14,817 active at default packing 2.8),
 // each carrying 4-6 evenly spaced straight blades for a dense wall-to-wall carpet.
 const GRASS_GRID_SIDE = 126;
@@ -534,6 +541,9 @@ const FLOWER_VERTEX_SHADER = /* glsl */ `
   uniform float uClearingRadius;
   uniform vec3 uFlowerColor;
   uniform vec3 uFlowerAccentColor;
+  uniform vec3 uFlowerTint;
+  uniform float uFlowerScale;
+  uniform float uFlowerDensity;
   uniform float uPlayerAuraRadius;
 
   varying vec2 vUv;
@@ -609,13 +619,16 @@ const FLOWER_VERTEX_SHADER = /* glsl */ `
     float sway = blobTilt * 0.070 * mix(0.85, uSwayAmp, 0.45);
     float tw = 0.86 + 0.20 * sin(wrapped.x * 3.7 - wrapped.y * 2.9 + uTime * 2.1);
     vec3 baseCol = mix(uFlowerColor, uFlowerAccentColor, aIsAccent);
-    vCol = baseCol * aBright * tw;
+    // Blend story-progression tint & slight dimness on wilted midnight levels.
+    float bloomLift = mix(0.76, 1.06, clamp((uFlowerDensity - 0.30) / 0.95, 0.0, 1.0));
+    vec3 tintedCol = mix(baseCol, uFlowerTint, 1.0 - aIsAccent * 0.65);
+    vCol = tintedCol * aBright * tw * bloomLift;
 
     float distP = length(wrapped - uPlayerPos);
     float pAura = 1.0 - smoothstep(0.45, max(1.3, uPlayerAuraRadius), distP);
     vPlayerAura = pAura * pAura;
 
-    float sc = (1.0 / max(0.6, uGrassFineness)) * visibleScale;
+    float sc = (uFlowerScale / max(0.6, uGrassFineness)) * visibleScale;
     float flowerHeightScale = uHeightScale * uGrassHeightScale;
     vec3 camRight = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
     vec3 camUp    = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
@@ -676,7 +689,13 @@ const FLOWER_FRAGMENT_SHADER = /* glsl */ `
     float shadowLiftCap = min(uLocalShadowLift, 0.08) * vPlayerAura;
     float effectiveShadow = min(1.0, dirShadow + (1.0 - dirShadow) * shadowLiftCap);
     float shadowMult = mix(0.24, 1.0, effectiveShadow);
-    gl_FragColor = vec4(vCol * shadowMult, 1.0);
+    vec3 outCol = vCol * shadowMult;
+    // Clamp peak bloom luminance safely below optical white-bloom firefly threshold.
+    float fLum = dot(outCol, vec3(0.299, 0.587, 0.114));
+    if (fLum > 0.84) {
+      outCol *= 0.84 / max(fLum, 0.0001);
+    }
+    gl_FragColor = vec4(outCol, 1.0);
   }
 `;
 
@@ -836,8 +855,11 @@ export class GrassLayer implements IRenderLayer {
     this.mesh.frustumCulled = false;
     this.object3D.add(this.mesh);
 
-    // 2. Tiny Pinpoint Wildflowers & Dewdrops (o, *, ·) — aspect-matched to 128x64 atlas tile
-    const flowerCount = 1100;
+    // 2. Tiny Pinpoint Wildflowers & Dewdrops (o, *, ·) — fixed Fisher-Yates shuffled pool
+    //    so flowerDensity / flowerScale / flowerTint update smoothly with zero geometry rebuilds.
+    const flowerDensity = options.flowerDensity ?? 1.0;
+    const flowerScale = options.flowerScale ?? 1.0;
+    const flowerCount = MAX_FLOWER_INSTANCES;
     const fQuad = new THREE.PlaneGeometry(0.23, 0.10);
     fQuad.translate(0, 0.16, 0);
     this.flowerGeo = new THREE.InstancedBufferGeometry();
@@ -851,44 +873,53 @@ export class GrassLayer implements IRenderLayer {
     const fBright = new Float32Array(flowerCount);
 
     const warm = options.warmWildflowers === true;
-    const accentChance = warm ? 0.55 : 0.03;
+    const accentChance = warm ? 0.55 : 0.06;
 
     const fGridSide = Math.ceil(Math.sqrt(flowerCount));
     const fCellStep = areaSize / fGridSide;
-    let fPlaced = 0;
-    for (let gyi = 0; gyi < fGridSide && fPlaced < flowerCount; gyi++) {
-      for (let gxi = 0; gxi < fGridSide && fPlaced < flowerCount; gxi++) {
-        const fx = -areaSize * 0.5 + (gxi + 0.18 + rand() * 0.64) * fCellStep;
-        const fy = -areaSize * 0.5 + (gyi + 0.18 + rand() * 0.64) * fCellStep;
+    const fOrder = new Uint32Array(flowerCount);
+    for (let i = 0; i < flowerCount; i++) fOrder[i] = i;
+    for (let i = flowerCount - 1; i > 0; i--) {
+      const j = Math.floor(rand() * (i + 1));
+      const tmp = fOrder[i];
+      fOrder[i] = fOrder[j];
+      fOrder[j] = tmp;
+    }
 
-        fOffsets[fPlaced * 3 + 0] = fx;
-        fOffsets[fPlaced * 3 + 1] = 0.03;
-        fOffsets[fPlaced * 3 + 2] = -fy;
+    for (let idx = 0; idx < flowerCount; idx++) {
+      const cell = fOrder[idx];
+      const gxi = cell % fGridSide;
+      const gyi = Math.floor(cell / fGridSide);
+      const fx = -areaSize * 0.5 + (gxi + 0.18 + rand() * 0.64) * fCellStep;
+      const fy = -areaSize * 0.5 + (gyi + 0.18 + rand() * 0.64) * fCellStep;
 
-        const rt = rand();
-        if (warm) {
-          fGlyph[fPlaced] = rt < 0.36 ? 5.0 : rt < 0.72 ? 6.0 : 7.0;
-        } else {
-          fGlyph[fPlaced] = rt < 0.52 ? 7.0 : rt < 0.84 ? 5.0 : 6.0;
-        }
-        fAccent[fPlaced] = rand() < accentChance ? 1.0 : 0.0;
-        fBright[fPlaced] = 0.86 + rand() * 0.34;
-        fPlaced++;
+      fOffsets[idx * 3 + 0] = fx;
+      fOffsets[idx * 3 + 1] = 0.03;
+      fOffsets[idx * 3 + 2] = -fy;
+
+      const rt = rand();
+      if (warm) {
+        fGlyph[idx] = rt < 0.36 ? 5.0 : rt < 0.72 ? 6.0 : 7.0;
+      } else {
+        fGlyph[idx] = rt < 0.52 ? 7.0 : rt < 0.84 ? 5.0 : 6.0;
       }
+      fAccent[idx] = rand() < accentChance ? 1.0 : 0.0;
+      fBright[idx] = 0.86 + rand() * 0.34;
     }
 
     this.flowerGeo.setAttribute('aOffset', new THREE.InstancedBufferAttribute(fOffsets, 3));
     this.flowerGeo.setAttribute('aGlyph', new THREE.InstancedBufferAttribute(fGlyph, 1));
     this.flowerGeo.setAttribute('aIsAccent', new THREE.InstancedBufferAttribute(fAccent, 1));
     this.flowerGeo.setAttribute('aBright', new THREE.InstancedBufferAttribute(fBright, 1));
-    this.flowerGeo.instanceCount = fPlaced;
+    this.flowerGeo.instanceCount = this.computeFlowerCount(flowerDensity);
 
     const defaultFlowerPrimary = warm
-      ? new THREE.Color('#f2d27c')
+      ? new THREE.Color('#ffcf86')
       : new THREE.Color(cfg.flowerColor);
     const defaultFlowerAccent = warm
       ? new THREE.Color('#c02e2a')
       : new THREE.Color(cfg.flowerAccentColor);
+    const defaultFlowerTint = options.flowerTint?.clone() ?? defaultFlowerPrimary.clone();
 
     const flowerCullUniforms = new Float32Array(MAX_EXCLUSIONS * 4);
     this.flowerMaterial = new THREE.ShaderMaterial({
@@ -920,6 +951,9 @@ export class GrassLayer implements IRenderLayer {
         uClearingRadius: { value: options.clearingRadius ?? 0 },
         uFlowerColor: { value: options.flowerColor?.clone() ?? defaultFlowerPrimary },
         uFlowerAccentColor: { value: options.flowerAccentColor?.clone() ?? defaultFlowerAccent },
+        uFlowerTint: { value: defaultFlowerTint },
+        uFlowerScale: { value: flowerScale },
+        uFlowerDensity: { value: flowerDensity },
         uPlayerAuraRadius: { value: cfg.playerAuraRadius },
         uLocalShadowLift: { value: cfg.localShadowLift },
         uDirShadowMap: { value: this.fallbackShadowTex },
@@ -1077,6 +1111,18 @@ export class GrassLayer implements IRenderLayer {
   private computeInstanceCount(packing: number): number {
     const t = THREE.MathUtils.clamp(packing / 3.0, 0.15, 1.0);
     return Math.min(this.maxPlaced, Math.max(1000, Math.floor(this.maxPlaced * t)));
+  }
+
+  private computeFlowerCount(density: number): number {
+    return Math.min(MAX_FLOWER_INSTANCES, Math.max(120, Math.round(1100 * density)));
+  }
+
+  /** Update progressive "Wilted Flower" bloom uniforms with zero geometry rebuilds. */
+  public setFlowerBloom(density: number, scale: number, tint: THREE.Color): void {
+    this.flowerMaterial.uniforms.uFlowerDensity.value = density;
+    this.flowerMaterial.uniforms.uFlowerScale.value = scale;
+    (this.flowerMaterial.uniforms.uFlowerTint.value as THREE.Color).copy(tint);
+    this.flowerGeo.instanceCount = this.computeFlowerCount(density);
   }
 
   public setConfig(config: Readonly<V2RenderConfig>): void {

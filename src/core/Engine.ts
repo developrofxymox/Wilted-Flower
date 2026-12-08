@@ -29,10 +29,17 @@ import { InventoryModal } from '../ui/InventoryModal';
 import type { CustomLevelListItem, ModalServices, PlaytestTuning } from '../ui/InventoryModal';
 import { StartScreen } from '../ui/StartScreen';
 import { DeathScreen } from '../ui/DeathScreen';
+import { VictoryScreen } from '../ui/VictoryScreen';
 import { InventorySystem } from './InventorySystem';
 import { WORLD_BOUNDS, PLAYER_RADIUS } from './world';
 import type { TerrainGrid } from './TerrainGrid';
 import { LevelManager } from './LevelManager';
+import { DUNGEON_CHAMBER } from '../rendering/RuinsAndRocks';
+import {
+  getLevelDefinition,
+  getNextLevelDefinition,
+  type DungeonBoonKind,
+} from '../world/LevelDefinitions';
 import { AssetRegistry } from '../data/AssetRegistry';
 import {
   clonePalette,
@@ -89,6 +96,9 @@ const PARRY_SUCCESS_COOLDOWN = 0.15;
 const PARRY_STAMINA_REFUND = 35;
 const PARRY_FLASH_DURATION = 0.1;
 const BOSS_AGGRO_RANGE = 22;
+const DUNGEON_FADE_HALF_DURATION = 0.15; // 0.15s out + 0.15s in = 0.30s smooth fade-to-black
+const LORE_ECHO_DURATION = 6.5;
+const LORE_ECHO_MAX_DIST = 4.5;
 
 // Tilted 3/4 camera framing: high above and to the south, looking down-north.
 // A ~38 degree elevation (19 up / 24 back) shows front walls, doorways, warm
@@ -147,6 +157,7 @@ export class Engine {
   private readonly inventoryModal: InventoryModal;
   private readonly startScreen: StartScreen;
   private readonly deathScreen: DeathScreen;
+  private readonly victoryScreen: VictoryScreen;
   public readonly stats = new PlayerStats();
   public readonly enemies: EnemyManager;
   private readonly enemyLayer: EnemyLayer;
@@ -160,9 +171,9 @@ export class Engine {
   private readonly hemiLight: THREE.HemisphereLight;
   private readonly lanternLight: THREE.PointLight;
 
-  // Level theme + live palette (Level 1 midnight harbor vs Level 2 sunset field).
-  private activeTheme: LevelTheme = getLevelTheme('act1_harbor');
-  private activePalette: PaletteConfig = clonePalette(getLevelTheme('act1_harbor').palette);
+  // Level theme + live palette (5-level midnight-to-noon boss-rush arc).
+  private activeTheme: LevelTheme = getLevelTheme('act1_hollow');
+  private activePalette: PaletteConfig = clonePalette(getLevelTheme('act1_hollow').palette);
   private readonly sunOffset = new THREE.Vector3(-16, 28, 16);
 
   // Reusable vectors for light-view-space shadow-map texel snapping (zero shadow crawl).
@@ -237,14 +248,36 @@ export class Engine {
   private pendingRoninStart = false;
   private pendingRoninPhase2 = false;
   private roninInteract = false;
-  private roninFightActive = false;
 
-  // Screen state (start screen / death screen) + flask state.
+  // Screen state (start / death / victory) + boss progression + flask state.
   private startScreenActive = true;
   private deathScreenActive = false;
+  private victoryScreenActive = false;
   private deathContext: string | null = null;
+  private levelHadBoss = false;
+  private bossDefeated = false;
+  private portalTransitionPending = false;
+  private lastBossX = 0;
+  private lastBossY = 0;
+  private lastBossName = 'The Boss';
   private potionCooldown = 0;
   private potionPulseTimer = 0;
+
+  // Persistent boss-rush run boons (survive across Levels 1 -> 5; reset on fresh run).
+  private readonly claimedBoons = new Set<DungeonBoonKind>();
+  private foundRoninShrine = false;
+
+  // Off-map Mini-Dungeon chamber transition, clamped lantern lighting, and Lore Echo state.
+  private inDungeon = false;
+  private readonly dungeonReturnPos = new THREE.Vector2(0, 0);
+  private savedOutdoorRenderConfig: V2RenderConfig | null = null;
+  private readonly cryptVoidColorScratch = new THREE.Color('#020305');
+  private dungeonFadePhase: 'none' | 'fade_out' | 'fade_in' = 'none';
+  private dungeonFadeTimer = 0;
+  private dungeonFadeTarget: 'enter' | 'exit' = 'enter';
+  private activeDungeonInteract: 'enter' | 'exit' | 'lore' | 'boon' | null = null;
+  private loreEchoActive = false;
+  private loreEchoTimer = 0;
 
   // Parry state + live aim direction (world space) for projectile deflects.
   private parryCooldown = 0;
@@ -416,6 +449,14 @@ export class Engine {
       onMainMenu: () => this.returnToTitle(),
     });
 
+    this.victoryScreen = new VictoryScreen(container, {
+      onPlayAgain: () => {
+        this.resetRunBoons();
+        this.loadLevel('act1_hollow');
+      },
+      onMainMenu: () => this.returnToTitle(),
+    });
+
     // The sidebar [I] button toggles the gear & quest screen.
     this.hud.setInventoryHandler(() => this.toggleInventory());
 
@@ -552,13 +593,12 @@ export class Engine {
     this.levelManager = levelManager;
   }
 
-  /** Load a level by id (built-in or custom, used by selectors + Start Screen). */
+  /** Load a level by id (any of the 5 built-in acts, legacy aliases, or custom JSON). */
   public loadLevel(id: string): void {
     let data: LevelData;
-    if (id === 'act2_wheatfield') {
-      data = LevelManager.createSunsetWheatfieldLevel();
-    } else if (id === 'act1_harbor') {
-      data = LevelManager.createDefaultVillageLevel();
+    const def = getLevelDefinition(id);
+    if (def) {
+      data = LevelManager.createLevel(def.id);
     } else {
       const custom = this.levelManager?.getCustomLevel(id);
       if (!custom) return;
@@ -567,19 +607,63 @@ export class Engine {
     this.beginLevelLoad(data);
   }
 
-  /** Common reset + level handoff, then leave any menu / death screen. */
+  /** Mark AsciiPostProcess's scene visibility partition dirty (e.g. dungeon toggle). */
+  public invalidatePostProcessCache(): void {
+    this.postProcess.invalidateSceneCache();
+  }
+
+  /** Clear persistent run boons when beginning a brand-new boss-rush run. */
+  public resetRunBoons(): void {
+    this.claimedBoons.clear();
+    this.foundRoninShrine = false;
+    this.applyRunBoonsToStats(false);
+  }
+
+  private applyRunBoonsToStats(grantFlaskDelta: boolean): void {
+    this.stats.setBonusMaxPotions(this.claimedBoons.has('flask') ? 1 : 0, grantFlaskDelta);
+    this.stats.setDashRecoveryMultiplier(this.claimedBoons.has('stamina') ? 1.2 : 1.0);
+  }
+
+  private getRunDamageMultiplier(): number {
+    let mult = 1.0;
+    if (this.claimedBoons.has('damage')) mult += 0.15;
+    if (this.claimedBoons.has('ember')) mult += 0.10;
+    return mult;
+  }
+
+  /** Common reset + level handoff, then leave any menu / death / victory screen. */
   private beginLevelLoad(data: LevelData): void {
     this.pendingRoninStart = false;
     this.pendingRoninPhase2 = false;
     this.roninInteract = false;
-    this.roninFightActive = false;
     this.deathContext = null;
     this.startScreenActive = false;
     this.deathScreenActive = false;
+    this.victoryScreenActive = false;
+    this.bossDefeated = false;
+    this.portalTransitionPending = false;
+    this.inDungeon = false;
+    this.savedOutdoorRenderConfig = null;
+    this.dungeonFadePhase = 'none';
+    this.dungeonFadeTimer = 0;
+    this.activeDungeonInteract = null;
+    this.dismissLoreEcho();
+    this.hud.setFadeAlpha(0);
+    this.lanternLight.intensity = 1.0;
+    this.lanternLight.distance = 5.5;
+    this.applyRunBoonsToStats(false);
     this.startScreen.hide();
     this.deathScreen.hide();
+    this.victoryScreen.hide();
     this.hud.setVisible(true);
     this.levelManager?.loadLevel(data);
+    const boss = this.enemies.getBoss();
+    this.levelHadBoss = !!boss;
+    if (boss) {
+      this.lastBossX = boss.x;
+      this.lastBossY = boss.y;
+      this.lastBossName = this.levelManager?.getActiveDefinition()?.boss.name ?? boss.displayName ?? 'The Boss';
+    }
     this.postProcess.invalidateSceneCache();
     this.closeInventory();
     this.drainGameplayInput();
@@ -593,11 +677,6 @@ export class Engine {
     this.moonLight.intensity = theme.sunIntensity;
     this.hemiLight.intensity = theme.skyFillIntensity;
     Object.assign(this.renderConfig, getLevelV2Defaults(theme.id));
-    if (theme.id === 'act1_harbor') {
-      this.activePalette.groundColor = this.renderConfig.groundColor;
-      this.activePalette.foliageBase = this.renderConfig.grassBaseColor;
-      this.activePalette.foliageTip = this.renderConfig.grassTipColor;
-    }
     this.applyRenderConfig();
     this.syncPalette();
     this.updateKeyLightShadowCamera();
@@ -635,12 +714,6 @@ export class Engine {
   /** Restore the active level's preset palette. */
   public resetPalette(): void {
     this.activePalette = clonePalette(this.activeTheme.palette);
-    if (this.activeTheme.id === 'act1_harbor') {
-      const defaults = getLevelV2Defaults('act1_harbor');
-      this.activePalette.groundColor = defaults.groundColor;
-      this.activePalette.foliageBase = defaults.grassBaseColor;
-      this.activePalette.foliageTip = defaults.grassTipColor;
-    }
     this.syncPalette();
   }
 
@@ -697,9 +770,14 @@ export class Engine {
     this.spawnPoint.set(x, y);
   }
 
-  /** Show a transient toast banner (used by level load + quest beats). */
+  /** Show a transient toast banner (used by combat / boon beats). */
   public showToast(text: string): void {
     this.hud.showToast(text);
+  }
+
+  /** Show the non-blocking 1-line upper-center Arrival Whisper on level entry. */
+  public showArrivalWhisper(text: string): void {
+    this.hud.showArrivalWhisper(text);
   }
 
   /** True while the player's active parry window is open. */
@@ -860,7 +938,6 @@ export class Engine {
     this.pendingRoninStart = false;
     this.pendingRoninPhase2 = false;
     this.roninInteract = false;
-    this.roninFightActive = false;
     if (this.dialogueBox.isOpen) {
       this.dialogueBox.close();
       this.dialogueOpen = false;
@@ -969,7 +1046,7 @@ export class Engine {
       this.player3D.renderPortrait(
         this.renderer,
         elapsed,
-        !this.startScreenActive && !this.deathScreenActive,
+        !this.startScreenActive && !this.deathScreenActive && !this.victoryScreenActive,
       );
       for (let i = 0; i < this.layers.length; i++) {
         this.layers[i].preRender?.(this.renderer);
@@ -978,11 +1055,15 @@ export class Engine {
       this.renderPlayerReflection();
       this.syncGrassDirectionalShadow();
 
-      // Multi-tier Engine V2.2 render pipeline: groundRT, waterBaseRT, worldRT/mask,
-      // charRT/mask, grassRT, half-res atmoRT, quarter-res blooms -> screen.
+      // Multi-tier Engine V2.2 render pipeline: skip outdoor grass, canopy, water, fog & weather
+      // while inside an off-map Mini-Dungeon chamber so zero GPU work is wasted underground.
       const rp = this.postRenderParams;
-      rp.groundObject = this.groundObject;
-      rp.waterObject = this.waterObject;
+      rp.groundObject = this.inDungeon ? null : this.groundObject;
+      rp.waterObject = this.inDungeon ? null : this.waterObject;
+      rp.grassScene = this.inDungeon ? null : this.grassScene;
+      rp.canopyScene = this.inDungeon ? null : this.canopyScene;
+      rp.atmoScene = this.inDungeon ? null : this.atmoScene;
+      rp.weatherScene = this.inDungeon ? null : this.weatherScene;
       rp.characterObjects = this.fillCharacterObjects();
       this.postProcess.render(rp);
     };
@@ -1016,7 +1097,7 @@ export class Engine {
    * Never re-renders static world buildings/trees so reflection draw calls stay minimal.
    */
   private renderPlayerReflection(): void {
-    if (!this.waterObject || !this.waterObject.visible) return;
+    if (this.inDungeon || !this.waterObject || !this.waterObject.visible) return;
 
     this.renderer.getDrawingBufferSize(this.reflectionSize);
     const targetW = Math.max(1, Math.floor(this.reflectionSize.x / 4));
@@ -1147,7 +1228,7 @@ export class Engine {
 
   private update(dt: number, elapsed: number): void {
     const state = this.input.getState();
-    const screenPaused = this.startScreenActive || this.deathScreenActive;
+    const screenPaused = this.startScreenActive || this.deathScreenActive || this.victoryScreenActive;
 
     // Camera zoom (scroll in / out), paused while a modal or screen is open.
     const wheel = this.input.takeWheelDelta();
@@ -1171,11 +1252,17 @@ export class Engine {
       this.camPunchZ = 0;
     }
 
-    if (this.deathScreenActive) {
+    if (this.deathScreenActive || this.victoryScreenActive) {
       // Fully frozen: pause movement, AI, regen and menus while the overlay shows.
       this.drainGameplayInput();
       this.input.consumeHeal();
       this.input.consumeInventory();
+    } else if (this.dungeonFadePhase !== 'none') {
+      // Smooth 0.30s fade-to-black archway teleport into/out of the off-map Mini-Dungeon.
+      this.drainGameplayInput();
+      this.input.consumeHeal();
+      this.input.consumeInventory();
+      this.updateDungeonFade(dt);
     } else if (this.startScreenActive) {
       // Title screen: the world keeps breathing, but gameplay stays frozen.
       if (this.inventoryOpen) {
@@ -1408,7 +1495,7 @@ export class Engine {
     this.weapon.setCombat(combat.reach, combat.arcHalfAngle);
     this.weapon.setTint(combat.weaponTint.r, combat.weaponTint.g, combat.weaponTint.b);
     this.weapon.setWeaponAsset(`weapon_${this.inventory.equippedWeaponId}` as WeaponAssetId);
-    this.enemies.swordDamage = combat.swordDamage;
+    this.enemies.swordDamage = Math.round(combat.swordDamage * this.getRunDamageMultiplier());
 
     // Poll slash / dash / parry into the 140ms single-slot combat input buffer.
     this.pollCombatInputBuffer(dt);
@@ -1496,10 +1583,39 @@ export class Engine {
 
     this.collision.resolve(this.playerPos, PLAYER_RADIUS);
 
-    const worldRadius = this.activeTheme.id === 'act2_wheatfield' ? 36 : WORLD_BOUNDS;
-    const distFromCenter = this.playerPos.length();
-    if (distFromCenter > worldRadius) {
-      this.playerPos.multiplyScalar(worldRadius / distFromCenter);
+    if (this.inDungeon) {
+      const halfW = DUNGEON_CHAMBER.width * 0.5 - 0.85;
+      const halfL = DUNGEON_CHAMBER.length * 0.5 - 0.95;
+      this.playerPos.x = THREE.MathUtils.clamp(
+        this.playerPos.x,
+        DUNGEON_CHAMBER.centerX - halfW,
+        DUNGEON_CHAMBER.centerX + halfW,
+      );
+      this.playerPos.y = THREE.MathUtils.clamp(
+        this.playerPos.y,
+        DUNGEON_CHAMBER.centerZ - halfL,
+        DUNGEON_CHAMBER.centerZ + halfL,
+      );
+    } else {
+      const valleyBounds = this.levelManager?.getValleyBounds();
+      if (valleyBounds) {
+        this.playerPos.x = THREE.MathUtils.clamp(
+          this.playerPos.x,
+          -valleyBounds.halfWidth,
+          valleyBounds.halfWidth,
+        );
+        this.playerPos.y = THREE.MathUtils.clamp(
+          this.playerPos.y,
+          -valleyBounds.halfLength,
+          valleyBounds.halfLength,
+        );
+      } else {
+        const worldRadius = this.activeTheme.id === 'act3_wheatfield' ? 36 : WORLD_BOUNDS;
+        const distFromCenter = this.playerPos.length();
+        if (distFromCenter > worldRadius) {
+          this.playerPos.multiplyScalar(worldRadius / distFromCenter);
+        }
+      }
     }
 
     this.updateFollowCamera(dt, state.moveX, true);
@@ -1540,16 +1656,57 @@ export class Engine {
       this.parryJustSucceeded = false;
     }
 
-    // The Ronin defeat beat (slow-mo + victory toast).
-    if (
-      this.activeTheme.id === 'act2_wheatfield' &&
-      this.roninFightActive &&
-      !this.enemies.hasAliveGroup('boss')
-    ) {
-      this.roninFightActive = false;
-      this.triggerHitstop(0.25);
-      this.hud.showToast('The Ronin lowers his blade.');
+    // Track live boss position for defeat feedback, then detect boss defeat & Sun Seal Portal transition.
+    const liveBoss = this.enemies.getBoss();
+    if (liveBoss) {
+      this.lastBossX = liveBoss.x;
+      this.lastBossY = liveBoss.y;
+    }
+
+    if (this.levelHadBoss && !this.bossDefeated && !this.enemies.hasAliveGroup('boss')) {
+      this.bossDefeated = true;
+      this.triggerHitstop(0.24);
+      this.enemies.spawnShockwave(this.lastBossX, this.lastBossY, 1.0, 0.93, 0.65);
+      this.levelManager?.activatePortal();
+
+      const nextDef = getNextLevelDefinition(this.activeTheme.id);
+      if (this.activeTheme.id === 'act3_wheatfield') {
+        this.hud.showToast('The Ronin lowers his blade — the Sun Seal awakens.');
+      } else if (nextDef) {
+        this.hud.showToast(`${this.lastBossName} falls — step into the Sun Seal to ascend.`);
+      } else {
+        this.hud.showToast(`${this.lastBossName} falls — step into the Sun Seal to claim high noon.`);
+      }
       this.hud.flashInventoryButton();
+    }
+
+    // Step into the awakened Sun Seal Portal to transition 1 -> 2 -> 3 -> 4 -> 5 -> Victory banner.
+    if (
+      this.bossDefeated &&
+      !this.portalTransitionPending &&
+      this.levelManager?.isPlayerInPortal(this.playerPos.x, this.playerPos.y)
+    ) {
+      this.portalTransitionPending = true;
+      this.triggerScreenFlash(0.18);
+      const nextDef = getNextLevelDefinition(this.activeTheme.id);
+      if (nextDef) {
+        this.loadLevel(nextDef.id);
+        return;
+      }
+      this.showVictoryScreen();
+      return;
+    }
+
+    // Auto-dismiss Lore Echo caption after 6.5s or if the player walks > 4.5 units away.
+    if (this.loreEchoActive) {
+      this.loreEchoTimer -= dt;
+      const distFromLore = Math.hypot(
+        this.playerPos.x - DUNGEON_CHAMBER.loreX,
+        this.playerPos.y - DUNGEON_CHAMBER.loreZ,
+      );
+      if (this.loreEchoTimer <= 0 || distFromLore > LORE_ECHO_MAX_DIST || !this.inDungeon) {
+        this.dismissLoreEcho();
+      }
     }
 
     // Register death once, then hand off to the Death Screen.
@@ -1558,21 +1715,20 @@ export class Engine {
       return;
     }
 
-    // Act 1 quest: alley ambush -> survivors -> castle warden -> completed.
-    this.updateQuest();
-
     this.updateInteractPrompt();
-    const boss = this.enemies.getBoss();
+    const boss = liveBoss;
     const bossIsRonin = boss?.assetId === 'the_ronin';
     const bossInRange =
       !!boss && Math.hypot(boss.x - this.playerPos.x, boss.y - this.playerPos.y) < BOSS_AGGRO_RANGE;
     const bossVisible = bossIsRonin ? bossInRange && boss.roninPhase !== 0 : bossInRange;
-    const bossName = bossIsRonin ? 'THE RONIN' : 'CASTLE WARDEN';
+    const bossName = bossIsRonin
+      ? 'THE RONIN'
+      : (boss?.displayName ?? this.levelManager?.getActiveDefinition()?.boss.barTitle ?? 'GUARDIAN');
     const bossSubtitle = bossIsRonin
       ? boss.roninPhase === 2
         ? '— Unsheathed'
         : '— Wandering Blade'
-      : '— Blight Sentinel';
+      : (boss?.displaySubtitle ?? this.levelManager?.getActiveDefinition()?.boss.barSubtitle ?? '');
 
     const hs = this.hudStateScratch;
     hs.health = this.stats.health;
@@ -1790,34 +1946,11 @@ export class Engine {
     if (this.parryCooldown > 0) return false;
     if (!this.stats.spendStamina(PARRY_STAMINA_COST)) return false;
 
-    this.parryActiveTimer = PARRY_WINDOW;
+    this.parryActiveTimer = PARRY_WINDOW + (this.claimedBoons.has('parry') ? 0.035 : 0);
     this.parryCooldown = PARRY_COOLDOWN;
     this.parryJustSucceeded = false;
     this.weapon.parry();
     return true;
-  }
-
-  /** Drive the Act 1 quest stage transitions (alley -> survivors -> castle). */
-  private updateQuest(): void {
-    // The Act 1 quest is harbor-only; Level 2 has no quest stages.
-    if (this.activeTheme.id !== 'act1_harbor') return;
-
-    const stage = this.progression.questStage;
-
-    if (stage === 'alley_ambush') {
-      const reachedClearing = Math.hypot(this.playerPos.x + 28, this.playerPos.y - 10) < 9;
-      if (!this.enemies.hasAliveGroup('alley') || reachedClearing) {
-        this.progression.questStage = 'speak_survivors';
-        this.hud.showToast('The alley is clear — speak with the survivors in the clearing.');
-        this.hud.flashInventoryButton();
-      }
-    } else if (stage === 'assault_castle') {
-      if (!this.enemies.hasAliveGroup('boss')) {
-        this.progression.questStage = 'completed';
-        this.hud.showToast('The Castle Warden falls — the harbor is saved.');
-        this.hud.flashInventoryButton();
-      }
-    }
   }
 
   /** Show a prompt for the nearest interactable within range, then act on E. */
@@ -1826,8 +1959,72 @@ export class Engine {
     if (!lm) {
       this.hud.setInteractPrompt(null);
       this.currentInteract = null;
+      this.activeDungeonInteract = null;
       return;
     }
+
+    const activeDef = lm.getActiveDefinition();
+
+    // Underground Mini-Dungeon interactions (Exit Archway, Lore Echo Waystone, Boon Altar).
+    if (this.inDungeon && activeDef) {
+      this.currentInteract = null;
+      this.roninInteract = false;
+      lm.setInteractableHighlight(null);
+
+      const dExit = Math.hypot(
+        this.playerPos.x - DUNGEON_CHAMBER.exitArchX,
+        this.playerPos.y - (DUNGEON_CHAMBER.exitArchZ + 1.1),
+      );
+      const dLore = Math.hypot(
+        this.playerPos.x - DUNGEON_CHAMBER.loreX,
+        this.playerPos.y - DUNGEON_CHAMBER.loreZ,
+      );
+      const dBoon = Math.hypot(
+        this.playerPos.x - DUNGEON_CHAMBER.boonX,
+        this.playerPos.y - DUNGEON_CHAMBER.boonZ,
+      );
+      const boonClaimed = this.claimedBoons.has(activeDef.dungeon.boon);
+
+      if (dExit <= 2.7) {
+        this.activeDungeonInteract = 'exit';
+        this.hud.setInteractPrompt('[E] Return to Valley');
+        return;
+      }
+      if (!boonClaimed && dBoon <= 2.7) {
+        this.activeDungeonInteract = 'boon';
+        this.hud.setInteractPrompt(
+          `[E] Claim — ${activeDef.dungeon.boonName} (${activeDef.dungeon.boonDescription})`,
+        );
+        return;
+      }
+      if (dLore <= 2.7) {
+        this.activeDungeonInteract = 'lore';
+        this.hud.setInteractPrompt(this.loreEchoActive ? '[E] Dismiss' : '[E] Listen');
+        return;
+      }
+
+      this.activeDungeonInteract = null;
+      this.hud.setInteractPrompt(null);
+      return;
+    }
+
+    // Outdoor Mini-Dungeon entrance archway check.
+    const dungeonEntrance = lm.getDungeonEntrance();
+    if (dungeonEntrance && activeDef) {
+      const backX = Math.sin(dungeonEntrance.rotY);
+      const backY = -Math.cos(dungeonEntrance.rotY);
+      const mouthX = dungeonEntrance.x - backX * 1.1;
+      const mouthY = dungeonEntrance.z - backY * 1.1;
+      if (Math.hypot(this.playerPos.x - mouthX, this.playerPos.y - mouthY) <= 3.1) {
+        this.currentInteract = null;
+        this.roninInteract = false;
+        this.activeDungeonInteract = 'enter';
+        lm.setInteractableHighlight(null);
+        this.hud.setInteractPrompt(`[E] Enter — ${activeDef.dungeon.name}`);
+        return;
+      }
+    }
+    this.activeDungeonInteract = null;
 
     let nearest: PlacedEntity | null = null;
     let bestDist = INTERACT_RANGE;
@@ -1882,12 +2079,48 @@ export class Engine {
   }
 
   private tryInteract(): void {
+    const lm = this.levelManager;
+    const activeDef = lm?.getActiveDefinition() ?? null;
+
+    if (this.activeDungeonInteract === 'enter' && activeDef) {
+      this.beginDungeonFade('enter');
+      return;
+    }
+    if (this.activeDungeonInteract === 'exit') {
+      this.dismissLoreEcho();
+      this.beginDungeonFade('exit');
+      return;
+    }
+    if (this.activeDungeonInteract === 'lore' && activeDef) {
+      if (this.loreEchoActive) {
+        this.dismissLoreEcho();
+      } else {
+        this.loreEchoActive = true;
+        this.loreEchoTimer = LORE_ECHO_DURATION;
+        this.hud.showLoreEcho(`LORE ECHO — ${activeDef.dungeon.name}`, activeDef.dungeon.lore);
+        if (activeDef.id === 'act3_wheatfield') {
+          this.foundRoninShrine = true;
+        }
+      }
+      return;
+    }
+    if (this.activeDungeonInteract === 'boon' && activeDef) {
+      this.dismissLoreEcho();
+      this.claimDungeonBoon(activeDef.dungeon.boon, activeDef.dungeon.boonName, activeDef.dungeon.boonDescription, activeDef.id);
+      return;
+    }
+
+    // Pressing E anywhere else while Lore Echo is open dismisses it immediately.
+    if (this.loreEchoActive) {
+      this.dismissLoreEcho();
+      return;
+    }
+
     if (this.roninInteract) {
       this.openRoninDialogue();
       return;
     }
 
-    const lm = this.levelManager;
     if (!lm || !this.currentInteract) return;
     const e = this.currentInteract;
 
@@ -1912,6 +2145,145 @@ export class Engine {
     }
   }
 
+  private dismissLoreEcho(): void {
+    this.loreEchoActive = false;
+    this.loreEchoTimer = 0;
+    this.hud.hideLoreEcho();
+  }
+
+  private claimDungeonBoon(
+    boon: DungeonBoonKind,
+    boonName: string,
+    boonDescription: string,
+    levelId: string,
+  ): void {
+    if (this.claimedBoons.has(boon)) return;
+    this.claimedBoons.add(boon);
+    if (levelId === 'act3_wheatfield') {
+      this.foundRoninShrine = true;
+    }
+
+    this.applyRunBoonsToStats(boon === 'flask');
+    if (boon === 'ember') {
+      this.stats.health = this.stats.maxHealth;
+      this.stats.stamina = this.stats.maxStamina;
+      this.stats.potions = this.stats.maxPotions;
+    }
+
+    this.levelManager?.setDungeonBoonClaimed(true);
+    this.enemies.spawnShockwave(DUNGEON_CHAMBER.boonX, DUNGEON_CHAMBER.boonZ, 1.0, 0.92, 0.65);
+    this.triggerScreenFlash(0.12);
+    this.playPotionChime();
+    this.hud.showToast(`${boonName} claimed — ${boonDescription}`);
+  }
+
+  private beginDungeonFade(target: 'enter' | 'exit'): void {
+    if (this.dungeonFadePhase !== 'none') return;
+    this.dungeonFadeTarget = target;
+    this.dungeonFadePhase = 'fade_out';
+    this.dungeonFadeTimer = 0;
+    this.hud.setInteractPrompt(null);
+    this.drainGameplayInput();
+  }
+
+  private updateDungeonFade(dt: number): void {
+    this.dungeonFadeTimer += dt;
+    if (this.dungeonFadePhase === 'fade_out') {
+      const alpha = Math.min(1, this.dungeonFadeTimer / DUNGEON_FADE_HALF_DURATION);
+      this.hud.setFadeAlpha(alpha);
+      if (this.dungeonFadeTimer >= DUNGEON_FADE_HALF_DURATION) {
+        if (this.dungeonFadeTarget === 'enter') {
+          this.completeEnterDungeon();
+        } else {
+          this.completeExitDungeon();
+        }
+        this.dungeonFadePhase = 'fade_in';
+        this.dungeonFadeTimer = 0;
+      }
+    } else if (this.dungeonFadePhase === 'fade_in') {
+      const alpha = Math.max(0, 1 - this.dungeonFadeTimer / DUNGEON_FADE_HALF_DURATION);
+      this.hud.setFadeAlpha(alpha);
+      if (this.dungeonFadeTimer >= DUNGEON_FADE_HALF_DURATION) {
+        this.dungeonFadePhase = 'none';
+        this.dungeonFadeTimer = 0;
+        this.hud.setFadeAlpha(0);
+      }
+    }
+  }
+
+  private completeEnterDungeon(): void {
+    const lm = this.levelManager;
+    const def = lm?.getActiveDefinition();
+    const entrance = lm?.getDungeonEntrance();
+    if (!lm || !def || !entrance) return;
+
+    // Save safe return spot directly in front of the outdoor archway threshold.
+    const backX = Math.sin(entrance.rotY);
+    const backY = -Math.cos(entrance.rotY);
+    this.dungeonReturnPos.set(entrance.x - backX * 2.5, entrance.z - backY * 2.5);
+
+    // Snapshot exact live outdoor V2RenderConfig so exiting restores every slider/lighting override cleanly.
+    this.savedOutdoorRenderConfig = { ...this.renderConfig };
+    this.inDungeon = true;
+
+    // Tight claustrophobic lantern reveal + dimmed cold crypt ambient lighting.
+    this.renderConfig.proximityDecay = 0.38;
+    this.renderConfig.fogOpacity = 0.16;
+    this.renderConfig.playerAuraRadius = 2.65;
+    this.renderConfig.playerAuraIntensity = 2.35;
+    this.renderConfig.blackBloomStrength = 0.72;
+    this.renderConfig.whiteBloomStrength = 0.65;
+
+    this.moonLight.intensity = 0.52;
+    this.moonLight.color.set('#748aa8');
+    this.hemiLight.intensity = 0.30;
+    this.hemiLight.color.set('#384a62');
+    this.hemiLight.groundColor.set('#080b10');
+    this.lanternLight.intensity = 2.7;
+    this.lanternLight.distance = 8.5;
+    this.postProcess.setBgColor(this.cryptVoidColorScratch);
+
+    this.applyRenderConfig();
+    syncV2SurfaceLighting(this.moonLight.color, this.hemiLight.color, this.sunOffset);
+    lm.setDungeonMode(true, this.claimedBoons.has(def.dungeon.boon));
+
+    this.knockbackX = 0;
+    this.knockbackY = 0;
+    this.lungeVx = 0;
+    this.lungeVy = 0;
+    this.setPlayerPosition(DUNGEON_CHAMBER.spawnX, DUNGEON_CHAMBER.spawnZ);
+    this.hud.showArrivalWhisper(def.dungeon.name);
+  }
+
+  private completeExitDungeon(): void {
+    const lm = this.levelManager;
+    const def = lm?.getActiveDefinition();
+    this.inDungeon = false;
+    this.dismissLoreEcho();
+
+    if (this.savedOutdoorRenderConfig) {
+      Object.assign(this.renderConfig, this.savedOutdoorRenderConfig);
+      this.savedOutdoorRenderConfig = null;
+    }
+
+    this.moonLight.intensity = this.activeTheme.sunIntensity;
+    this.hemiLight.intensity = this.activeTheme.skyFillIntensity;
+    this.lanternLight.intensity = 1.0;
+    this.lanternLight.distance = 5.5;
+
+    this.applyRenderConfig();
+    this.syncPalette();
+    if (lm) {
+      lm.setDungeonMode(false, def ? this.claimedBoons.has(def.dungeon.boon) : false);
+    }
+
+    this.knockbackX = 0;
+    this.knockbackY = 0;
+    this.lungeVx = 0;
+    this.lungeVy = 0;
+    this.setPlayerPosition(this.dungeonReturnPos.x, this.dungeonReturnPos.y);
+  }
+
   private openNpcDialogue(e: PlacedEntity): void {
     const data = this.progression.getDialogueLines(e.assetId);
     this.dialogueBox.open(data);
@@ -1927,9 +2299,10 @@ export class Engine {
     }
   }
 
-  /** Open The Ronin's pre-fight dialogue; the duel begins when it closes. */
+  /** Open The Ronin's pre-fight dialogue (uses unique Buried Shrine lines when discovered). */
   private openRoninDialogue(): void {
-    const data = this.progression.getDialogueLines('npc_ronin');
+    const key = this.foundRoninShrine ? 'npc_ronin_shrine' : 'npc_ronin';
+    const data = this.progression.getDialogueLines(key);
     this.dialogueBox.open(data);
     this.dialogueOpen = true;
     this.pendingRoninStart = true;
@@ -1950,7 +2323,6 @@ export class Engine {
     if (!ronin) return;
 
     this.enemies.beginRoninFight();
-    this.roninFightActive = true;
 
     // Strong decaying knockback shoves the player ~5.5 units back.
     const dx = this.playerPos.x - ronin.x;
@@ -1986,6 +2358,14 @@ export class Engine {
     this.deathScreen.show(this.deathContext ?? undefined);
   }
 
+  /** Show the Victory / End-of-Demo banner after completing Level 5. */
+  private showVictoryScreen(): void {
+    this.victoryScreenActive = true;
+    this.hud.setVisible(false);
+    this.drainGameplayInput();
+    this.victoryScreen.show();
+  }
+
   /** Retry the current level with full HP, stamina, flasks and fresh enemies. */
   public retryAttempt(): void {
     const data = this.levelManager?.getLevelData();
@@ -1993,11 +2373,20 @@ export class Engine {
     this.beginLevelLoad(data);
   }
 
-  /** Return cleanly to the Title Screen (from Settings or the Death Screen). */
+  /** Return cleanly to the Title Screen (from Settings, Death, or Victory Screen). */
   public returnToTitle(): void {
+    if (this.inDungeon) {
+      this.completeExitDungeon();
+    }
     this.startScreenActive = true;
     this.deathScreenActive = false;
+    this.victoryScreenActive = false;
+    this.dungeonFadePhase = 'none';
+    this.dismissLoreEcho();
+    this.hud.clearArrivalWhisper();
+    this.hud.setFadeAlpha(0);
     this.deathScreen.hide();
+    this.victoryScreen.hide();
     this.closeInventory();
     this.hud.setVisible(false);
     this.drainGameplayInput();
@@ -2216,6 +2605,7 @@ export class Engine {
     this.inventoryModal.dispose();
     this.startScreen.dispose();
     this.deathScreen.dispose();
+    this.victoryScreen.dispose();
     for (const layer of this.layers) {
       layer.dispose();
     }

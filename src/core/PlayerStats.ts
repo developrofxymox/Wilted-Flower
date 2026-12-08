@@ -20,7 +20,30 @@ export class PlayerStats {
 
   /** Flask charges remaining this attempt (consumable health potion). */
   potions = 3;
-  maxPotions = 3;
+  private baseMaxPotions = 3;
+  private bonusMaxPotions = 0;
+  /** Persistent dungeon boon multiplier for dash speed, dash cooldown recovery, & stamina regen. */
+  private dashRecoveryMult = 1.0;
+
+  get maxPotions(): number {
+    return this.baseMaxPotions + this.bonusMaxPotions;
+  }
+
+  /** Apply persistent run boon bonus to max flasks (e.g. +1 from L1 The Drowned Cellar). */
+  setBonusMaxPotions(bonus: number, grantDelta = false): void {
+    const prev = this.bonusMaxPotions;
+    this.bonusMaxPotions = Math.max(0, Math.floor(bonus));
+    if (grantDelta && this.bonusMaxPotions > prev) {
+      this.potions = Math.min(this.maxPotions, this.potions + (this.bonusMaxPotions - prev));
+    } else if (this.potions > this.maxPotions) {
+      this.potions = this.maxPotions;
+    }
+  }
+
+  /** Apply persistent run boon multiplier to dash speed & stamina/dash recovery (L4 Sunken Vault). */
+  setDashRecoveryMultiplier(mult: number): void {
+    this.dashRecoveryMult = Math.max(1.0, mult);
+  }
 
   // Playtest tuning overrides (persisted by the Engine). These sit *beneath*
   // equipment bonuses so the gear screen still reads the real max pools.
@@ -130,14 +153,15 @@ export class PlayerStats {
     return Math.floor(this.corruption / MOVE_SPEED_THRESHOLD) * 0.12;
   }
 
-  /** Dash velocity in world units / second (Blight Dash is ~35% faster). */
+  /** Dash velocity in world units / second (Blight Dash is ~35% faster, scaled by run boon). */
   get dashSpeed(): number {
-    return this.isBlightDash ? DASH_SPEED * BLIGHT_DASH_SPEED_MULTIPLIER : DASH_SPEED;
+    const base = this.isBlightDash ? DASH_SPEED * BLIGHT_DASH_SPEED_MULTIPLIER : DASH_SPEED;
+    return base * this.dashRecoveryMult;
   }
 
   /** 0..1 of the remaining dash cooldown (0 when ready). */
   get dashCooldownFraction(): number {
-    const max = this.isBlightDash ? BLIGHT_DASH_COOLDOWN : DASH_COOLDOWN;
+    const max = (this.isBlightDash ? BLIGHT_DASH_COOLDOWN : DASH_COOLDOWN) / this.dashRecoveryMult;
     return this.dashCooldown > 0 ? this.dashCooldown / max : 0;
   }
 
@@ -194,7 +218,7 @@ export class PlayerStats {
     this.stamina -= DASH_STAMINA_COST;
     this.dashActive = true;
     this.dashTimer = DASH_DURATION;
-    this.dashCooldown = this.isBlightDash ? BLIGHT_DASH_COOLDOWN : DASH_COOLDOWN;
+    this.dashCooldown = (this.isBlightDash ? BLIGHT_DASH_COOLDOWN : DASH_COOLDOWN) / this.dashRecoveryMult;
     return true;
   }
 
@@ -235,7 +259,7 @@ export class PlayerStats {
     if (sprinting && this.stamina > 0) {
       this.stamina = Math.max(0, this.stamina - 28 * dt);
     } else if (!sprinting && !this.dashActive) {
-      this.stamina = Math.min(this.maxStamina, this.stamina + this.staminaRegenPerSec * dt);
+      this.stamina = Math.min(this.maxStamina, this.stamina + this.staminaRegenPerSec * this.dashRecoveryMult * dt);
     }
 
     // The cold river saps warmth; solid ground lets the traveler recover.

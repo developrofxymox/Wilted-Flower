@@ -1,0 +1,746 @@
+import type { PaletteConfig, WeatherMode } from '../core/LevelTheme';
+import type { V2RenderConfig } from '../rendering/V2RenderConfig';
+
+export type LevelId =
+  | 'act1_hollow'
+  | 'act2_orchard'
+  | 'act3_wheatfield'
+  | 'act4_colonnade'
+  | 'act5_citadel';
+
+export type LevelGeneratorKind = 'guided_valley' | 'wheatfield';
+
+export type DungeonBoonKind = 'flask' | 'parry' | 'damage' | 'stamina' | 'ember';
+
+export interface DungeonDefinition {
+  name: string;
+  guard: boolean;
+  boon: DungeonBoonKind;
+  boonName: string;
+  boonDescription: string;
+  lore: string;
+  /** Optional fixed outdoor archway for non-valley levels (e.g. Act 3 wheatfield). */
+  fixedEntrance?: { x: number; z: number; rotY: number };
+}
+
+export interface RuinKitWeights {
+  keep: number;
+  wreck: number;
+  pillars: number;
+  arch: number;
+}
+
+export interface ValleyTerrainRules {
+  /** North-South playable valley length in world units. */
+  length: number;
+  /** East-West playable valley floor width in world units. */
+  width: number;
+  /** Square TerrainGrid world extent (must exceed max(length, width) + margin). */
+  worldSize: number;
+  /** TerrainGrid texture resolution (512 for valleys, 256 for flat wheatfield). */
+  resolution: number;
+  hillMaxHeight: number;
+  hillWavelength: number;
+  maxSlopeDeg: number;
+  /** Steep outer cliff height enclosing the east/west valley shoulders. */
+  cliffHeight: number;
+  hasRiver: boolean;
+  riverMeanderAmp: number;
+  riverBaseWidth: number;
+  riverWidthVar: number;
+  riverDepth: number;
+  pathWidth: number;
+  pathFrayStrength: number;
+  /** Radius of the north boss arena clearing (15..17 on guided valleys). */
+  bossArenaRadius: number;
+  /** Number of mid-path skirmish clearings (2 on L1/L2/L4, 0 on L3/L5). */
+  skirmishCount: number;
+  /** Whether to carve a mid-path spur to a recessed gothic dungeon archway pad. */
+  hasDungeonEntrance: boolean;
+  /** Blight channel (G) intensity multiplier (0 on clean sunlit levels). */
+  blightIntensity: number;
+  /** Level 5 solemn ascending twin-colonnade approach into the sunlit arena. */
+  twinColonnadeApproach?: boolean;
+}
+
+export interface LevelFloraRules {
+  groveDensity: number;
+  minTreeSpacing: number;
+  /** Ratio of gnarled deadwood blight trees vs pine/oak spires (0..1). */
+  blightTreeRatio: number;
+  /** Pinpoint wildflower density multiplier scaling progressively from L1 to L5. */
+  flowerDensity: number;
+  /** Flower bloom quad scale multiplier (0.75 wilted specks -> 1.30 full sunlit blooms). */
+  flowerScale: number;
+  /** Primary flower tint hex progressing from wilted silver-grey to sunlit ivory-white. */
+  flowerTint: string;
+  /** GrassLayer shader stalk height multiplier (`uGrassHeightScale`). */
+  grassHeightScale: number;
+  /** Base blade scale multiplier (`uHeightScale`). */
+  foliageHeightScale: number;
+  /** Wind sway amplitude multiplier (`uSwayAmp`). */
+  foliageSwayAmp: number;
+  /** Level 3 golden pollen / crimson poppy wildflowers. */
+  warmWildflowers: boolean;
+}
+
+export interface LevelBossDefinition {
+  id: string;
+  assetId: 'castle_warden' | 'the_ronin' | 'blight_sentinel';
+  name: string;
+  barTitle: string;
+  barSubtitle: string;
+  maxHp: number;
+  scale: number;
+  /** Optional albedo multiplier tint for placeholder bosses (undefined preserves original). */
+  tintHex?: number;
+  /** Optional subtle emissive accent color for placeholder bosses. */
+  emissiveHex?: number;
+  damage?: number;
+  speed?: number;
+}
+
+export interface LevelAtmosphereRules {
+  palette: PaletteConfig;
+  sunIntensity: number;
+  skyFillIntensity: number;
+  hemiGroundColor?: string;
+  sunPosition: { x: number; y: number; z: number };
+  weatherMode: WeatherMode;
+  clearingRadius: number;
+  groundTint: { r: number; g: number; b: number };
+}
+
+export interface LevelDefinition {
+  id: LevelId;
+  /** 1-based act number (1..5). */
+  index: number;
+  /** Full display name, e.g. "I. The Hollow Crossing". */
+  name: string;
+  /** Compact dev-selector label, e.g. "1. Hollow Crossing". */
+  shortLabel: string;
+  /** Visual lighting phase across the midnight-to-noon arc. */
+  timeOfDay: string;
+  /** Atmospheric whisper shown on entering the level. */
+  arrivalWhisper: string;
+  generatorKind: LevelGeneratorKind;
+  seed: number;
+  terrain: ValleyTerrainRules;
+  flora: LevelFloraRules;
+  ruinKitWeights: RuinKitWeights;
+  renderOverrides: Partial<V2RenderConfig>;
+  atmosphere: LevelAtmosphereRules;
+  boss: LevelBossDefinition;
+  dungeon: DungeonDefinition;
+  /** Optional portal override for non-valley levels (e.g. Act 3 wheatfield). */
+  fixedPortalPos?: { x: number; z: number };
+}
+
+function sunPosFromAngle(angleDeg: number, elevationY: number, radius = 24): { x: number; y: number; z: number } {
+  const rad = (angleDeg * Math.PI) / 180;
+  return {
+    x: Math.sin(rad) * radius,
+    y: elevationY,
+    z: Math.cos(rad) * radius,
+  };
+}
+
+/**
+ * All 5 playable levels of the boss-rush arc, ordered from pitch-black midnight
+ * (`act1_hollow`, `proximityDecay: 0.24`) to blinding high noon (`act5_citadel`,
+ * `proximityDecay: 0.04`).
+ */
+export const LEVEL_DEFINITIONS: readonly LevelDefinition[] = [
+  // ---------------------------------------------------------------------------
+  // LEVEL 1 — Midnight: The Hollow Crossing
+  // ---------------------------------------------------------------------------
+  {
+    id: 'act1_hollow',
+    index: 1,
+    name: 'I. The Hollow Crossing',
+    shortLabel: '1. Hollow Crossing',
+    timeOfDay: 'Midnight',
+    arrivalWhisper: 'The lowest hollow remembers no sun.',
+    generatorKind: 'guided_valley',
+    seed: 1337,
+    terrain: {
+      length: 130,
+      width: 58,
+      worldSize: 152,
+      resolution: 512,
+      hillMaxHeight: 2.6,
+      hillWavelength: 28.0,
+      maxSlopeDeg: 20,
+      cliffHeight: 4.4,
+      hasRiver: true,
+      riverMeanderAmp: 9.0,
+      riverBaseWidth: 5.4,
+      riverWidthVar: 2.0,
+      riverDepth: 1.55,
+      pathWidth: 2.6,
+      pathFrayStrength: 0.85,
+      bossArenaRadius: 15.5,
+      skirmishCount: 2,
+      hasDungeonEntrance: true,
+      blightIntensity: 0.85,
+    },
+    flora: {
+      groveDensity: 0.78,
+      minTreeSpacing: 3.3,
+      blightTreeRatio: 0.15,
+      flowerDensity: 0.35,
+      flowerScale: 0.75,
+      flowerTint: '#7d8c99',
+      grassHeightScale: 1.0,
+      foliageHeightScale: 1.0,
+      foliageSwayAmp: 1.0,
+      warmWildflowers: false,
+    },
+    ruinKitWeights: {
+      keep: 0.36,
+      wreck: 0.42,
+      pillars: 0.22,
+      arch: 0.0,
+    },
+    renderOverrides: {
+      groundColor: '#020504',
+      overallLightColor: '#c8d6eb',
+      ambientTintColor: '#506782',
+      grassBaseColor: '#307047',
+      grassTipColor: '#0b2014',
+      flowerColor: '#7d8c99',
+      flowerAccentColor: '#566470',
+      fogOpacity: 0.78,
+      proximityDecay: 0.24,
+      keyLightAngle: 156,
+      keyLightIntensity: 3.6,
+      windSpeed: 0.62,
+      silverTreeContour: 0.66,
+      contrastBlackPoint: 0.06,
+      blackBloomStrength: 0.70,
+      whiteBloomStrength: 0.92,
+      whiteBloomThreshold: 0.23,
+      localShadowLift: 0.13,
+    },
+    atmosphere: {
+      palette: {
+        foliageBase: '#307047',
+        foliageTip: '#0b2014',
+        sunColor: '#c8d6eb',
+        skyFillColor: '#506782',
+        groundColor: '#020504',
+        asciiVoidColor: '#04070c',
+        bloomTint: '#c8dcf8',
+        waterColor: '#122233',
+        structureColor: '#c0cfe0',
+      },
+      sunIntensity: 3.6,
+      skyFillIntensity: 0.64,
+      hemiGroundColor: '#16222c',
+      sunPosition: sunPosFromAngle(156, 20, 24),
+      weatherMode: 'rain',
+      clearingRadius: 0,
+      groundTint: { r: 1.0, g: 1.0, b: 1.0 },
+    },
+    boss: {
+      id: 'boss_hollow_sentinel',
+      assetId: 'castle_warden',
+      name: 'The Hollow Sentinel',
+      barTitle: 'THE HOLLOW SENTINEL',
+      barSubtitle: '— Warden of the Crossing',
+      maxHp: 260,
+      scale: 1.38,
+      tintHex: 0x8fa6c2,
+      emissiveHex: 0x44ff77,
+      damage: 22,
+      speed: 2.9,
+    },
+    dungeon: {
+      name: 'The Drowned Cellar',
+      guard: true,
+      boon: 'flask',
+      boonName: 'Sunken Vessel',
+      boonDescription: '+1 Max Flask Charge',
+      lore: 'Before the Wilt, the valley prayed for dusk. The Keepers answered by locking the sky shut.',
+    },
+  },
+
+  // ---------------------------------------------------------------------------
+  // LEVEL 2 — Pre-Dawn: The Ashen Orchard
+  // ---------------------------------------------------------------------------
+  {
+    id: 'act2_orchard',
+    index: 2,
+    name: 'II. The Ashen Orchard',
+    shortLabel: '2. Ashen Orchard',
+    timeOfDay: 'Pre-Dawn',
+    arrivalWhisper: 'Charred boughs still wait for spring.',
+    generatorKind: 'guided_valley',
+    seed: 2441,
+    terrain: {
+      length: 130,
+      width: 58,
+      worldSize: 152,
+      resolution: 512,
+      hillMaxHeight: 2.4,
+      hillWavelength: 26.0,
+      maxSlopeDeg: 19,
+      cliffHeight: 4.3,
+      hasRiver: false,
+      riverMeanderAmp: 0,
+      riverBaseWidth: 0,
+      riverWidthVar: 0,
+      riverDepth: 0,
+      pathWidth: 2.6,
+      pathFrayStrength: 0.92,
+      bossArenaRadius: 15.5,
+      skirmishCount: 2,
+      hasDungeonEntrance: true,
+      blightIntensity: 0.55,
+    },
+    flora: {
+      groveDensity: 0.74,
+      minTreeSpacing: 3.4,
+      blightTreeRatio: 0.70,
+      flowerDensity: 0.55,
+      flowerScale: 0.90,
+      flowerTint: '#a4c0d8',
+      grassHeightScale: 1.0,
+      foliageHeightScale: 1.0,
+      foliageSwayAmp: 0.92,
+      warmWildflowers: false,
+    },
+    ruinKitWeights: {
+      keep: 0.28,
+      wreck: 0.36,
+      pillars: 0.36,
+      arch: 0.0,
+    },
+    renderOverrides: {
+      groundColor: '#050810',
+      overallLightColor: '#8ea8d4',
+      ambientTintColor: '#566b91',
+      grassBaseColor: '#2a4a3f',
+      grassTipColor: '#0c1b18',
+      flowerColor: '#a4c0d8',
+      flowerAccentColor: '#7691ad',
+      fogOpacity: 0.56,
+      proximityDecay: 0.16,
+      keyLightAngle: 176,
+      keyLightIntensity: 3.55,
+      windSpeed: 0.56,
+      silverTreeContour: 0.74,
+      contrastBlackPoint: 0.055,
+      blackBloomStrength: 0.62,
+      whiteBloomStrength: 0.88,
+      whiteBloomThreshold: 0.26,
+      localShadowLift: 0.15,
+    },
+    atmosphere: {
+      palette: {
+        foliageBase: '#2a4a3f',
+        foliageTip: '#0c1b18',
+        sunColor: '#8ea8d4',
+        skyFillColor: '#566b91',
+        groundColor: '#050810',
+        asciiVoidColor: '#090d18',
+        bloomTint: '#a6bee6',
+        waterColor: '#152030',
+        structureColor: '#a8b5c8',
+      },
+      sunIntensity: 3.55,
+      skyFillIntensity: 0.66,
+      hemiGroundColor: '#1c2434',
+      sunPosition: sunPosFromAngle(176, 18, 24),
+      weatherMode: 'rain',
+      clearingRadius: 0,
+      groundTint: { r: 0.96, g: 0.98, b: 1.06 },
+    },
+    boss: {
+      id: 'boss_blind_gardener',
+      assetId: 'castle_warden',
+      name: 'The Blind Gardener',
+      barTitle: 'THE BLIND GARDENER',
+      barSubtitle: '— Keeper of Charred Boughs',
+      maxHp: 300,
+      scale: 1.46,
+      tintHex: 0x768d83,
+      emissiveHex: 0xaa66ff,
+      damage: 24,
+      speed: 3.05,
+    },
+    dungeon: {
+      name: 'The Rooted Reliquary',
+      guard: true,
+      boon: 'parry',
+      boonName: 'Briar Reflex',
+      boonDescription: '+35ms Parry Window',
+      lore: 'The Gardener bled the roots to keep one orchard from autumn. Even ash remembers green.',
+    },
+  },
+
+  // ---------------------------------------------------------------------------
+  // LEVEL 3 — Crimson Dawn: The Burning Field (Preserved Sunset Wheatfield + Ronin)
+  // ---------------------------------------------------------------------------
+  {
+    id: 'act3_wheatfield',
+    index: 3,
+    name: 'III. The Burning Field',
+    shortLabel: '3. Burning Field',
+    timeOfDay: 'Crimson Dawn',
+    arrivalWhisper: 'At first light, the blade holds still.',
+    generatorKind: 'wheatfield',
+    seed: 7,
+    terrain: {
+      length: 80,
+      width: 80,
+      worldSize: 80,
+      resolution: 256,
+      hillMaxHeight: 0,
+      hillWavelength: 30,
+      maxSlopeDeg: 0,
+      cliffHeight: 0,
+      hasRiver: false,
+      riverMeanderAmp: 0,
+      riverBaseWidth: 0,
+      riverWidthVar: 0,
+      riverDepth: 0,
+      pathWidth: 2.4,
+      pathFrayStrength: 0.5,
+      bossArenaRadius: 10.5,
+      skirmishCount: 0,
+      hasDungeonEntrance: true,
+      blightIntensity: 0,
+    },
+    flora: {
+      groveDensity: 0,
+      minTreeSpacing: 4.0,
+      blightTreeRatio: 0,
+      flowerDensity: 0.65,
+      flowerScale: 1.0,
+      flowerTint: '#ffcf86',
+      grassHeightScale: 1.55,
+      foliageHeightScale: 1.65,
+      foliageSwayAmp: 1.85,
+      warmWildflowers: true,
+    },
+    ruinKitWeights: {
+      keep: 0,
+      wreck: 0,
+      pillars: 0,
+      arch: 0,
+    },
+    renderOverrides: {
+      contrastBlackPoint: 0.09,
+      blackBloomStrength: 0.86,
+      outerEdgeDarkening: 0.95,
+      keyLightAngle: 235,
+      keyLightIntensity: 3.6,
+      whiteBloomStrength: 1.35,
+      whiteBloomThreshold: 0.42,
+      fogOpacity: 0.52,
+      silverTreeContour: 1.05,
+      proximityDecay: 0.11,
+      groundColor: '#ff5385',
+      grassBaseColor: '#c4a260',
+      grassTipColor: '#eff27f',
+      flowerColor: '#ffcf86',
+      flowerAccentColor: '#c02e2a',
+      overallLightColor: '#ffad52',
+      ambientTintColor: '#d46a4c',
+    },
+    atmosphere: {
+      palette: {
+        foliageBase: '#c4a260',
+        foliageTip: '#eff27f',
+        sunColor: '#ffad52',
+        skyFillColor: '#d46a4c',
+        groundColor: '#ff5385',
+        asciiVoidColor: '#784635',
+        bloomTint: '#ff6e4c',
+        waterColor: '#1b4566',
+        structureColor: '#c7a086',
+      },
+      sunIntensity: 3.6,
+      skyFillIntensity: 0.46,
+      sunPosition: { x: -24, y: 12, z: 18 },
+      weatherMode: 'petals',
+      clearingRadius: 10.5,
+      groundTint: { r: 1.22, g: 0.88, b: 0.62 },
+    },
+    boss: {
+      id: 'the_ronin',
+      assetId: 'the_ronin',
+      name: 'The Ronin',
+      barTitle: 'THE RONIN',
+      barSubtitle: '— Wandering Blade',
+      maxHp: 320,
+      scale: 1.0,
+    },
+    dungeon: {
+      name: 'The Buried Shrine',
+      guard: false,
+      boon: 'damage',
+      boonName: 'Oathbreaker Edge',
+      boonDescription: '+15% Blade Damage',
+      lore: 'He laid down his oath where the first light froze, waiting for someone steady enough to break it.',
+      fixedEntrance: { x: -17.5, z: -7.5, rotY: -Math.PI * 0.5 },
+    },
+    fixedPortalPos: { x: 0, z: 1.5 },
+  },
+
+  // ---------------------------------------------------------------------------
+  // LEVEL 4 — Morning Gold: The High Colonnade
+  // ---------------------------------------------------------------------------
+  {
+    id: 'act4_colonnade',
+    index: 4,
+    name: 'IV. The High Colonnade',
+    shortLabel: '4. High Colonnade',
+    timeOfDay: 'Morning Gold',
+    arrivalWhisper: 'Stone climbs toward a sky it cannot keep.',
+    generatorKind: 'guided_valley',
+    seed: 4813,
+    terrain: {
+      length: 135,
+      width: 56,
+      worldSize: 156,
+      resolution: 512,
+      hillMaxHeight: 3.2,
+      hillWavelength: 27.0,
+      maxSlopeDeg: 21,
+      cliffHeight: 5.0,
+      hasRiver: false,
+      riverMeanderAmp: 0,
+      riverBaseWidth: 0,
+      riverWidthVar: 0,
+      riverDepth: 0,
+      pathWidth: 2.8,
+      pathFrayStrength: 0.72,
+      bossArenaRadius: 16.0,
+      skirmishCount: 2,
+      hasDungeonEntrance: true,
+      blightIntensity: 0.0,
+    },
+    flora: {
+      groveDensity: 0.44,
+      minTreeSpacing: 4.2,
+      blightTreeRatio: 0.05,
+      flowerDensity: 0.85,
+      flowerScale: 1.15,
+      flowerTint: '#ffeab8',
+      grassHeightScale: 1.0,
+      foliageHeightScale: 1.02,
+      foliageSwayAmp: 1.38,
+      warmWildflowers: false,
+    },
+    ruinKitWeights: {
+      keep: 0.05,
+      wreck: 0.10,
+      pillars: 0.50,
+      arch: 0.35,
+    },
+    renderOverrides: {
+      groundColor: '#0d0d0b',
+      overallLightColor: '#f2d59b',
+      ambientTintColor: '#8f846c',
+      grassBaseColor: '#768240',
+      grassTipColor: '#283214',
+      flowerColor: '#ffeab8',
+      flowerAccentColor: '#d9be7a',
+      fogOpacity: 0.18,
+      windSpeed: 0.95,
+      proximityDecay: 0.07,
+      keyLightAngle: 214,
+      keyLightIntensity: 4.1,
+      silverTreeContour: 0.85,
+      contrastBlackPoint: 0.045,
+      blackBloomStrength: 0.48,
+      whiteBloomStrength: 1.06,
+      whiteBloomThreshold: 0.34,
+      localShadowLift: 0.12,
+    },
+    atmosphere: {
+      palette: {
+        foliageBase: '#768240',
+        foliageTip: '#283214',
+        sunColor: '#f2d59b',
+        skyFillColor: '#8f846c',
+        groundColor: '#0d0d0b',
+        asciiVoidColor: '#1b1812',
+        bloomTint: '#f5dc9f',
+        waterColor: '#263844',
+        structureColor: '#dcd1b8',
+      },
+      sunIntensity: 4.1,
+      skyFillIntensity: 0.74,
+      hemiGroundColor: '#363226',
+      sunPosition: sunPosFromAngle(214, 24, 24),
+      weatherMode: 'petals',
+      clearingRadius: 0,
+      groundTint: { r: 1.06, g: 1.02, b: 0.92 },
+    },
+    boss: {
+      id: 'boss_spire_vanguard',
+      assetId: 'castle_warden',
+      name: 'The Spire Vanguard',
+      barTitle: 'THE SPIRE VANGUARD',
+      barSubtitle: '— Bulwark of the Viaduct',
+      maxHp: 360,
+      scale: 1.52,
+      tintHex: 0xdcc596,
+      emissiveHex: 0xffcc55,
+      damage: 27,
+      speed: 3.15,
+    },
+    dungeon: {
+      name: 'The Sunken Vault',
+      guard: true,
+      boon: 'stamina',
+      boonName: 'Windstep Seal',
+      boonDescription: '+20% Dash & Recovery Speed',
+      lore: 'The Sovereign did not fall to the dark. They knelt and invited it in.',
+    },
+  },
+
+  // ---------------------------------------------------------------------------
+  // LEVEL 5 — Blinding Noon: The Sunlit Citadel
+  // ---------------------------------------------------------------------------
+  {
+    id: 'act5_citadel',
+    index: 5,
+    name: 'V. The Sunlit Citadel',
+    shortLabel: '5. Sunlit Citadel',
+    timeOfDay: 'Blinding Noon',
+    arrivalWhisper: 'At noon, nothing left in the valley can hide.',
+    generatorKind: 'guided_valley',
+    seed: 5903,
+    terrain: {
+      length: 95,
+      width: 52,
+      worldSize: 120,
+      resolution: 512,
+      hillMaxHeight: 1.85,
+      hillWavelength: 26.0,
+      maxSlopeDeg: 18,
+      cliffHeight: 4.6,
+      hasRiver: false,
+      riverMeanderAmp: 0,
+      riverBaseWidth: 0,
+      riverWidthVar: 0,
+      riverDepth: 0,
+      pathWidth: 3.4,
+      pathFrayStrength: 0.55,
+      bossArenaRadius: 17.0,
+      skirmishCount: 0,
+      hasDungeonEntrance: true,
+      blightIntensity: 0.0,
+      twinColonnadeApproach: true,
+    },
+    flora: {
+      groveDensity: 0.30,
+      minTreeSpacing: 4.6,
+      blightTreeRatio: 0.05,
+      flowerDensity: 1.25,
+      flowerScale: 1.30,
+      flowerTint: '#ffffff',
+      grassHeightScale: 1.0,
+      foliageHeightScale: 0.98,
+      foliageSwayAmp: 1.08,
+      warmWildflowers: false,
+    },
+    ruinKitWeights: {
+      keep: 0.0,
+      wreck: 0.0,
+      pillars: 0.55,
+      arch: 0.45,
+    },
+    renderOverrides: {
+      groundColor: '#12110e',
+      overallLightColor: '#fff6dc',
+      ambientTintColor: '#c2b9a3',
+      grassBaseColor: '#989e5e',
+      grassTipColor: '#3f4726',
+      flowerColor: '#ffffff',
+      flowerAccentColor: '#f2ead4',
+      fogOpacity: 0.04,
+      windSpeed: 0.72,
+      proximityDecay: 0.04,
+      keyLightAngle: 196,
+      keyLightIntensity: 3.8,
+      silverTreeContour: 0.96,
+      contrastBlackPoint: 0.035,
+      blackBloomStrength: 0.36,
+      whiteBloomStrength: 1.08,
+      whiteBloomThreshold: 0.42,
+      localShadowLift: 0.08,
+    },
+    atmosphere: {
+      palette: {
+        foliageBase: '#989e5e',
+        foliageTip: '#3f4726',
+        sunColor: '#fff6dc',
+        skyFillColor: '#c2b9a3',
+        groundColor: '#12110e',
+        asciiVoidColor: '#26231c',
+        bloomTint: '#fff5d4',
+        waterColor: '#354952',
+        structureColor: '#f2ead8',
+      },
+      // Dialed back ~18% from 4.65 to prevent sunlit stone from clipping top ASCII glyph steps.
+      sunIntensity: 3.8,
+      skyFillIntensity: 0.80,
+      hemiGroundColor: '#484338',
+      sunPosition: sunPosFromAngle(196, 30, 20),
+      weatherMode: 'petals',
+      clearingRadius: 0,
+      groundTint: { r: 1.12, g: 1.09, b: 1.0 },
+    },
+    boss: {
+      id: 'boss_pale_sovereign',
+      assetId: 'castle_warden',
+      name: 'The Pale Sovereign',
+      barTitle: 'THE PALE SOVEREIGN',
+      barSubtitle: '— Crown of High Noon',
+      maxHp: 440,
+      scale: 1.62,
+      tintHex: 0xf4efe2,
+      emissiveHex: 0xfff0b8,
+      damage: 30,
+      speed: 3.3,
+    },
+    dungeon: {
+      name: 'Chamber of the First Seed',
+      guard: false,
+      boon: 'ember',
+      boonName: 'First Seed Ember',
+      boonDescription: 'Full Heal & +10% Blade Damage',
+      lore: 'One seed carried out of the dark is enough to burn a frozen kingdom awake.',
+    },
+  },
+] as const;
+
+const LEVEL_MAP = new Map<string, LevelDefinition>(
+  LEVEL_DEFINITIONS.map((def) => [def.id, def]),
+);
+
+/** Resolve any canonical LevelId (plus legacy aliases `act1_harbor` / `act2_wheatfield`). */
+export function resolveLevelId(id: string): LevelId | null {
+  if (id === 'act1_harbor') return 'act1_hollow';
+  if (id === 'act2_wheatfield') return 'act3_wheatfield';
+  return LEVEL_MAP.has(id) ? (id as LevelId) : null;
+}
+
+/** Fetch a LevelDefinition by id (or legacy alias), returning undefined for custom levels. */
+export function getLevelDefinition(id: string): LevelDefinition | undefined {
+  const canonical = resolveLevelId(id);
+  return canonical ? LEVEL_MAP.get(canonical) : undefined;
+}
+
+/** Return the next sequential LevelDefinition in the 5-level arc, or null after Level 5. */
+export function getNextLevelDefinition(id: string): LevelDefinition | null {
+  const current = getLevelDefinition(id);
+  if (!current) return null;
+  const nextIdx = LEVEL_DEFINITIONS.findIndex((d) => d.id === current.id) + 1;
+  return nextIdx > 0 && nextIdx < LEVEL_DEFINITIONS.length ? LEVEL_DEFINITIONS[nextIdx] : null;
+}

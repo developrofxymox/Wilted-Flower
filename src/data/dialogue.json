@@ -129,6 +129,19 @@
     "high_corruption": [],
     "high_virtue": []
   },
+  "npc_ronin_shrine": {
+    "speaker": "The Ronin",
+    "default": [
+      "You stepped off the road and found the Buried Shrine… Few care to read an oath after the light freezes over it.",
+      "Then you already know why I have kept this blade sheathed beneath the wheat.",
+      "Draw, traveler. Let us see if your steel is steady enough to break a vow."
+    ],
+    "quest_active": [],
+    "quest_cleared_light": [],
+    "quest_cleared_poison": [],
+    "high_corruption": [],
+    "high_virtue": []
+  },
   "npc_ronin_phase2": {
     "speaker": "The Ronin",
     "default": [

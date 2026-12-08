@@ -36,6 +36,7 @@ export interface HudState {
 const PORTRAIT_SIZE = 64;
 const TOAST_DURATION_MS = 3200;
 const FLASH_DURATION_MS = 1600;
+const WHISPER_FADE_IN_HOLD_MS = 3800; // 0.6s fade-in + 3.2s hold before 1.2s fade-out
 /** Discrete segments the vitals meters snap to (chunky stepped pixel bars). */
 const BAR_SEGMENTS = 16;
 
@@ -97,6 +98,11 @@ export class Hud {
   private readonly virtueValue: HTMLSpanElement;
 
   private readonly toastEl: HTMLDivElement;
+  private readonly whisperEl: HTMLDivElement;
+  private readonly loreEl: HTMLDivElement;
+  private readonly loreTitleEl: HTMLDivElement;
+  private readonly loreTextEl: HTMLDivElement;
+  private readonly fadeEl: HTMLDivElement;
   private readonly interactEl: HTMLDivElement;
 
   private readonly dashBadge: HTMLDivElement;
@@ -123,6 +129,7 @@ export class Hud {
   private readonly inventoryButton: HTMLButtonElement;
 
   private toastTimer: number | null = null;
+  private whisperTimer: number | null = null;
   private flashTimer: number | null = null;
   private inventoryHandler: (() => void) | null = null;
 
@@ -152,12 +159,22 @@ export class Hud {
   private lastBossName = '';
   private lastBossSub = '';
   private lastInteractText: string | null = null;
+  private lastLoreVisible = false;
+  private lastLoreTitle = '';
+  private lastLoreText = '';
+  private lastFadeStep = 0;
 
   constructor(container: HTMLElement) {
     this.element = document.createElement('div');
     this.element.className = 'hud';
     this.element.innerHTML = `
+      <div class="hud-fade"></div>
       <div class="hud-toast"></div>
+      <div class="hud-whisper"></div>
+      <div class="hud-lore" hidden>
+        <div class="hud-lore__title"></div>
+        <div class="hud-lore__text"></div>
+      </div>
       <div class="hud-interact" hidden></div>
       <div class="hud-bossbar" hidden>
         <div class="hud-bossbar__title"><span class="hud-bossbar__name"></span><span class="hud-bossbar__sub"></span></div>
@@ -278,6 +295,11 @@ export class Hud {
     this.virtueValue = this.element.querySelector('.hud-stat__value--virtue') as HTMLSpanElement;
 
     this.toastEl = this.element.querySelector('.hud-toast') as HTMLDivElement;
+    this.whisperEl = this.element.querySelector('.hud-whisper') as HTMLDivElement;
+    this.loreEl = this.element.querySelector('.hud-lore') as HTMLDivElement;
+    this.loreTitleEl = this.element.querySelector('.hud-lore__title') as HTMLDivElement;
+    this.loreTextEl = this.element.querySelector('.hud-lore__text') as HTMLDivElement;
+    this.fadeEl = this.element.querySelector('.hud-fade') as HTMLDivElement;
     this.interactEl = this.element.querySelector('.hud-interact') as HTMLDivElement;
 
     this.dashBadge = this.element.querySelector('.hud-ability--dash') as HTMLDivElement;
@@ -487,6 +509,70 @@ export class Hud {
     }, TOAST_DURATION_MS);
   }
 
+  /**
+   * Non-blocking 1-line Arrival Whisper near upper-center:
+   * fades in (0.6s), holds (3.2s), fades out (1.2s) purely via CSS transitions.
+   */
+  public showArrivalWhisper(text: string): void {
+    if (this.whisperTimer !== null) {
+      window.clearTimeout(this.whisperTimer);
+      this.whisperTimer = null;
+    }
+    this.whisperEl.classList.remove('is-visible', 'is-fading-out');
+    this.whisperEl.textContent = text;
+    // Trigger CSS fade-in on the next paint so transitions fire reliably even on rapid level switches.
+    requestAnimationFrame(() => {
+      this.whisperEl.classList.add('is-visible');
+    });
+    this.whisperTimer = window.setTimeout(() => {
+      this.whisperEl.classList.remove('is-visible');
+      this.whisperEl.classList.add('is-fading-out');
+      this.whisperTimer = null;
+    }, WHISPER_FADE_IN_HOLD_MS);
+  }
+
+  /** Immediately clear any active Arrival Whisper (e.g. returning to title). */
+  public clearArrivalWhisper(): void {
+    if (this.whisperTimer !== null) {
+      window.clearTimeout(this.whisperTimer);
+      this.whisperTimer = null;
+    }
+    this.whisperEl.classList.remove('is-visible', 'is-fading-out');
+  }
+
+  /** Show the non-blocking bottom-center dungeon Lore Echo caption box (dirty-checked). */
+  public showLoreEcho(title: string, text: string): void {
+    if (title !== this.lastLoreTitle) {
+      this.lastLoreTitle = title;
+      this.loreTitleEl.textContent = title;
+    }
+    if (text !== this.lastLoreText) {
+      this.lastLoreText = text;
+      this.loreTextEl.textContent = text;
+    }
+    if (!this.lastLoreVisible) {
+      this.lastLoreVisible = true;
+      this.loreEl.hidden = false;
+      this.loreEl.classList.add('is-visible');
+    }
+  }
+
+  /** Hide the dungeon Lore Echo caption box (dirty-checked). */
+  public hideLoreEcho(): void {
+    if (!this.lastLoreVisible) return;
+    this.lastLoreVisible = false;
+    this.loreEl.classList.remove('is-visible');
+    this.loreEl.hidden = true;
+  }
+
+  /** Smooth fullscreen fade-to-black curtain for dungeon archway transitions (dirty-checked). */
+  public setFadeAlpha(alpha: number): void {
+    const step = Math.round(Math.max(0, Math.min(1, alpha)) * 100);
+    if (step === this.lastFadeStep) return;
+    this.lastFadeStep = step;
+    this.fadeEl.style.opacity = step === 0 ? '0' : (step / 100).toFixed(2);
+  }
+
   /** Bottom-center contextual prompt; pass null to hide it. */
   public setInteractPrompt(text: string | null): void {
     if (text === this.lastInteractText) return;
@@ -515,6 +601,7 @@ export class Hud {
 
   public dispose(): void {
     if (this.toastTimer !== null) window.clearTimeout(this.toastTimer);
+    if (this.whisperTimer !== null) window.clearTimeout(this.whisperTimer);
     if (this.flashTimer !== null) window.clearTimeout(this.flashTimer);
     this.element.remove();
   }

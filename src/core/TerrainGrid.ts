@@ -238,12 +238,19 @@ export class TerrainGrid {
     this.heightTex.needsUpdate = true;
   }
 
+  /** True when horizontal coordinates lie inside the flat off-map mini-dungeon chamber. */
+  private static isOffMapDungeon(x: number, z: number): boolean {
+    return x >= 220 && x <= 260 && z >= -22 && z <= 22;
+  }
+
   /**
    * Fast bilinear terrain elevation lookup at horizontal coordinates `(x, z)`
    * (where `x` = world X and `z` = gameplay North-South Y = `-worldZ`, matching
-   * `getRiverSDF` and `getPathMask`). Returns `0` immediately on flat terrains.
+   * `getRiverSDF` and `getPathMask`). Returns `0` immediately on flat terrains
+   * and inside the off-map mini-dungeon bounds.
    */
   public getHeightAt(x: number, z: number): number {
+    if (TerrainGrid.isOffMapDungeon(x, z)) return 0;
     if (!this.hasElevation) return 0;
     const { resolution, worldSize, heightMap } = this;
     const half = worldSize * 0.5;
@@ -320,6 +327,7 @@ export class TerrainGrid {
 
   /** River signed distance in world units (negative == inside the river). */
   public getRiverSDF(x: number, y: number): number {
+    if (TerrainGrid.isOffMapDungeon(x, y)) return SDF_RANGE;
     return ((this.sampleByte(x, y, 0) - 128) / 128) * SDF_RANGE;
   }
 

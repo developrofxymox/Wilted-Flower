@@ -9,6 +9,8 @@ import { disposeModelTree, setCastShadow, setReceiveShadow } from './modelUtils'
 import { applyV2SurfacePatch, type ProceduralNormalKind } from './ProceduralNormals';
 import {
   buildLevel1ProceduralStructures,
+  DUNGEON_CHAMBER,
+  type ProceduralStructuresOptions,
   type ProceduralWorldBuildResult,
 } from './RuinsAndRocks';
 
@@ -64,6 +66,11 @@ export class WorldModelsLayer implements IRenderLayer {
   private entries: WorldModelEntry[] = [];
   private readonly npcModelsCache: THREE.Object3D[] = [];
   private proceduralBuild: ProceduralWorldBuildResult | null = null;
+  private dungeonAccents: THREE.Group | null = null;
+  private loreCrystalMesh: THREE.Mesh | null = null;
+  private boonFlameMesh: THREE.Mesh | null = null;
+  private exitSigilMesh: THREE.Mesh | null = null;
+  private boonClaimedVisual = false;
   private highlightId: string | null = null;
   private structureTintHex: string | null = null;
 
@@ -80,6 +87,7 @@ export class WorldModelsLayer implements IRenderLayer {
     placements: WorldModelPlacement[],
     proceduralWorld: GeneratedLevel1World | null = null,
     terrain: TerrainGrid | null = null,
+    proceduralOptions?: ProceduralStructuresOptions,
   ) {
     this.object3D.userData.isWorldReflection = true;
 
@@ -95,17 +103,19 @@ export class WorldModelsLayer implements IRenderLayer {
       this.object3D.add(light);
     }
 
-    this.rebuild(placements, proceduralWorld, terrain);
+    this.rebuild(placements, proceduralWorld, terrain, proceduralOptions);
   }
 
-  /** Rebuild every placed model + optional Level 1 procedural ruins & stones. */
+  /** Rebuild every placed model + optional procedural ruins, stones & batched off-map dungeon chamber. */
   public rebuild(
     placements: WorldModelPlacement[],
     proceduralWorld: GeneratedLevel1World | null = null,
     terrain: TerrainGrid | null = null,
+    proceduralOptions?: ProceduralStructuresOptions,
   ): void {
     this.disposeEntries();
     this.disposeProcedural();
+    this.disposeDungeonAccents();
     this.object3D.clear();
     this.entries = [];
     this.highlightId = null;
@@ -128,12 +138,45 @@ export class WorldModelsLayer implements IRenderLayer {
       }
     }
 
-    if (proceduralWorld && terrain) {
-      this.proceduralBuild = buildLevel1ProceduralStructures(proceduralWorld, terrain);
+    const shouldBuildProcedural =
+      terrain !== null &&
+      (proceduralWorld !== null ||
+        proceduralOptions?.includeOffMapChamber === true ||
+        Boolean(proceduralOptions?.extraDungeonEntrance));
+
+    if (shouldBuildProcedural && terrain) {
+      this.proceduralBuild = buildLevel1ProceduralStructures(
+        proceduralWorld,
+        terrain,
+        proceduralOptions,
+      );
       this.object3D.add(this.proceduralBuild.root);
     }
 
+    if (proceduralOptions?.includeOffMapChamber) {
+      this.buildDungeonAccents();
+    }
+
     if (this.structureTintHex) this.applyStructureTint();
+  }
+
+  /** Toggle off-map dungeon emissive cues (Lore crystal, Boon flame, Exit sigil). */
+  public setDungeonAccentsVisible(visible: boolean, boonClaimed: boolean): void {
+    this.boonClaimedVisual = boonClaimed;
+    if (this.dungeonAccents) {
+      this.dungeonAccents.visible = visible;
+    }
+    if (this.boonFlameMesh) {
+      this.boonFlameMesh.visible = visible && !boonClaimed;
+    }
+  }
+
+  /** Update claimed state of the Boon Altar flame immediately on pickup. */
+  public setDungeonBoonClaimed(claimed: boolean): void {
+    this.boonClaimedVisual = claimed;
+    if (this.boonFlameMesh) {
+      this.boonFlameMesh.visible = (this.dungeonAccents?.visible ?? false) && !claimed;
+    }
   }
 
   /** Colliders for every placed entity + intact ruin walls, towers, standing pillars, and large rocks. */
@@ -351,11 +394,28 @@ export class WorldModelsLayer implements IRenderLayer {
       sway.rotation.z = Math.sin(ctx.elapsed * speed) * amp;
       sway.rotation.x = Math.cos(ctx.elapsed * speed * 0.8) * amp * 0.5;
     }
+
+    // Gentle hover/rotation on off-map dungeon accents only while underground (zero allocs).
+    if (this.dungeonAccents && this.dungeonAccents.visible) {
+      const t = ctx.elapsed;
+      if (this.loreCrystalMesh) {
+        this.loreCrystalMesh.position.y = 2.65 + Math.sin(t * 2.4) * 0.12;
+        this.loreCrystalMesh.rotation.y = t * 0.85;
+      }
+      if (this.boonFlameMesh && !this.boonClaimedVisual) {
+        this.boonFlameMesh.position.y = 1.92 + Math.sin(t * 3.1 + 1.1) * 0.10;
+        this.boonFlameMesh.rotation.y = -t * 1.15;
+      }
+      if (this.exitSigilMesh) {
+        this.exitSigilMesh.rotation.z = t * 0.45;
+      }
+    }
   }
 
   public dispose(): void {
     this.disposeEntries();
     this.disposeProcedural();
+    this.disposeDungeonAccents();
     for (const light of this.pool) light.dispose();
     this.object3D.clear();
   }
@@ -412,6 +472,73 @@ export class WorldModelsLayer implements IRenderLayer {
     if (this.proceduralBuild) {
       this.proceduralBuild.dispose();
       this.proceduralBuild = null;
+    }
+  }
+
+  private buildDungeonAccents(): void {
+    const group = new THREE.Group();
+    group.name = 'dungeon_chamber_accents';
+    group.visible = false;
+
+    // 1. Pale-silver/blue Lore Echo floating crystal above the waystone.
+    const loreGeo = new THREE.OctahedronGeometry(0.24, 0);
+    const loreMat = new THREE.MeshStandardMaterial({
+      color: 0x9ec8f0,
+      emissive: 0x7cb4e8,
+      emissiveIntensity: 1.8,
+      roughness: 0.25,
+      flatShading: true,
+    });
+    const loreMesh = new THREE.Mesh(loreGeo, loreMat);
+    loreMesh.position.set(DUNGEON_CHAMBER.loreX, 2.65, -DUNGEON_CHAMBER.loreZ);
+    loreMesh.userData.isEmissive = true;
+    group.add(loreMesh);
+    this.loreCrystalMesh = loreMesh;
+
+    // 2. Warm ivory-gold Boon Altar sigil flame above the central pedestal.
+    const boonGeo = new THREE.OctahedronGeometry(0.30, 0);
+    const boonMat = new THREE.MeshStandardMaterial({
+      color: 0xffebb8,
+      emissive: 0xffd072,
+      emissiveIntensity: 2.2,
+      roughness: 0.2,
+      flatShading: true,
+    });
+    const boonMesh = new THREE.Mesh(boonGeo, boonMat);
+    boonMesh.position.set(DUNGEON_CHAMBER.boonX, 1.92, -DUNGEON_CHAMBER.boonZ);
+    boonMesh.userData.isEmissive = true;
+    group.add(boonMesh);
+    this.boonFlameMesh = boonMesh;
+
+    // 3. Subtle ground threshold rune at the south exit archway.
+    const exitGeo = new THREE.RingGeometry(0.72, 0.96, 16);
+    const exitMat = new THREE.MeshBasicMaterial({
+      color: 0xc8dcf0,
+      transparent: true,
+      opacity: 0.65,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      toneMapped: false,
+    });
+    const exitMesh = new THREE.Mesh(exitGeo, exitMat);
+    exitMesh.rotation.x = -Math.PI / 2;
+    exitMesh.position.set(DUNGEON_CHAMBER.exitArchX, 0.06, -(DUNGEON_CHAMBER.exitArchZ + 0.9));
+    exitMesh.userData.isEmissive = true;
+    exitMesh.userData.skipDepthPrepass = true;
+    group.add(exitMesh);
+    this.exitSigilMesh = exitMesh;
+
+    this.dungeonAccents = group;
+    this.object3D.add(group);
+  }
+
+  private disposeDungeonAccents(): void {
+    if (this.dungeonAccents) {
+      disposeModelTree(this.dungeonAccents);
+      this.dungeonAccents = null;
+      this.loreCrystalMesh = null;
+      this.boonFlameMesh = null;
+      this.exitSigilMesh = null;
     }
   }
 }

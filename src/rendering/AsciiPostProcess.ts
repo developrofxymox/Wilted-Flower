@@ -120,6 +120,12 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
     return luma / (1.0 + luma * 0.25);
   }
 
+  // Tightened highlight soft-shoulder for world solids: compresses peak non-emissive
+  // luminance smoothly into [0.0, 0.86] so sunlit noon stone never slams into 1.0.
+  float worldGlyphShoulder(float luma) {
+    return 0.86 * (1.0 - exp(-1.55 * max(0.0, luma)));
+  }
+
   float staticHash(vec2 p) {
     return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
   }
@@ -392,13 +398,19 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
       vec3 worldAsciiOut = cellBacking;
 
       if (wL >= uBlackPoint) {
-        float wLGlyph = glyphShoulder(wL);
-        float mapped = clamp((wLGlyph - uBlackPoint) / max(0.05, 0.76 - uBlackPoint), 0.0, 1.0);
-        float gAlpha = sampleGlyph(0.0, mapped, wCellUv, wCellSize);
+        float wLGlyph = worldGlyphShoulder(wL);
+        float mapped = clamp((wLGlyph - uBlackPoint) / max(0.05, 0.86 - uBlackPoint), 0.0, 1.0);
+        // Increase glyphSmoothing specifically in the top luminance band (wL > 0.65) so bright
+        // Level 5 sunlit stone blends smoothly instead of shimmering between the brightest glyphs.
+        float hiBand = smoothstep(0.65, 0.92, wL);
+        float worldSmooth = clamp(uGlyphSmoothing + hiBand * 0.28, 0.0, 1.0);
+        float bandLo = mix(0.36, 0.16, hiBand);
+        float bandHi = mix(0.64, 0.84, hiBand);
+        float gAlpha = sampleGlyphSmooth(0.0, mapped, wCellUv, wCellSize, worldSmooth, bandLo, bandHi);
         vec3 chroma = wTn / max(max(wTn.r, max(wTn.g, wTn.b)), 0.001);
         vec3 fg = mix(wTn, chroma, 0.34);
         fg = mix(fg, vec3(0.96, 0.98, 1.0), smoothstep(0.75, 0.96, wL));
-        fg *= mix(0.24, 1.18, pow(mapped, 1.12));
+        fg *= mix(0.24, 1.14, pow(mapped, 1.12));
         worldAsciiOut = mix(cellBacking, fg, gAlpha);
       }
 

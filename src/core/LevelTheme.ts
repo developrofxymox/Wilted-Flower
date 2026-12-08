@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { V2_RENDER_DEFAULTS } from '../rendering/V2RenderConfig';
+import { getLevelDefinition, LEVEL_DEFINITIONS, type LevelDefinition } from '../world/LevelDefinitions';
 
 /**
  * Live-editable palette for a level. Every field is a hex string so the
@@ -14,13 +14,13 @@ export interface PaletteConfig {
   groundColor: string;
   asciiVoidColor: string;
   bloomTint: string;
-  /** Base tint for river / bay water (Level 1 only renders water). */
+  /** Base tint for river / bay water (river levels only). */
   waterColor: string;
   /** Tint multiplied into non-emissive building / prop / stone albedos. */
   structureColor: string;
 }
 
-/** The seven channel keys exposed by the HSV colour wheel. */
+/** The palette channel keys exposed by the HSV colour wheel. */
 export type PaletteChannel = keyof PaletteConfig;
 
 export type WeatherMode = 'rain' | 'petals';
@@ -35,7 +35,7 @@ export interface LevelTheme {
   skyFillIntensity: number;
   /** Optional HemisphereLight ground-bounce colour (falls back to palette.groundColor). */
   hemiGroundColor?: string;
-  /** Offset of the key light from the player (kept low for a grazing golden hour). */
+  /** Offset of the key light from the player. */
   sunPosition: { x: number; y: number; z: number };
   hasWater: boolean;
   weatherMode: WeatherMode;
@@ -43,72 +43,39 @@ export interface LevelTheme {
   foliageHeightScale: number;
   /** Grass / wheat wind-sway amplitude multiplier. */
   foliageSwayAmp: number;
-  /** Radius of the circular dueling clearing (0 disables it, e.g. Level 1). */
+  /** Radius of the circular dueling clearing (0 disables it on guided valleys). */
   clearingRadius: number;
   /** Warm multiplier tint for the dry-earth ground shader (white = no change). */
   groundTint: { r: number; g: number; b: number };
 }
 
-const ACT1_LIGHT_RAD = (V2_RENDER_DEFAULTS.keyLightAngle * Math.PI) / 180;
+/** Build a runtime LevelTheme directly from a canonical LevelDefinition. */
+export function buildThemeFromDefinition(def: LevelDefinition): LevelTheme {
+  return {
+    id: def.id,
+    palette: clonePalette(def.atmosphere.palette),
+    sunIntensity: def.atmosphere.sunIntensity,
+    skyFillIntensity: def.atmosphere.skyFillIntensity,
+    hemiGroundColor: def.atmosphere.hemiGroundColor,
+    sunPosition: { ...def.atmosphere.sunPosition },
+    hasWater: def.terrain.hasRiver,
+    weatherMode: def.atmosphere.weatherMode,
+    foliageHeightScale: def.flora.foliageHeightScale,
+    foliageSwayAmp: def.flora.foliageSwayAmp,
+    clearingRadius: def.atmosphere.clearingRadius,
+    groundTint: { ...def.atmosphere.groundTint },
+  };
+}
 
-export const ACT1_THEME: LevelTheme = {
-  id: 'act1_harbor',
-  palette: {
-    foliageBase: V2_RENDER_DEFAULTS.grassBaseColor,
-    foliageTip: V2_RENDER_DEFAULTS.grassTipColor,
-    sunColor: V2_RENDER_DEFAULTS.overallLightColor,
-    skyFillColor: V2_RENDER_DEFAULTS.ambientTintColor,
-    groundColor: V2_RENDER_DEFAULTS.groundColor,
-    asciiVoidColor: '#060a10',
-    bloomTint: '#cfe2ff',
-    waterColor: '#3b5c7a',
-    structureColor: '#c8d6e6',
-  },
-  sunIntensity: V2_RENDER_DEFAULTS.keyLightIntensity,
-  skyFillIntensity: 0.68,
-  hemiGroundColor: '#1c2a33',
-  sunPosition: {
-    x: Math.sin(ACT1_LIGHT_RAD) * 24,
-    y: 20,
-    z: Math.cos(ACT1_LIGHT_RAD) * 24,
-  },
-  hasWater: true,
-  weatherMode: 'rain',
-  foliageHeightScale: 1.0,
-  foliageSwayAmp: 1.0,
-  clearingRadius: 0,
-  groundTint: { r: 1.0, g: 1.0, b: 1.0 },
-};
-
-export const ACT2_THEME: LevelTheme = {
-  id: 'act2_wheatfield',
-  palette: {
-    foliageBase: '#c4a260',
-    foliageTip: '#eff27f',
-    sunColor: '#ffad52',
-    skyFillColor: '#d46a4c',
-    groundColor: '#ff5385',
-    asciiVoidColor: '#784635',
-    bloomTint: '#ff6e4c',
-    waterColor: '#1b4566',
-    structureColor: '#c7a086',
-  },
-  sunIntensity: 3.6,
-  skyFillIntensity: 0.46,
-  sunPosition: { x: -24, y: 12, z: 18 },
-  hasWater: false,
-  weatherMode: 'petals',
-  foliageHeightScale: 1.65,
-  foliageSwayAmp: 1.85,
-  clearingRadius: 10.5,
-  groundTint: { r: 1.22, g: 0.88, b: 0.62 },
-};
+export const ACT1_THEME: LevelTheme = buildThemeFromDefinition(LEVEL_DEFINITIONS[0]);
+export const ACT2_THEME: LevelTheme = buildThemeFromDefinition(LEVEL_DEFINITIONS[2]);
 
 export function getLevelTheme(id: string): LevelTheme {
-  if (id === 'act2_wheatfield') return ACT2_THEME;
-  if (id === 'act1_harbor') return ACT1_THEME;
-  // Custom levels default to the Act 1 night harbor atmosphere, but keep their
-  // own id so the engine can distinguish them from the built-in levels.
+  const def = getLevelDefinition(id);
+  if (def) {
+    return buildThemeFromDefinition(def);
+  }
+  // Custom levels default to Act 1 midnight atmosphere while keeping their own id.
   return { ...ACT1_THEME, id, palette: clonePalette(ACT1_THEME.palette) };
 }
 

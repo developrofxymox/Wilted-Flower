@@ -61,6 +61,14 @@ export interface Enemy {
   roninBarrage?: number;
   /** Ronin Phase 2: remaining punish-pause seconds (sheathing/breathing stance). */
   roninPunish?: number;
+  /** Optional per-boss presentation & stat overrides (Levels 1, 2, 4, 5 placeholders). */
+  displayName?: string;
+  displaySubtitle?: string;
+  scaleOverride?: number;
+  tintHex?: number;
+  emissiveHex?: number;
+  damageOverride?: number;
+  speedOverride?: number;
 }
 
 /** A transient expanding shockwave ring (Gale pushback / phase transition). */
@@ -191,7 +199,20 @@ export class EnemyManager {
   private readonly clashes: ClashSpark[] = [];
   private readonly parrySparks: ParrySpark[] = [];
   private readonly shockwaves: Shockwave[] = [];
-  private spawns: Array<{ assetId: string; x: number; y: number; group?: string }> = [];
+  private spawns: Array<{
+    assetId: string;
+    x: number;
+    y: number;
+    group?: string;
+    bossName?: string;
+    bossSubtitle?: string;
+    bossMaxHp?: number;
+    bossScale?: number;
+    bossTint?: number;
+    bossEmissive?: number;
+    bossDamage?: number;
+    bossSpeed?: number;
+  }> = [];
   private idCounter = 0;
   private sparkSeed = 1;
   /** True while the Ronin's half-health speech is pending (pauses the sim). */
@@ -273,8 +294,22 @@ export class EnemyManager {
     this.spawns = [];
     for (const e of entities) {
       if (e.kind !== 'enemy') continue;
-      this.spawns.push({ assetId: e.assetId, x: e.x, y: e.y, group: e.group });
-      this.spawn(e.assetId, e.x, e.y, e.group);
+      const spec = {
+        assetId: e.assetId,
+        x: e.x,
+        y: e.y,
+        group: e.group,
+        bossName: e.bossName,
+        bossSubtitle: e.bossSubtitle,
+        bossMaxHp: e.bossMaxHp,
+        bossScale: e.bossScale,
+        bossTint: e.bossTint,
+        bossEmissive: e.bossEmissive,
+        bossDamage: e.bossDamage,
+        bossSpeed: e.bossSpeed,
+      };
+      this.spawns.push(spec);
+      this.spawn(spec);
     }
   }
 
@@ -316,7 +351,7 @@ export class EnemyManager {
   /** Respawn every enemy at its original position with full health (player respawn). */
   reset(): void {
     this.clear();
-    for (const s of this.spawns) this.spawn(s.assetId, s.x, s.y, s.group);
+    for (const s of this.spawns) this.spawn(s);
   }
 
   /** Tick only transient impact effects (parry sparks, clash rings, shockwaves) during hit-stop. */
@@ -349,8 +384,23 @@ export class EnemyManager {
 
   // --- Spawning --------------------------------------------------------------
 
-  private spawn(assetId: string, x: number, y: number, group?: string): Enemy {
+  private spawn(spec: {
+    assetId: string;
+    x: number;
+    y: number;
+    group?: string;
+    bossName?: string;
+    bossSubtitle?: string;
+    bossMaxHp?: number;
+    bossScale?: number;
+    bossTint?: number;
+    bossEmissive?: number;
+    bossDamage?: number;
+    bossSpeed?: number;
+  }): Enemy {
+    const { assetId, x, y, group } = spec;
     const archetype = AssetRegistry.getEnemyArchetype(assetId);
+    const maxHp = spec.bossMaxHp ?? archetype.maxHp;
     this.idCounter += 1;
     this.enemies.push({
       id: `enemy_${this.idCounter}`,
@@ -361,8 +411,8 @@ export class EnemyManager {
       vy: 0,
       kbx: 0,
       kby: 0,
-      hp: archetype.maxHp,
-      maxHp: archetype.maxHp,
+      hp: maxHp,
+      maxHp,
       state: 'idle',
       stateTimer: 0,
       hitFlashTimer: 0,
@@ -382,6 +432,13 @@ export class EnemyManager {
       roninHitsTimer: 0,
       roninBarrage: 0,
       roninPunish: 0,
+      displayName: spec.bossName,
+      displaySubtitle: spec.bossSubtitle,
+      scaleOverride: spec.bossScale,
+      tintHex: spec.bossTint,
+      emissiveHex: spec.bossEmissive,
+      damageOverride: spec.bossDamage,
+      speedOverride: spec.bossSpeed,
     });
     return this.enemies[this.enemies.length - 1];
   }
@@ -535,8 +592,9 @@ export class EnemyManager {
           enemy.kbx = -nx * COIL_PULLBACK_IMPULSE;
           enemy.kby = -ny * COIL_PULLBACK_IMPULSE;
         } else {
-          enemy.vx = nx * archetype.speed;
-          enemy.vy = ny * archetype.speed;
+          const moveSpeed = enemy.speedOverride ?? archetype.speed;
+          enemy.vx = nx * moveSpeed;
+          enemy.vy = ny * moveSpeed;
         }
         break;
 
@@ -1416,7 +1474,8 @@ export class EnemyManager {
   }
 
   private hitPlayer(enemy: Enemy, archetype: EnemyArchetype): void {
-    if (!this.engine.stats.takeDamage(archetype.damage)) return;
+    const damage = enemy.damageOverride ?? archetype.damage;
+    if (!this.engine.stats.takeDamage(damage)) return;
 
     const dx = this.engine.playerPos.x - enemy.x;
     const dy = this.engine.playerPos.y - enemy.y;

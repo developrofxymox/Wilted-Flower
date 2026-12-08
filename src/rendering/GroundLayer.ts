@@ -145,31 +145,34 @@ export class GroundLayer implements IRenderLayer {
         float warmScene = smoothstep(0.05, 0.35, uAmbientTintColor.r - uAmbientTintColor.b);
         vec3 surf;
 
-        if (uHasElevation > 0.5 && warmScene < 0.5) {
-          // Level 1 rolling hills: near-black dry meadow floor (#020504) so grass pops,
-          // frayed dark packed-earth path (#0c0b09 -> #171410), and darkened damp riverbank (0.0..0.35).
+        if (uHasElevation > 0.5) {
+          // Guided valley rolling hills (Levels 1, 2, 4, 5): drive floor darkness & warmth
+          // from uGroundColor so midnight (#020504) -> pre-dawn (#050810) -> morning gold
+          // (#0d0d0b) -> blinding noon (#12110e) progress smoothly while keeping grass crisp.
           float elev = mix(uHeightMin, uHeightMax, texture2D(uHeightMap, terrainUv).r);
-          vec3 meadowFloor = vec3(0.0026, 0.0065, 0.0052);
-          // Subtle moonlit slope catch across rolling hills so ridges read cleanly.
+          vec3 meadowFloor = max(vec3(0.0020, 0.0028, 0.0026), uGroundColor * 1.85);
+          // Slope catch across rolling hills & cliff shoulders tinted by active sun/moon light.
           vec3 wN = normalize(vGWorldNormal);
-          float hillMoon = clamp(dot(wN, normalize(uKeyLightDir)), 0.0, 1.0);
-          float crestBoost = smoothstep(0.45, 2.4, elev) * 0.35;
-          meadowFloor *= (0.85 + hillMoon * 0.42 + crestBoost);
+          float hillLight = clamp(dot(wN, normalize(uKeyLightDir)), 0.0, 1.0);
+          float crestBoost = smoothstep(0.45, 3.2, elev) * 0.42;
+          vec3 lightBias = mix(vec3(1.0), uOverallLightColor, 0.35);
+          meadowFloor *= lightBias * (0.84 + hillLight * 0.48 + crestBoost);
 
-          // Frayed dirt path: dark packed earth #0c0b09 at shoulders -> #171410 in rutted core.
+          // Frayed dirt path: dark packed earth at midnight, warming into sunlit slate-earth by noon.
           float shoulderMask = smoothstep(0.14, 0.58, pathVal);
           float coreMask = smoothstep(0.54, 0.92, pathVal);
-          vec3 pathShoulder = vec3(0.011, 0.010, 0.0085);
-          vec3 pathCore = vec3(0.022, 0.0185, 0.0145);
+          vec3 pathShoulder = mix(vec3(0.011, 0.010, 0.0085), vec3(0.032, 0.029, 0.022), warmScene);
+          vec3 pathCore = mix(vec3(0.022, 0.0185, 0.0145), vec3(0.056, 0.049, 0.036), warmScene);
           vec3 pathDirt = mix(pathShoulder, pathCore, coreMask);
           surf = mix(meadowFloor, pathDirt, shoulderMask);
 
-          // Damp wet eroded riverbank band for elevation between 0.0 and 0.35.
-          float wetBand = (1.0 - smoothstep(0.0, 0.35, elev)) * step(-0.04, elev);
+          // Damp wet eroded riverbank band only near actual rivers (riverByte < 248).
+          float nearRiver = 1.0 - smoothstep(140.0, 240.0, riverByte);
+          float wetBand = (1.0 - smoothstep(0.0, 0.35, elev)) * step(-0.04, elev) * nearRiver;
           vec3 wetBankCol = vec3(0.0038, 0.0056, 0.0064);
           surf = mix(surf, wetBankCol, wetBand * 0.82);
 
-          // Cold blight corruption tint along northern riverbed & keep approach.
+          // Cold blight corruption tint along blighted zones (0 on sunlit levels).
           surf = mix(surf, vec3(0.010, 0.032, 0.020), blightVal * 0.38);
         } else {
           // Level 2 & flat legacy worlds: preserve exact original ground shading untouched.

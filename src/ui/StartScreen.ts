@@ -1,3 +1,5 @@
+import { LEVEL_DEFINITIONS } from '../world/LevelDefinitions';
+
 export interface StartScreenLevel {
   id: string;
   label: string;
@@ -192,12 +194,13 @@ export class StartScreen {
     this.refreshLevels();
   }
 
-  /** Rebuild the level list (built-in + any custom levels via the Loader). */
+  /** Rebuild the level list (all 5 darkness-to-sun acts + any custom levels via the Loader). */
   public refreshLevels(): void {
-    const builtIn: StartScreenLevel[] = [
-      { id: 'act1_harbor', label: '[1] Harbor Village', subtitle: 'Act 1 — Night Harbor & Castle' },
-      { id: 'act2_wheatfield', label: '[2] Sunset Wheatfield', subtitle: 'Showcase Duel — The Ronin' },
-    ];
+    const builtIn: StartScreenLevel[] = LEVEL_DEFINITIONS.map((def) => ({
+      id: def.id,
+      label: `${def.shortLabel} (${def.timeOfDay})`,
+      subtitle: `${def.name} — ${def.boss.name}`,
+    }));
     const custom: StartScreenLevel[] = this.callbacks.getCustomLevels().map((lvl) => ({
       id: lvl.id,
       label: lvl.name,

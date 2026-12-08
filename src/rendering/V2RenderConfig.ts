@@ -1,3 +1,5 @@
+import { getLevelDefinition } from '../world/LevelDefinitions';
+
 export type FogMode = 'micro-ascii' | 'fine-ascii' | 'smooth';
 export type GridLockMode = 'entity-world' | 'screen';
 export type WaterMode = 'true-ascii' | 'hybrid';
@@ -88,26 +90,11 @@ export function createV2RenderConfig(overrides?: Partial<V2RenderConfig>): V2Ren
   return { ...V2_RENDER_DEFAULTS, ...overrides };
 }
 
-/** Locked V2.2 lookdev defaults for the active level (Moonlit Ruins vs Sunset Wheatfield). */
+/** Locked V2.2 lookdev defaults for the active level (all 5 darkness-to-sun acts + legacy aliases). */
 export function getLevelV2Defaults(levelId: string): V2RenderConfig {
-  if (levelId === 'act2_wheatfield') {
-    return {
-      ...V2_RENDER_DEFAULTS,
-      contrastBlackPoint: 0.09,
-      blackBloomStrength: 0.86,
-      outerEdgeDarkening: 0.95,
-      keyLightAngle: 235,
-      keyLightIntensity: 3.6,
-      whiteBloomStrength: 1.35,
-      whiteBloomThreshold: 0.42,
-      fogOpacity: 0.52,
-      silverTreeContour: 1.05,
-      groundColor: '#ff5385',
-      grassBaseColor: '#c4a260',
-      grassTipColor: '#eff27f',
-      overallLightColor: '#ffad52',
-      ambientTintColor: '#d46a4c',
-    };
+  const def = getLevelDefinition(levelId);
+  if (def) {
+    return { ...V2_RENDER_DEFAULTS, ...def.renderOverrides };
   }
   return { ...V2_RENDER_DEFAULTS };
 }
