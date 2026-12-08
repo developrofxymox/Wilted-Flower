@@ -1828,3 +1828,515 @@ export function generateLevel1World(
       : baseDef;
   return generateGuidedValley(def, extraExclusions, configInput);
 }
+
+// ---------------------------------------------------------------------------
+// Seeded Procedural Off-Map Mini-Dungeon Generator (centered at x = 240, z = 0)
+// ---------------------------------------------------------------------------
+
+export type DungeonArchetype =
+  | 'pillared_nave'
+  | 'l_catacomb'
+  | 'cross_vault'
+  | 'split_cloister';
+
+export interface DungeonFloorRect {
+  x: number;
+  z: number;
+  width: number;
+  length: number;
+  yOffset?: number;
+  material?: 'dark' | 'wall' | 'trim';
+}
+
+export interface DungeonWallSegment {
+  ax: number;
+  az: number;
+  bx: number;
+  bz: number;
+  thickness?: number;
+  minH?: number;
+  maxH?: number;
+  buttresses?: boolean;
+  buttressSide?: 1 | -1;
+  capStartBroken?: boolean;
+  capEndBroken?: boolean;
+}
+
+export interface DungeonArchPlacement {
+  x: number;
+  z: number;
+  rotY: number;
+  openingW: number;
+  height: number;
+  depth: number;
+  sealed?: boolean;
+  /** Direction of the dark backing slab relative to arch normal (`-1` south/west, `1` north/east). */
+  sealSide?: 1 | -1;
+}
+
+export interface DungeonPillarPlacement {
+  x: number;
+  z: number;
+  radius: number;
+  height: number;
+  intact: boolean;
+}
+
+export interface DungeonRubblePlacement {
+  x: number;
+  z: number;
+  count: number;
+  spread: number;
+}
+
+export interface DungeonTorchSocket {
+  x: number;
+  /** Gameplay North-South coordinate (`-worldZ` in Three.js). */
+  z: number;
+  /** Flame height above the y = 0 dungeon floor. */
+  y: number;
+  /** Y-axis orientation of the iron wall/pillar sconce bracket. */
+  rotY: number;
+}
+
+export interface DungeonLayout {
+  archetype: DungeonArchetype;
+  centerX: number;
+  centerZ: number;
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+  spawnX: number;
+  spawnZ: number;
+  exitArchX: number;
+  exitArchZ: number;
+  guardX: number;
+  guardZ: number;
+  loreX: number;
+  loreZ: number;
+  boonX: number;
+  boonZ: number;
+  floors: DungeonFloorRect[];
+  walls: DungeonWallSegment[];
+  arches: DungeonArchPlacement[];
+  pillars: DungeonPillarPlacement[];
+  rubble: DungeonRubblePlacement[];
+  torches: DungeonTorchSocket[];
+}
+
+const DUNGEON_ORIGIN_X = 240;
+const DUNGEON_ORIGIN_Z = 0;
+
+const DUNGEON_ARCHETYPES: readonly DungeonArchetype[] = [
+  'pillared_nave',
+  'l_catacomb',
+  'cross_vault',
+  'split_cloister',
+];
+
+/**
+ * Deterministic seeded procedural mini-dungeon layout generator centered at `(240, 0)`.
+ * Selects from 4 distinct architectural archetypes (`pillared_nave`, `l_catacomb`,
+ * `cross_vault`, `split_cloister`), varying handedness, rubble, and column heights by seed,
+ * and emits valid room sockets for entrance/exit, guard, Lore Echo waystone, Boon Altar,
+ * and 4 wall/pillar-mounted golden torch sconces.
+ */
+export function generateDungeonLayout(seed: number, levelIndex: number): DungeonLayout {
+  const mixedSeed = ((seed >>> 0) ^ Math.imul((levelIndex + 1) >>> 0, 0x9e3779b1)) >>> 0;
+  const rand = createMulberry32(mixedSeed);
+  const archetypeIdx = ((Math.max(0, levelIndex - 1) + (seed & 1) + 3) % DUNGEON_ARCHETYPES.length);
+  const archetype = DUNGEON_ARCHETYPES[archetypeIdx];
+  const cx = DUNGEON_ORIGIN_X;
+  const cy = DUNGEON_ORIGIN_Z;
+  const sideFlip: 1 | -1 = rand() < 0.5 ? 1 : -1;
+
+  const floors: DungeonFloorRect[] = [];
+  const walls: DungeonWallSegment[] = [];
+  const arches: DungeonArchPlacement[] = [];
+  const pillars: DungeonPillarPlacement[] = [];
+  const rubble: DungeonRubblePlacement[] = [];
+  const torches: DungeonTorchSocket[] = [];
+
+  if (archetype === 'pillared_nave') {
+    // Archetype 1: Pillared Nave — main hall with twin fluted colonnade rows & two recessed side alcoves.
+    const halfW = 8.0;
+    const halfL = 11.0;
+    const alcDepth = 3.6;
+    const alcHalfZ = 3.5;
+
+    floors.push(
+      { x: cx, z: cy, width: halfW * 2 + 1.2, length: halfL * 2 + 1.2, yOffset: 0.08, material: 'dark' },
+      { x: cx - halfW - alcDepth * 0.5, z: cy, width: alcDepth + 0.8, length: alcHalfZ * 2 + 0.8, yOffset: 0.08, material: 'dark' },
+      { x: cx + halfW + alcDepth * 0.5, z: cy, width: alcDepth + 0.8, length: alcHalfZ * 2 + 0.8, yOffset: 0.08, material: 'dark' },
+      { x: cx, z: cy - 1.0, width: 3.4, length: 14.5, yOffset: 0.22, material: 'wall' },
+      { x: cx, z: cy + 6.1, width: 6.8, length: 5.2, yOffset: 0.25, material: 'trim' },
+    );
+
+    // West wall + recessed West alcove
+    walls.push(
+      { ax: cx - halfW, az: cy - halfL, bx: cx - halfW, bz: cy - alcHalfZ, buttresses: true, buttressSide: 1 },
+      { ax: cx - halfW, az: cy - alcHalfZ, bx: cx - halfW - alcDepth, bz: cy - alcHalfZ, buttresses: false },
+      { ax: cx - halfW - alcDepth, az: cy - alcHalfZ, bx: cx - halfW - alcDepth, bz: cy + alcHalfZ, buttresses: true, buttressSide: 1 },
+      { ax: cx - halfW - alcDepth, az: cy + alcHalfZ, bx: cx - halfW, bz: cy + alcHalfZ, buttresses: false },
+      { ax: cx - halfW, az: cy + alcHalfZ, bx: cx - halfW, bz: cy + halfL, buttresses: true, buttressSide: 1 },
+    );
+    // East wall + recessed East alcove
+    walls.push(
+      { ax: cx + halfW, az: cy + halfL, bx: cx + halfW, bz: cy + alcHalfZ, buttresses: true, buttressSide: 1 },
+      { ax: cx + halfW, az: cy + alcHalfZ, bx: cx + halfW + alcDepth, bz: cy + alcHalfZ, buttresses: false },
+      { ax: cx + halfW + alcDepth, az: cy + alcHalfZ, bx: cx + halfW + alcDepth, bz: cy - alcHalfZ, buttresses: true, buttressSide: 1 },
+      { ax: cx + halfW + alcDepth, az: cy - alcHalfZ, bx: cx + halfW, bz: cy - alcHalfZ, buttresses: false },
+      { ax: cx + halfW, az: cy - alcHalfZ, bx: cx + halfW, bz: cy - halfL, buttresses: true, buttressSide: 1 },
+    );
+    // North & South walls flanking sealed gothic archways
+    walls.push(
+      { ax: cx - halfW, az: cy + halfL, bx: cx - 2.0, bz: cy + halfL, buttresses: false },
+      { ax: cx + 2.0, az: cy + halfL, bx: cx + halfW, bz: cy + halfL, buttresses: false },
+      { ax: cx - halfW, az: cy - halfL, bx: cx - 2.0, bz: cy - halfL, buttresses: false },
+      { ax: cx + 2.0, az: cy - halfL, bx: cx + halfW, bz: cy - halfL, buttresses: false },
+    );
+
+    arches.push(
+      { x: cx, z: cy - halfL, rotY: 0, openingW: 2.8, height: 2.75, depth: 1.12, sealed: true, sealSide: -1 },
+      { x: cx, z: cy + halfL, rotY: 0, openingW: 2.8, height: 2.85, depth: 1.12, sealed: true, sealSide: 1 },
+    );
+
+    // Twin fluted colonnade rows (6 columns total)
+    const rowZ = [-5.6, -0.2, 5.0];
+    for (let r = 0; r < rowZ.length; r++) {
+      for (const sx of [-1, 1] as const) {
+        const intact = r !== 1 || rand() < 0.72;
+        pillars.push({
+          x: cx + sx * 4.2,
+          z: cy + rowZ[r],
+          radius: 0.44,
+          height: intact ? 3.85 : 2.35 + rand() * 0.65,
+          intact,
+        });
+      }
+    }
+
+    const loreSide = -sideFlip;
+    rubble.push(
+      { x: cx + sideFlip * (halfW + alcDepth - 1.0), z: cy + 1.8, count: 4, spread: 1.0 },
+      { x: cx + sideFlip * (halfW + alcDepth - 1.0), z: cy - 1.8, count: 3, spread: 0.9 },
+    );
+
+    torches.push(
+      { x: cx - 3.55, z: cy - 5.6, y: 2.25, rotY: 0 },
+      { x: cx + 3.55, z: cy - 5.6, y: 2.25, rotY: Math.PI },
+      { x: cx - 3.55, z: cy + 5.0, y: 2.25, rotY: 0 },
+      { x: cx + 3.55, z: cy + 5.0, y: 2.25, rotY: Math.PI },
+    );
+
+    return {
+      archetype,
+      centerX: cx,
+      centerZ: cy,
+      minX: cx - halfW - alcDepth + 0.85,
+      maxX: cx + halfW + alcDepth - 0.85,
+      minZ: cy - halfL + 0.95,
+      maxZ: cy + halfL - 0.95,
+      spawnX: cx,
+      spawnZ: cy - 7.8,
+      exitArchX: cx,
+      exitArchZ: cy - 10.4,
+      guardX: cx,
+      guardZ: cy - 0.8,
+      loreX: cx + loreSide * (halfW + alcDepth * 0.5),
+      loreZ: cy,
+      boonX: cx,
+      boonZ: cy + 6.4,
+      floors,
+      walls,
+      arches,
+      pillars,
+      rubble,
+      torches,
+    };
+  }
+
+  if (archetype === 'l_catacomb') {
+    // Archetype 2: L-Shaped Catacomb — entry vestibule turning 90 deg through a gothic arch into a sunken reliquary.
+    const turnDir = sideFlip;
+    const mx = (lx: number): number => cx + turnDir * lx;
+    const vx = mx(-4.5);
+    const rx = mx(6.0);
+
+    floors.push(
+      { x: vx, z: cy - 4.0, width: 12.2, length: 14.2, yOffset: 0.08, material: 'dark' },
+      { x: rx, z: cy + 1.5, width: 11.2, length: 16.2, yOffset: 0.04, material: 'dark' },
+      { x: vx, z: cy - 5.2, width: 3.0, length: 9.2, yOffset: 0.20, material: 'wall' },
+      { x: rx, z: cy + 5.3, width: 6.4, length: 5.0, yOffset: 0.22, material: 'trim' },
+    );
+
+    // Vestibule perimeter
+    walls.push(
+      { ax: mx(-10.0), az: cy - 10.5, bx: mx(-6.5), bz: cy - 10.5, buttresses: false },
+      { ax: mx(-2.5), az: cy - 10.5, bx: mx(1.0), bz: cy - 10.5, buttresses: false },
+      { ax: mx(-10.0), az: cy - 10.5, bx: mx(-10.0), bz: cy + 2.5, buttresses: true, buttressSide: turnDir },
+      { ax: mx(-10.0), az: cy + 2.5, bx: mx(1.0), bz: cy + 2.5, buttresses: false },
+      // Shared spine wall at local x = +1 with open 4.2u turning archway at z in [-3.6, +0.6]
+      { ax: mx(1.0), az: cy - 10.5, bx: mx(1.0), bz: cy - 4.0, buttresses: false },
+      { ax: mx(1.0), az: cy + 1.0, bx: mx(1.0), bz: cy + 9.0, buttresses: true, buttressSide: turnDir },
+    );
+    // Sunken Reliquary perimeter
+    walls.push(
+      { ax: mx(1.0), az: cy - 6.0, bx: mx(11.0), bz: cy - 6.0, buttresses: false },
+      { ax: mx(11.0), az: cy - 6.0, bx: mx(11.0), bz: cy + 9.0, buttresses: true, buttressSide: -turnDir as 1 | -1 },
+      { ax: mx(1.0), az: cy + 9.0, bx: mx(4.0), bz: cy + 9.0, buttresses: false },
+      { ax: mx(8.0), az: cy + 9.0, bx: mx(11.0), bz: cy + 9.0, buttresses: false },
+    );
+
+    arches.push(
+      { x: vx, z: cy - 10.5, rotY: 0, openingW: 2.8, height: 2.75, depth: 1.12, sealed: true, sealSide: -1 },
+      { x: mx(1.0), z: cy - 1.5, rotY: Math.PI * 0.5, openingW: 4.2, height: 2.85, depth: 1.15, sealed: false },
+      { x: rx, z: cy + 9.0, rotY: 0, openingW: 2.8, height: 2.85, depth: 1.12, sealed: true, sealSide: 1 },
+    );
+
+    pillars.push(
+      { x: mx(-7.4), z: cy - 5.6, radius: 0.44, height: 3.7, intact: true },
+      { x: mx(-1.6), z: cy - 5.6, radius: 0.44, height: 3.7, intact: true },
+      { x: mx(3.2), z: cy + 4.4, radius: 0.45, height: 3.85, intact: true },
+      { x: mx(8.8), z: cy + 4.4, radius: 0.45, height: 3.85, intact: true },
+    );
+
+    rubble.push(
+      { x: mx(-8.6), z: cy + 1.1, count: 4, spread: 1.0 },
+      { x: mx(9.4), z: cy - 4.5, count: 5, spread: 1.1 },
+    );
+
+    torches.push(
+      { x: mx(-2.25), z: cy - 5.6, y: 2.2, rotY: turnDir > 0 ? Math.PI : 0 },
+      { x: mx(0.32), z: cy + 1.2, y: 2.25, rotY: turnDir > 0 ? Math.PI : 0 },
+      { x: mx(3.85), z: cy + 4.4, y: 2.25, rotY: turnDir > 0 ? 0 : Math.PI },
+      { x: mx(8.15), z: cy + 4.4, y: 2.25, rotY: turnDir > 0 ? Math.PI : 0 },
+    );
+
+    return {
+      archetype,
+      centerX: cx,
+      centerZ: cy,
+      minX: Math.min(mx(-10.0), mx(11.0)) + 0.85,
+      maxX: Math.max(mx(-10.0), mx(11.0)) - 0.85,
+      minZ: cy - 10.5 + 0.95,
+      maxZ: cy + 9.0 - 0.95,
+      spawnX: vx,
+      spawnZ: cy - 7.3,
+      exitArchX: vx,
+      exitArchZ: cy - 9.9,
+      guardX: rx,
+      guardZ: cy - 1.4,
+      loreX: mx(-6.2),
+      loreZ: cy + 0.2,
+      boonX: rx,
+      boonZ: cy + 5.6,
+      floors,
+      walls,
+      arches,
+      pillars,
+      rubble,
+      torches,
+    };
+  }
+
+  if (archetype === 'cross_vault') {
+    // Archetype 3: Cross-Vault Crypt — central 4-pier crossing with east/west rubble niches and north altar apse.
+    floors.push(
+      { x: cx, z: cy, width: 13.0, length: 13.0, yOffset: 0.08, material: 'dark' },
+      { x: cx, z: cy - 8.75, width: 9.4, length: 6.5, yOffset: 0.08, material: 'dark' },
+      { x: cx, z: cy + 9.25, width: 10.6, length: 7.5, yOffset: 0.08, material: 'dark' },
+      { x: cx - 8.6, z: cy, width: 6.2, length: 8.6, yOffset: 0.06, material: 'dark' },
+      { x: cx + 8.6, z: cy, width: 6.2, length: 8.6, yOffset: 0.06, material: 'dark' },
+      { x: cx, z: cy, width: 5.4, length: 5.4, yOffset: 0.20, material: 'wall' },
+      { x: cx, z: cy + 9.0, width: 6.2, length: 4.8, yOffset: 0.24, material: 'trim' },
+    );
+
+    // South entry arm + shoulders
+    walls.push(
+      { ax: cx - 4.2, az: cy - 11.5, bx: cx - 2.0, bz: cy - 11.5, buttresses: false },
+      { ax: cx + 2.0, az: cy - 11.5, bx: cx + 4.2, bz: cy - 11.5, buttresses: false },
+      { ax: cx - 4.2, az: cy - 11.5, bx: cx - 4.2, bz: cy - 6.0, buttresses: false },
+      { ax: cx + 4.2, az: cy - 11.5, bx: cx + 4.2, bz: cy - 6.0, buttresses: false },
+      { ax: cx - 6.0, az: cy - 6.0, bx: cx - 4.2, bz: cy - 6.0, buttresses: false },
+      { ax: cx + 4.2, az: cy - 6.0, bx: cx + 6.0, bz: cy - 6.0, buttresses: false },
+    );
+    // West flank + West rubble niche
+    walls.push(
+      { ax: cx - 6.0, az: cy - 6.0, bx: cx - 6.0, bz: cy - 3.8, buttresses: false },
+      { ax: cx - 6.0, az: cy - 3.8, bx: cx - 11.2, bz: cy - 3.8, buttresses: false },
+      { ax: cx - 11.2, az: cy - 3.8, bx: cx - 11.2, bz: cy + 3.8, buttresses: true, buttressSide: 1 },
+      { ax: cx - 11.2, az: cy + 3.8, bx: cx - 6.0, bz: cy + 3.8, buttresses: false },
+      { ax: cx - 6.0, az: cy + 3.8, bx: cx - 6.0, bz: cy + 6.0, buttresses: false },
+    );
+    // East flank + East rubble niche
+    walls.push(
+      { ax: cx + 6.0, az: cy + 6.0, bx: cx + 6.0, bz: cy + 3.8, buttresses: false },
+      { ax: cx + 6.0, az: cy + 3.8, bx: cx + 11.2, bz: cy + 3.8, buttresses: false },
+      { ax: cx + 11.2, az: cy + 3.8, bx: cx + 11.2, bz: cy - 3.8, buttresses: true, buttressSide: 1 },
+      { ax: cx + 11.2, az: cy - 3.8, bx: cx + 6.0, bz: cy - 3.8, buttresses: false },
+      { ax: cx + 6.0, az: cy - 3.8, bx: cx + 6.0, bz: cy - 6.0, buttresses: false },
+    );
+    // North apse + shoulders
+    walls.push(
+      { ax: cx - 6.0, az: cy + 6.0, bx: cx - 4.8, bz: cy + 6.0, buttresses: false },
+      { ax: cx + 4.8, az: cy + 6.0, bx: cx + 6.0, bz: cy + 6.0, buttresses: false },
+      { ax: cx - 4.8, az: cy + 6.0, bx: cx - 4.8, bz: cy + 12.5, buttresses: true, buttressSide: 1 },
+      { ax: cx + 4.8, az: cy + 12.5, bx: cx + 4.8, bz: cy + 6.0, buttresses: true, buttressSide: 1 },
+      { ax: cx - 4.8, az: cy + 12.5, bx: cx - 2.0, bz: cy + 12.5, buttresses: false },
+      { ax: cx + 2.0, az: cy + 12.5, bx: cx + 4.8, bz: cy + 12.5, buttresses: false },
+    );
+
+    arches.push(
+      { x: cx, z: cy - 11.5, rotY: 0, openingW: 2.8, height: 2.75, depth: 1.12, sealed: true, sealSide: -1 },
+      { x: cx, z: cy + 12.5, rotY: 0, openingW: 2.8, height: 2.85, depth: 1.12, sealed: true, sealSide: 1 },
+      { x: cx - 6.0, z: cy, rotY: Math.PI * 0.5, openingW: 3.8, height: 2.7, depth: 1.05, sealed: false },
+      { x: cx + 6.0, z: cy, rotY: Math.PI * 0.5, openingW: 3.8, height: 2.7, depth: 1.05, sealed: false },
+    );
+
+    // 4 massive vaulted crossing piers
+    for (const sx of [-1, 1] as const) {
+      for (const sz of [-1, 1] as const) {
+        pillars.push({
+          x: cx + sx * 3.5,
+          z: cy + sz * 3.5,
+          radius: 0.50,
+          height: 4.1,
+          intact: true,
+        });
+      }
+    }
+
+    const loreSide = -sideFlip;
+    rubble.push(
+      { x: cx + sideFlip * 9.3, z: cy + 0.4, count: 6, spread: 1.4 },
+      { x: cx + loreSide * 9.8, z: cy + 2.4, count: 3, spread: 0.8 },
+    );
+
+    torches.push(
+      { x: cx - 2.82, z: cy - 2.82, y: 2.3, rotY: Math.PI * 0.25 },
+      { x: cx + 2.82, z: cy - 2.82, y: 2.3, rotY: Math.PI * 0.75 },
+      { x: cx - 2.82, z: cy + 2.82, y: 2.3, rotY: -Math.PI * 0.25 },
+      { x: cx + 2.82, z: cy + 2.82, y: 2.3, rotY: -Math.PI * 0.75 },
+    );
+
+    return {
+      archetype,
+      centerX: cx,
+      centerZ: cy,
+      minX: cx - 11.2 + 0.85,
+      maxX: cx + 11.2 - 0.85,
+      minZ: cy - 11.5 + 0.95,
+      maxZ: cy + 12.5 - 0.95,
+      spawnX: cx,
+      spawnZ: cy - 8.4,
+      exitArchX: cx,
+      exitArchZ: cy - 10.9,
+      guardX: cx,
+      guardZ: cy,
+      loreX: cx + loreSide * 8.4,
+      loreZ: cy - 0.3,
+      boonX: cx,
+      boonZ: cy + 9.2,
+      floors,
+      walls,
+      arches,
+      pillars,
+      rubble,
+      torches,
+    };
+  }
+
+  // Archetype 4: Split-Hall Cloister — central broken wall divider with two arched flanking corridors converging on the altar.
+  const halfW = 9.5;
+  const halfL = 11.0;
+
+  floors.push(
+    { x: cx, z: cy, width: halfW * 2 + 1.2, length: halfL * 2 + 1.2, yOffset: 0.08, material: 'dark' },
+    { x: cx - 5.0, z: cy - 1.0, width: 3.0, length: 12.0, yOffset: 0.20, material: 'wall' },
+    { x: cx + 5.0, z: cy - 1.0, width: 3.0, length: 12.0, yOffset: 0.20, material: 'wall' },
+    { x: cx, z: cy + 7.2, width: 7.4, length: 5.0, yOffset: 0.24, material: 'trim' },
+  );
+
+  // Outer perimeter walls
+  walls.push(
+    { ax: cx - halfW, az: cy - halfL, bx: cx - halfW, bz: cy + halfL, buttresses: true, buttressSide: 1 },
+    { ax: cx + halfW, az: cy + halfL, bx: cx + halfW, bz: cy - halfL, buttresses: true, buttressSide: 1 },
+    { ax: cx - halfW, az: cy + halfL, bx: cx - 2.0, bz: cy + halfL, buttresses: false },
+    { ax: cx + 2.0, az: cy + halfL, bx: cx + halfW, bz: cy + halfL, buttresses: false },
+    { ax: cx - halfW, az: cy - halfL, bx: cx - 2.0, bz: cy - halfL, buttresses: false },
+    { ax: cx + 2.0, az: cy - halfL, bx: cx + halfW, bz: cy - halfL, buttresses: false },
+    // Central broken stone divider bisecting the middle of the cloister
+    {
+      ax: cx,
+      az: cy - 4.4,
+      bx: cx,
+      bz: cy + 2.6,
+      thickness: 1.25,
+      minH: 2.2,
+      maxH: 3.25,
+      buttresses: false,
+      capStartBroken: true,
+      capEndBroken: true,
+    },
+    // Transverse cloister wall stubs framing the two arched flanking corridors at z = -1.0
+    { ax: cx - halfW, az: cy - 1.0, bx: cx - 7.1, bz: cy - 1.0, thickness: 1.05, minH: 2.8, maxH: 3.5, buttresses: false },
+    { ax: cx - 2.9, az: cy - 1.0, bx: cx - 0.65, bz: cy - 1.0, thickness: 1.05, minH: 2.8, maxH: 3.5, buttresses: false },
+    { ax: cx + 0.65, az: cy - 1.0, bx: cx + 2.9, bz: cy - 1.0, thickness: 1.05, minH: 2.8, maxH: 3.5, buttresses: false },
+    { ax: cx + 7.1, az: cy - 1.0, bx: cx + halfW, bz: cy - 1.0, thickness: 1.05, minH: 2.8, maxH: 3.5, buttresses: false },
+  );
+
+  arches.push(
+    { x: cx, z: cy - halfL, rotY: 0, openingW: 2.8, height: 2.75, depth: 1.12, sealed: true, sealSide: -1 },
+    { x: cx, z: cy + halfL, rotY: 0, openingW: 2.8, height: 2.85, depth: 1.12, sealed: true, sealSide: 1 },
+    { x: cx - 5.0, z: cy - 1.0, rotY: 0, openingW: 3.6, height: 2.7, depth: 1.08, sealed: false },
+    { x: cx + 5.0, z: cy - 1.0, rotY: 0, openingW: 3.6, height: 2.7, depth: 1.08, sealed: false },
+  );
+
+  pillars.push(
+    { x: cx - 5.2, z: cy - 6.8, radius: 0.44, height: 3.75, intact: true },
+    { x: cx + 5.2, z: cy - 6.8, radius: 0.44, height: 3.75, intact: true },
+    { x: cx - 5.0, z: cy + 6.4, radius: 0.46, height: 3.9, intact: true },
+    { x: cx + 5.0, z: cy + 6.4, radius: 0.46, height: 3.9, intact: true },
+  );
+
+  rubble.push(
+    { x: cx, z: cy - 5.1, count: 4, spread: 1.0 },
+    { x: cx, z: cy + 3.2, count: 4, spread: 1.0 },
+  );
+
+  const loreSide = -sideFlip;
+  torches.push(
+    { x: cx - 1.9, z: cy - 1.75, y: 2.2, rotY: -Math.PI * 0.5 },
+    { x: cx + 1.9, z: cy - 1.75, y: 2.2, rotY: -Math.PI * 0.5 },
+    { x: cx - 4.35, z: cy + 6.4, y: 2.25, rotY: 0 },
+    { x: cx + 4.35, z: cy + 6.4, y: 2.25, rotY: Math.PI },
+  );
+
+  return {
+    archetype,
+    centerX: cx,
+    centerZ: cy,
+    minX: cx - halfW + 0.85,
+    maxX: cx + halfW - 0.85,
+    minZ: cy - halfL + 0.95,
+    maxZ: cy + halfL - 0.95,
+    spawnX: cx,
+    spawnZ: cy - 8.2,
+    exitArchX: cx,
+    exitArchZ: cy - 10.4,
+    guardX: cx,
+    guardZ: cy + 4.8,
+    loreX: cx + loreSide * 5.0,
+    loreZ: cy + 2.4,
+    boonX: cx,
+    boonZ: cy + 7.6,
+    floors,
+    walls,
+    arches,
+    pillars,
+    rubble,
+    torches,
+  };
+}

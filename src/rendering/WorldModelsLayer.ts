@@ -3,19 +3,30 @@ import type { FrameContext, IRenderLayer } from '../core/types';
 import type { TerrainGrid } from '../core/TerrainGrid';
 import { AssetRegistry } from '../data/AssetRegistry';
 import type { ColliderSpec, EntityKind } from '../data/levelTypes';
-import type { GeneratedLevel1World } from '../world/ProceduralWorldGen';
+import type {
+  DungeonLayout,
+  DungeonTorchSocket,
+  GeneratedLevel1World,
+} from '../world/ProceduralWorldGen';
 import { setLightShrinePurified as applyShrinePurified } from './Progression';
 import { disposeModelTree, setCastShadow, setReceiveShadow } from './modelUtils';
 import { applyV2SurfacePatch, type ProceduralNormalKind } from './ProceduralNormals';
 import {
   buildLevel1ProceduralStructures,
   DUNGEON_CHAMBER,
+  type OutdoorTorchSocket,
   type ProceduralStructuresOptions,
   type ProceduralWorldBuildResult,
 } from './RuinsAndRocks';
 
 /** Fixed reusable pool of warm/toxic point lights shared by the whole world. */
 const POOL_SIZE = 6;
+/** Fixed reusable pool of up to 4 golden flickering dungeon torch lights (`castShadow = false`). */
+const DUNGEON_TORCH_POOL_SIZE = 4;
+const DUNGEON_TORCH_COLOR = 0xffb357;
+const DUNGEON_TORCH_BASE_INTENSITY = 22.0;
+const DUNGEON_TORCH_DISTANCE = 18;
+const DUNGEON_TORCH_DECAY = 1.35;
 /** Maximum emissive light points sampled per placed model. */
 const MAX_SOURCES_PER_ENTRY = 6;
 
@@ -67,14 +78,21 @@ export class WorldModelsLayer implements IRenderLayer {
   private readonly npcModelsCache: THREE.Object3D[] = [];
   private proceduralBuild: ProceduralWorldBuildResult | null = null;
   private dungeonAccents: THREE.Group | null = null;
+  private outdoorTorchGroup: THREE.Group | null = null;
   private loreCrystalMesh: THREE.Mesh | null = null;
   private boonFlameMesh: THREE.Mesh | null = null;
   private exitSigilMesh: THREE.Mesh | null = null;
+  private readonly dungeonFlameMeshes: THREE.Mesh[] = [];
+  private readonly outdoorFlameMeshes: THREE.Mesh[] = [];
+  private outdoorTorchSources: LightSource[] = [];
+  private dungeonTorchesActive = false;
+  private activeDungeonTorchCount = 0;
   private boonClaimedVisual = false;
   private highlightId: string | null = null;
   private structureTintHex: string | null = null;
 
   private readonly pool: THREE.PointLight[] = [];
+  private readonly dungeonTorchPool: THREE.PointLight[] = [];
   private readonly poolIntensity: number[] = [];
   private readonly poolOwners: Array<LightSource | null> = [];
   // Pre-allocated top-POOL_SIZE light selection buffers (zero per-frame allocations).
@@ -103,6 +121,20 @@ export class WorldModelsLayer implements IRenderLayer {
       this.object3D.add(light);
     }
 
+    // Reusable pool of 4 golden dungeon torch PointLights (castShadow = false, zero allocs on level switch).
+    for (let i = 0; i < DUNGEON_TORCH_POOL_SIZE; i++) {
+      const torch = new THREE.PointLight(
+        DUNGEON_TORCH_COLOR,
+        0,
+        DUNGEON_TORCH_DISTANCE,
+        DUNGEON_TORCH_DECAY,
+      );
+      torch.visible = true;
+      torch.castShadow = false;
+      this.dungeonTorchPool.push(torch);
+      this.object3D.add(torch);
+    }
+
     this.rebuild(placements, proceduralWorld, terrain, proceduralOptions);
   }
 
@@ -120,12 +152,20 @@ export class WorldModelsLayer implements IRenderLayer {
     this.entries = [];
     this.highlightId = null;
 
-    // Re-add the light pool (it was cleared above) and reset slot ownership.
+    // Re-add the light pools (cleared above) and reset slot ownership with zero allocations.
     for (let i = 0; i < this.pool.length; i++) {
       this.poolOwners[i] = null;
       this.poolIntensity[i] = 0;
       this.pool[i].intensity = 0;
       this.object3D.add(this.pool[i]);
+    }
+    this.dungeonTorchesActive = false;
+    this.activeDungeonTorchCount = 0;
+    for (let i = 0; i < this.dungeonTorchPool.length; i++) {
+      const torch = this.dungeonTorchPool[i];
+      torch.intensity = 0;
+      torch.position.set(240, 2.2, 0);
+      this.object3D.add(torch);
     }
 
     this.npcModelsCache.length = 0;
@@ -151,23 +191,34 @@ export class WorldModelsLayer implements IRenderLayer {
         proceduralOptions,
       );
       this.object3D.add(this.proceduralBuild.root);
+      if (this.proceduralBuild.outdoorTorchSockets.length > 0) {
+        this.buildOutdoorTorches(this.proceduralBuild.outdoorTorchSockets);
+      }
     }
 
     if (proceduralOptions?.includeOffMapChamber) {
-      this.buildDungeonAccents();
+      this.buildDungeonAccents(proceduralOptions.dungeonLayout ?? null);
     }
 
     if (this.structureTintHex) this.applyStructureTint();
   }
 
-  /** Toggle off-map dungeon emissive cues (Lore crystal, Boon flame, Exit sigil). */
+  /** Toggle off-map dungeon emissive cues & pooled golden torch lights (enabled only while inDungeon). */
   public setDungeonAccentsVisible(visible: boolean, boonClaimed: boolean): void {
     this.boonClaimedVisual = boonClaimed;
+    this.dungeonTorchesActive = visible;
     if (this.dungeonAccents) {
       this.dungeonAccents.visible = visible;
     }
+    if (this.outdoorTorchGroup) {
+      this.outdoorTorchGroup.visible = !visible;
+    }
     if (this.boonFlameMesh) {
       this.boonFlameMesh.visible = visible && !boonClaimed;
+    }
+    for (let i = 0; i < this.dungeonTorchPool.length; i++) {
+      this.dungeonTorchPool[i].intensity =
+        visible && i < this.activeDungeonTorchCount ? DUNGEON_TORCH_BASE_INTENSITY : 0;
     }
   }
 
@@ -318,6 +369,43 @@ export class WorldModelsLayer implements IRenderLayer {
       }
     }
 
+    // Include outdoor dungeon-entrance torch sconces in the existing outdoor light pool (zero extra lights).
+    if (!this.dungeonTorchesActive && this.outdoorTorchSources.length > 0) {
+      for (let sIdx = 0; sIdx < this.outdoorTorchSources.length; sIdx++) {
+        const source = this.outdoorTorchSources[sIdx];
+        const flicker = Math.sin(ctx.elapsed * 7.3 + (sIdx + 4)) * 0.14 + Math.sin(ctx.elapsed * 13.1) * 0.07;
+        const factor = 1.0 + flicker;
+        const dx = source.x - px;
+        const dy = source.y - py;
+        const dSq = dx * dx + dy * dy;
+
+        if (topCount < POOL_SIZE) {
+          let pos = topCount;
+          while (pos > 0 && dSq < topDistSq[pos - 1]) {
+            topSources[pos] = topSources[pos - 1];
+            topFactors[pos] = topFactors[pos - 1];
+            topDistSq[pos] = topDistSq[pos - 1];
+            pos--;
+          }
+          topSources[pos] = source;
+          topFactors[pos] = factor;
+          topDistSq[pos] = dSq;
+          topCount++;
+        } else if (dSq < topDistSq[POOL_SIZE - 1]) {
+          let pos = POOL_SIZE - 1;
+          while (pos > 0 && dSq < topDistSq[pos - 1]) {
+            topSources[pos] = topSources[pos - 1];
+            topFactors[pos] = topFactors[pos - 1];
+            topDistSq[pos] = topDistSq[pos - 1];
+            pos--;
+          }
+          topSources[pos] = source;
+          topFactors[pos] = factor;
+          topDistSq[pos] = dSq;
+        }
+      }
+    }
+
     // Keep persistent slot assignments for sources that remain in the active set.
     const topClaimed = this.topClaimed;
     for (let i = 0; i < POOL_SIZE; i++) topClaimed[i] = 0;
@@ -395,9 +483,9 @@ export class WorldModelsLayer implements IRenderLayer {
       sway.rotation.x = Math.cos(ctx.elapsed * speed * 0.8) * amp * 0.5;
     }
 
-    // Gentle hover/rotation on off-map dungeon accents only while underground (zero allocs).
+    // Gentle hover/rotation + golden flickering dungeon torch lights & flame cores (zero allocs).
+    const t = ctx.elapsed;
     if (this.dungeonAccents && this.dungeonAccents.visible) {
-      const t = ctx.elapsed;
       if (this.loreCrystalMesh) {
         this.loreCrystalMesh.position.y = 2.65 + Math.sin(t * 2.4) * 0.12;
         this.loreCrystalMesh.rotation.y = t * 0.85;
@@ -410,6 +498,30 @@ export class WorldModelsLayer implements IRenderLayer {
         this.exitSigilMesh.rotation.z = t * 0.45;
       }
     }
+
+    // Pooled golden dungeon torch PointLights (active only while inDungeon === true).
+    for (let i = 0; i < this.dungeonTorchPool.length; i++) {
+      const torchLight = this.dungeonTorchPool[i];
+      if (this.dungeonTorchesActive && i < this.activeDungeonTorchCount) {
+        const flicker = Math.sin(t * 7.3 + i) * 0.14 + Math.sin(t * 13.1) * 0.07;
+        const mul = 1.0 + flicker;
+        torchLight.intensity = DUNGEON_TORCH_BASE_INTENSITY * mul;
+        const flame = this.dungeonFlameMeshes[i];
+        if (flame) {
+          applyFlameCoreFlicker(flame, flicker);
+        }
+      } else {
+        torchLight.intensity = 0;
+      }
+    }
+
+    // Outdoor dungeon-entrance archway flame cores (only while outdoors).
+    if (!this.dungeonTorchesActive && this.outdoorFlameMeshes.length > 0) {
+      for (let i = 0; i < this.outdoorFlameMeshes.length; i++) {
+        const flicker = Math.sin(t * 7.3 + (i + 4)) * 0.14 + Math.sin(t * 13.1) * 0.07;
+        applyFlameCoreFlicker(this.outdoorFlameMeshes[i], flicker);
+      }
+    }
   }
 
   public dispose(): void {
@@ -417,6 +529,7 @@ export class WorldModelsLayer implements IRenderLayer {
     this.disposeProcedural();
     this.disposeDungeonAccents();
     for (const light of this.pool) light.dispose();
+    for (const light of this.dungeonTorchPool) light.dispose();
     this.object3D.clear();
   }
 
@@ -475,10 +588,42 @@ export class WorldModelsLayer implements IRenderLayer {
     }
   }
 
-  private buildDungeonAccents(): void {
+  private buildOutdoorTorches(sockets: readonly OutdoorTorchSocket[]): void {
+    const group = new THREE.Group();
+    group.name = 'outdoor_dungeon_torches';
+    group.visible = !this.dungeonTorchesActive;
+    const warmColor = new THREE.Color(DUNGEON_TORCH_COLOR);
+
+    for (let i = 0; i < sockets.length; i++) {
+      const s = sockets[i];
+      const flame = createTorchFlameCoreMesh(s.x, s.y, -s.z);
+      group.add(flame);
+      this.outdoorFlameMeshes.push(flame);
+      this.outdoorTorchSources.push({
+        x: s.x,
+        y: s.z,
+        h: s.y + 0.15,
+        color: warmColor.clone(),
+        intensity: 6.5,
+        distance: 9.5,
+      });
+    }
+
+    this.outdoorTorchGroup = group;
+    this.object3D.add(group);
+  }
+
+  private buildDungeonAccents(layout: DungeonLayout | null): void {
     const group = new THREE.Group();
     group.name = 'dungeon_chamber_accents';
     group.visible = false;
+
+    const loreX = layout ? layout.loreX : DUNGEON_CHAMBER.loreX;
+    const loreZ = layout ? layout.loreZ : DUNGEON_CHAMBER.loreZ;
+    const boonX = layout ? layout.boonX : DUNGEON_CHAMBER.boonX;
+    const boonZ = layout ? layout.boonZ : DUNGEON_CHAMBER.boonZ;
+    const exitArchX = layout ? layout.exitArchX : DUNGEON_CHAMBER.exitArchX;
+    const exitArchZ = layout ? layout.exitArchZ : DUNGEON_CHAMBER.exitArchZ;
 
     // 1. Pale-silver/blue Lore Echo floating crystal above the waystone.
     const loreGeo = new THREE.OctahedronGeometry(0.24, 0);
@@ -490,7 +635,7 @@ export class WorldModelsLayer implements IRenderLayer {
       flatShading: true,
     });
     const loreMesh = new THREE.Mesh(loreGeo, loreMat);
-    loreMesh.position.set(DUNGEON_CHAMBER.loreX, 2.65, -DUNGEON_CHAMBER.loreZ);
+    loreMesh.position.set(loreX, 2.65, -loreZ);
     loreMesh.userData.isEmissive = true;
     group.add(loreMesh);
     this.loreCrystalMesh = loreMesh;
@@ -505,7 +650,7 @@ export class WorldModelsLayer implements IRenderLayer {
       flatShading: true,
     });
     const boonMesh = new THREE.Mesh(boonGeo, boonMat);
-    boonMesh.position.set(DUNGEON_CHAMBER.boonX, 1.92, -DUNGEON_CHAMBER.boonZ);
+    boonMesh.position.set(boonX, 1.92, -boonZ);
     boonMesh.userData.isEmissive = true;
     group.add(boonMesh);
     this.boonFlameMesh = boonMesh;
@@ -522,11 +667,25 @@ export class WorldModelsLayer implements IRenderLayer {
     });
     const exitMesh = new THREE.Mesh(exitGeo, exitMat);
     exitMesh.rotation.x = -Math.PI / 2;
-    exitMesh.position.set(DUNGEON_CHAMBER.exitArchX, 0.06, -(DUNGEON_CHAMBER.exitArchZ + 0.9));
+    exitMesh.position.set(exitArchX, 0.06, -(exitArchZ + 0.9));
     exitMesh.userData.isEmissive = true;
     exitMesh.userData.skipDepthPrepass = true;
     group.add(exitMesh);
     this.exitSigilMesh = exitMesh;
+
+    // 4. Position reusable dungeon torch PointLight pool + tiny golden flickering flame cores.
+    const torches: readonly DungeonTorchSocket[] = layout?.torches ?? [];
+    const activeCount = Math.min(DUNGEON_TORCH_POOL_SIZE, torches.length);
+    this.activeDungeonTorchCount = activeCount;
+    for (let i = 0; i < activeCount; i++) {
+      const ts = torches[i];
+      const light = this.dungeonTorchPool[i];
+      light.position.set(ts.x, ts.y + 0.15, -ts.z);
+      light.intensity = 0;
+      const flame = createTorchFlameCoreMesh(ts.x, ts.y, -ts.z);
+      group.add(flame);
+      this.dungeonFlameMeshes.push(flame);
+    }
 
     this.dungeonAccents = group;
     this.object3D.add(group);
@@ -540,7 +699,55 @@ export class WorldModelsLayer implements IRenderLayer {
       this.boonFlameMesh = null;
       this.exitSigilMesh = null;
     }
+    if (this.outdoorTorchGroup) {
+      disposeModelTree(this.outdoorTorchGroup);
+      this.outdoorTorchGroup = null;
+    }
+    this.dungeonFlameMeshes.length = 0;
+    this.outdoorFlameMeshes.length = 0;
+    this.outdoorTorchSources = [];
+    this.activeDungeonTorchCount = 0;
+    this.dungeonTorchesActive = false;
   }
+}
+
+/**
+ * Tiny warm golden flame core mesh sitting atop an iron torch sconce.
+ * Color luma is clamped <= 1.05 so it glows warmly without triggering bloom fireflies.
+ */
+function createTorchFlameCoreMesh(worldX: number, worldY: number, worldZ: number): THREE.Mesh {
+  const geo = new THREE.OctahedronGeometry(0.11, 0);
+  const mat = new THREE.MeshBasicMaterial({
+    color: new THREE.Color(1.04, 0.72, 0.28),
+    toneMapped: false,
+  });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.position.set(worldX, worldY, worldZ);
+  mesh.scale.set(0.85, 1.45, 0.85);
+  mesh.castShadow = false;
+  mesh.receiveShadow = false;
+  mesh.userData.isEmissive = true;
+  mesh.userData.skipDepthPrepass = true;
+  return mesh;
+}
+
+/** Update a torch flame core's gentle scale + golden RGB flicker (clamped <= 1.05 luma, zero allocs). */
+function applyFlameCoreFlicker(mesh: THREE.Mesh, flicker: number): void {
+  const mul = 1.0 + flicker;
+  const s = 0.94 + flicker * 0.55;
+  mesh.scale.set(0.85 * s, 1.45 * (1.0 + flicker * 0.85), 0.85 * s);
+  const mat = mesh.material as THREE.MeshBasicMaterial;
+  let r = 1.04 * mul;
+  let g = 0.72 * mul;
+  let b = 0.28 * mul;
+  const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+  if (luma > 1.05) {
+    const scale = 1.05 / luma;
+    r *= scale;
+    g *= scale;
+    b *= scale;
+  }
+  mat.color.setRGB(r, g, b);
 }
 
 /** World-space emissive light points sampled from a model's `userData.isEmissive` meshes. */

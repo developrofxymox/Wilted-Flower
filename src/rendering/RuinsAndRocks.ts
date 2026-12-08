@@ -1,12 +1,14 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { TerrainGrid } from '../core/TerrainGrid';
-import type {
-  DungeonEntrance,
-  GeneratedLevel1World,
-  RoadPillarPlacement,
-  RuinPad,
-  StonePlacement,
+import {
+  generateDungeonLayout,
+  type DungeonEntrance,
+  type DungeonLayout,
+  type GeneratedLevel1World,
+  type RoadPillarPlacement,
+  type RuinPad,
+  type StonePlacement,
 } from '../world/ProceduralWorldGen';
 import {
   applyV2SurfacePatch,
@@ -32,11 +34,23 @@ export const DUNGEON_CHAMBER = {
   boonZ: 5.4,
 } as const;
 
+export interface OutdoorTorchSocket {
+  x: number;
+  /** Gameplay North-South coordinate (`-worldZ` in Three.js). */
+  z: number;
+  /** World-space flame height above Y = 0. */
+  y: number;
+}
+
 export interface ProceduralStructuresOptions {
   /** Extra outdoor dungeon entrance archway (used on non-valley Level 3 wheatfield). */
   extraDungeonEntrance?: DungeonEntrance | null;
-  /** Whether to batch the off-map 18x22 stone chamber into the same <= 5 draw calls. */
+  /** Whether to batch the off-map procedural dungeon into the same <= 5 draw calls. */
   includeOffMapChamber?: boolean;
+  /** Pre-generated procedural dungeon layout (falls back to `generateDungeonLayout(seed, levelIndex)`). */
+  dungeonLayout?: DungeonLayout | null;
+  /** 1-based level index used for deterministic dungeon layout selection when `dungeonLayout` is omitted. */
+  levelIndex?: number;
   /** Seed fallback when `world` is null (Level 3 wheatfield). */
   seed?: number;
 }
@@ -46,6 +60,7 @@ export interface ProceduralWorldBuildResult {
   colliders: Array<{ x: number; y: number; radius: number }>;
   grassExclusions: Array<{ x: number; y: number; radius: number }>;
   grassDarkSpots: Array<{ x: number; y: number; radius: number; strength: number }>;
+  outdoorTorchSockets: OutdoorTorchSocket[];
   dispose: () => void;
 }
 
@@ -758,6 +773,7 @@ interface RuinBuildCtx {
   colliders: Array<{ x: number; y: number; radius: number }>;
   grassExclusions: Array<{ x: number; y: number; radius: number }>;
   grassDarkSpots: Array<{ x: number; y: number; radius: number; strength: number }>;
+  outdoorTorchSockets: OutdoorTorchSocket[];
   stoneWallMat: THREE.MeshStandardMaterial;
   stoneDarkMat: THREE.MeshStandardMaterial;
   stoneTrimMat: THREE.MeshStandardMaterial;
@@ -1278,6 +1294,8 @@ interface WallRunOptions {
   buttressSide?: 1 | -1;
   capStartBroken?: boolean;
   capEndBroken?: boolean;
+  /** Skip registering grass exclusions / dark spots (e.g. off-map underground dungeon walls). */
+  skipGrass?: boolean;
 }
 
 /**
@@ -1424,8 +1442,10 @@ function addRuinedWallRun(
     // Tight solid collider & grass exclusion ONLY under this wall segment.
     const colR = Math.max(thickness * 0.65, segLen * 0.46);
     ctx.colliders.push({ x: sx, y: sy, radius: colR });
-    ctx.grassExclusions.push({ x: sx, y: sy, radius: colR + 0.32 });
-    ctx.grassDarkSpots.push({ x: sx, y: sy, radius: colR + 1.4, strength: 0.42 });
+    if (!opts?.skipGrass) {
+      ctx.grassExclusions.push({ x: sx, y: sy, radius: colR + 0.32 });
+      ctx.grassDarkSpots.push({ x: sx, y: sy, radius: colR + 1.4, strength: 0.42 });
+    }
   }
 
   // 5. Offset protruding ashlar masonry stair-stepped down collapsed wall ends.
@@ -2090,12 +2110,23 @@ function buildDungeonGateRuin(ctx: RuinBuildCtx, pad: RuinPad, rand: () => numbe
     { buttresses: true, buttressSide: 1, capStartBroken: true, capEndBroken: true },
   );
 
-  // Flanking jamb colliders + weathered sentinel columns framing the dungeon spur mouth.
+  // Flanking jamb colliders + 2 iron torch sconces + weathered sentinel columns framing the dungeon spur mouth.
   for (let side = -1; side <= 1; side += 2) {
     const jx = cx + dirX * (side * 1.75);
     const jy = cy + dirY * (side * 1.75);
     ctx.colliders.push({ x: jx, y: jy, radius: 0.68 });
     ctx.grassExclusions.push({ x: jx, y: jy, radius: 0.95 });
+
+    // Mount an iron torch sconce on the approach face of each archway jamb (merged into stoneDarkMat).
+    const tx = cx + dirX * (side * 1.62) - backX * 0.68;
+    const ty = cy + dirY * (side * 1.62) - backY * 0.68;
+    const torchRotY = Math.atan2(-backY, -backX);
+    addTorchSconceBracket(ctx, tx, ty, 2.15, torchRotY);
+    ctx.outdoorTorchSockets.push({
+      x: tx,
+      z: ty,
+      y: ctx.terrain.getHeightAt(tx, ty) + 2.15,
+    });
 
     const fx = cx + dirX * (side * 2.45) - backX * 1.45;
     const fy = cy + dirY * (side * 2.45) - backY * 1.45;
@@ -2111,100 +2142,160 @@ function buildDungeonGateRuin(ctx: RuinBuildCtx, pad: RuinPad, rand: () => numbe
 }
 
 /**
- * Off-map 18 x 22 flat (y = 0) Mini-Dungeon stone chamber at (240, 0).
- * Every slab, perimeter wall, gothic entrance/exit archway, 4 corner 12-flute pillars,
- * Lore Echo waystone, and central Boon Altar is pushed directly into `ctx.mergedBuckets`
- * so total static ruin draw calls remain <= 5 via `mergeGeometries`.
+ * Add a wall/pillar-mounted iron torch sconce bracket directly into `ctx.stoneDarkMat`
+ * inside `ctx.mergedBuckets` (zero extra draw calls). Flame sits cleanly above the cup
+ * at `terrainHeight + flameLocalY`.
  */
-function buildOffMapDungeonChamber(ctx: RuinBuildCtx, rand: () => number): void {
-  const cx = DUNGEON_CHAMBER.centerX;
-  const cy = DUNGEON_CHAMBER.centerZ;
-  const halfW = DUNGEON_CHAMBER.width * 0.5; // 9
-  const halfL = DUNGEON_CHAMBER.length * 0.5; // 11
+function addTorchSconceBracket(
+  ctx: RuinBuildCtx,
+  wx: number,
+  wy: number,
+  flameLocalY: number,
+  rotY: number,
+): void {
+  const baseOff = flameLocalY + 0.2; // cancels addSeatedMesh's -0.2 ground sink
+  const backX = -Math.cos(rotY) * 0.16;
+  const backY = -Math.sin(rotY) * 0.16;
 
-  // 1. Flush flat crypt stone floor slab (top at exact y = 0.0; addSeatedMesh baseH is -0.2).
-  const floorGeo = createTaperedBoxGeometry(
-    DUNGEON_CHAMBER.width + 1.2,
-    DUNGEON_CHAMBER.length + 1.2,
-    DUNGEON_CHAMBER.width + 1.2,
-    DUNGEON_CHAMBER.length + 1.2,
-    0.24,
-  );
-  addSeatedMesh(ctx, floorGeo, ctx.stoneDarkMat, cx, cy, 0.08, 0, 0, 0, 1, 1, 1, {
-    baseDarkness: 0,
-    uniformShade: 0.70,
-  });
-
-  // Central stone runner & slightly raised sanctuary dais under the Boon Altar.
-  const runnerGeo = createTaperedBoxGeometry(3.4, 14.5, 3.2, 14.2, 0.08);
-  addSeatedMesh(ctx, runnerGeo, ctx.stoneWallMat, cx, cy - 1.2, 0.22, 0, 0, 0, 1, 1, 1, {
-    baseDarkness: 0,
-    uniformShade: 0.78,
-  });
-  const daisGeo = createTaperedBoxGeometry(6.8, 5.2, 6.3, 4.7, 0.16);
-  addSeatedMesh(ctx, daisGeo, ctx.stoneTrimMat, cx, DUNGEON_CHAMBER.boonZ - 0.3, 0.25, 0, 0, 0, 1, 1, 1, {
-    baseDarkness: 0.15,
-    uniformShade: 0.82,
+  // Vertical iron wall plate
+  const plateGeo = createTaperedBoxGeometry(0.10, 0.18, 0.08, 0.16, 0.42);
+  addSeatedMesh(ctx, plateGeo, ctx.stoneDarkMat, wx + backX, wy + backY, baseOff - 0.34, rotY, 0, 0, 1, 1, 1, {
+    baseDarkness: 0.35,
+    uniformShade: 0.48,
   });
 
-  // 2. Heavy perimeter crypt walls (West, East, North flanking sanctuary arch, South flanking exit arch).
-  const wallT = 1.15;
-  addRuinedWallRun(ctx, cx - halfW, cy - halfL, cx - halfW, cy + halfL, wallT, 3.3, 3.9, true, rand, {
-    buttresses: true,
-    buttressSide: 1,
-  });
-  addRuinedWallRun(ctx, cx + halfW, cy + halfL, cx + halfW, cy - halfL, wallT, 3.3, 3.9, true, rand, {
-    buttresses: true,
-    buttressSide: 1,
-  });
-  // North wall left/right of north sanctuary gothic arch.
-  addRuinedWallRun(ctx, cx - halfW, cy + halfL, cx - 2.0, cy + halfL, wallT, 3.3, 3.9, true, rand, {
-    buttresses: false,
-  });
-  addRuinedWallRun(ctx, cx + 2.0, cy + halfL, cx + halfW, cy + halfL, wallT, 3.3, 3.9, true, rand, {
-    buttresses: false,
-  });
-  // South wall left/right of south entrance/exit gothic arch.
-  addRuinedWallRun(ctx, cx - halfW, cy - halfL, cx - 2.0, cy - halfL, wallT, 3.2, 3.8, true, rand, {
-    buttresses: false,
-  });
-  addRuinedWallRun(ctx, cx + 2.0, cy - halfL, cx + halfW, cy - halfL, wallT, 3.2, 3.8, true, rand, {
-    buttresses: false,
+  // Angled iron torch handle shaft
+  const shaftGeo = createTaperedBoxGeometry(0.08, 0.08, 0.11, 0.11, 0.42);
+  addSeatedMesh(ctx, shaftGeo, ctx.stoneDarkMat, wx, wy, baseOff - 0.34, rotY, 0, -0.18, 1, 1, 1, {
+    baseDarkness: 0.35,
+    uniformShade: 0.52,
   });
 
-  // 3. Recessed Gothic archways at South (exit back to valley) and North (sanctuary alcove).
-  addGothicArchway(ctx, cx, cy - halfL, 0, 2.8, 2.75, 1.12, true, rand);
-  addGothicArchway(ctx, cx, cy + halfL, 0, 2.8, 2.85, 1.12, true, rand);
-  // Dark recessed backing slabs sealing both archways so the crypt feels enclosed underground.
-  const sealSouth = createTaperedBoxGeometry(3.2, 0.45, 3.2, 0.45, 3.5);
-  addSeatedMesh(ctx, sealSouth, ctx.stoneDarkMat, cx, cy - halfL - 0.72, 1.95, 0, 0, 0, 1, 1, 1, {
-    baseDarkness: 0.4,
-    uniformShade: 0.35,
+  // Flared iron brazier cup right below the flame core
+  const cupGeo = createTaperedBoxGeometry(0.13, 0.13, 0.22, 0.22, 0.15);
+  addSeatedMesh(ctx, cupGeo, ctx.stoneDarkMat, wx, wy, baseOff - 0.14, rotY, 0, 0, 1, 1, 1, {
+    baseDarkness: 0.20,
+    uniformShade: 0.62,
   });
-  const sealNorth = createTaperedBoxGeometry(3.2, 0.45, 3.2, 0.45, 3.6);
-  addSeatedMesh(ctx, sealNorth, ctx.stoneDarkMat, cx, cy + halfL + 0.72, 2.0, 0, 0, 0, 1, 1, 1, {
-    baseDarkness: 0.4,
-    uniformShade: 0.35,
-  });
-  ctx.colliders.push({ x: cx, y: cy - halfL - 0.3, radius: 1.8 });
-  ctx.colliders.push({ x: cx, y: cy + halfL + 0.3, radius: 1.8 });
+}
 
-  // 4. Four corner 12-flute columns inside the chamber.
-  const corners: ReadonlyArray<readonly [number, number]> = [
-    [cx - halfW + 2.4, cy - halfL + 2.8],
-    [cx + halfW - 2.4, cy - halfL + 2.8],
-    [cx - halfW + 2.4, cy + halfL - 2.8],
-    [cx + halfW - 2.4, cy + halfL - 2.8],
-  ];
-  for (let i = 0; i < corners.length; i++) {
-    const [px, py] = corners[i];
-    addSculptedColumn(ctx, px, py, 0.46, 3.85, i * 0.7, i % 2 === 0 ? ctx.stoneTrimMat : ctx.stoneWallMat, true, rand);
-    ctx.colliders.push({ x: px, y: py, radius: 0.68 });
+/**
+ * Build the seeded procedural off-map Mini-Dungeon chamber at `(240, 0)` from a
+ * `DungeonLayout` (Pillared Nave, L-Shaped Catacomb, Cross-Vault Crypt, or Split-Hall Cloister).
+ * Every slab, wall, arch, pillar, rubble pile, altar, waystone, and iron torch sconce bracket
+ * is pushed directly into `ctx.mergedBuckets` so total static ruin draw calls remain <= 5.
+ */
+function buildOffMapDungeonChamber(
+  ctx: RuinBuildCtx,
+  layout: DungeonLayout,
+  rand: () => number,
+): void {
+  // 1. Floor slabs, stone runners & raised sanctuary dais.
+  for (let i = 0; i < layout.floors.length; i++) {
+    const fl = layout.floors[i];
+    const isTrim = fl.material === 'trim';
+    const isWall = fl.material === 'wall';
+    const slabH = isTrim ? 0.16 : isWall ? 0.08 : 0.24;
+    const topW = isTrim ? fl.width - 0.5 : isWall ? fl.width - 0.2 : fl.width;
+    const topL = isTrim ? fl.length - 0.5 : isWall ? fl.length - 0.3 : fl.length;
+    const floorGeo = createTaperedBoxGeometry(fl.width, fl.length, topW, topL, slabH);
+    const mat = isTrim ? ctx.stoneTrimMat : isWall ? ctx.stoneWallMat : ctx.stoneDarkMat;
+    addSeatedMesh(ctx, floorGeo, mat, fl.x, fl.z, fl.yOffset ?? 0.08, 0, 0, 0, 1, 1, 1, {
+      baseDarkness: isTrim ? 0.15 : 0,
+      uniformShade: isTrim ? 0.82 : isWall ? 0.78 : 0.70,
+    });
   }
 
-  // 5. Central Boon Altar pedestal (stepped plinth + tapered stone altar table + capstone).
-  const ax = DUNGEON_CHAMBER.boonX;
-  const ay = DUNGEON_CHAMBER.boonZ;
+  // 2. Perimeter & interior divider crypt walls (all colliders registered in CollisionSystem).
+  for (let i = 0; i < layout.walls.length; i++) {
+    const w = layout.walls[i];
+    addRuinedWallRun(
+      ctx,
+      w.ax,
+      w.az,
+      w.bx,
+      w.bz,
+      w.thickness ?? 1.15,
+      w.minH ?? 3.25,
+      w.maxH ?? 3.85,
+      true,
+      rand,
+      {
+        buttresses: w.buttresses ?? false,
+        buttressSide: w.buttressSide ?? 1,
+        capStartBroken: w.capStartBroken,
+        capEndBroken: w.capEndBroken,
+        skipGrass: true,
+      },
+    );
+  }
+
+  // 3. Gothic archways (sealed entrance/sanctuary alcoves + walkable interior turning/corridor arches).
+  for (let i = 0; i < layout.arches.length; i++) {
+    const arch = layout.arches[i];
+    addGothicArchway(ctx, arch.x, arch.z, arch.rotY, arch.openingW, arch.height, arch.depth, true, rand);
+    const dirX = Math.cos(arch.rotY);
+    const dirY = Math.sin(arch.rotY);
+    const normX = -Math.sin(arch.rotY);
+    const normY = Math.cos(arch.rotY);
+
+    if (arch.sealed) {
+      const side = arch.sealSide ?? -1;
+      const sealGeo = createTaperedBoxGeometry(arch.openingW + 0.4, 0.45, arch.openingW + 0.4, 0.45, arch.height + 0.75);
+      addSeatedMesh(
+        ctx,
+        sealGeo,
+        ctx.stoneDarkMat,
+        arch.x + normX * (side * 0.72),
+        arch.z + normY * (side * 0.72),
+        (arch.height + 0.75) * 0.5 + 0.2,
+        arch.rotY,
+        0,
+        0,
+        1,
+        1,
+        1,
+        { baseDarkness: 0.4, uniformShade: 0.35 },
+      );
+      ctx.colliders.push({
+        x: arch.x + normX * (side * 0.3),
+        y: arch.z + normY * (side * 0.3),
+        radius: Math.max(1.6, arch.openingW * 0.62),
+      });
+    } else {
+      // Walkable interior arch: register only the two flanking jamb piers in CollisionSystem.
+      const jambOff = arch.openingW * 0.5 + 0.56;
+      ctx.colliders.push({ x: arch.x - dirX * jambOff, y: arch.z - dirY * jambOff, radius: 0.56 });
+      ctx.colliders.push({ x: arch.x + dirX * jambOff, y: arch.z + dirY * jambOff, radius: 0.56 });
+    }
+  }
+
+  // 4. Sculpted 12-flute interior columns + colliders.
+  for (let i = 0; i < layout.pillars.length; i++) {
+    const p = layout.pillars[i];
+    addSculptedColumn(
+      ctx,
+      p.x,
+      p.z,
+      p.radius,
+      p.height,
+      i * 0.7,
+      i % 2 === 0 ? ctx.stoneTrimMat : ctx.stoneWallMat,
+      p.intact,
+      rand,
+    );
+    ctx.colliders.push({ x: p.x, y: p.z, radius: p.radius + 0.22 });
+  }
+
+  // 5. Interior rubble piles (skip grass exclusions off-map).
+  for (let i = 0; i < layout.rubble.length; i++) {
+    const r = layout.rubble[i];
+    addRubblePile(ctx, r.x, r.z, r.count, r.spread, rand, false);
+  }
+
+  // 6. Boon Altar pedestal at dynamic layout socket.
+  const ax = layout.boonX;
+  const ay = layout.boonZ;
   const altarBase = createTaperedBoxGeometry(2.1, 1.6, 1.8, 1.35, 0.42);
   addSeatedMesh(ctx, altarBase, ctx.stoneDarkMat, ax, ay, 0.41, 0, 0, 0, 1, 1, 1, { baseDarkness: 0.42 });
   const altarBody = createTaperedBoxGeometry(1.42, 1.05, 1.24, 0.92, 0.92);
@@ -2213,14 +2304,20 @@ function buildOffMapDungeonChamber(ctx: RuinBuildCtx, rand: () => number): void 
   addSeatedMesh(ctx, altarTop, ctx.stoneTrimMat, ax, ay, 1.56, 0, 0, 0, 1, 1, 1, { baseDarkness: 0.18 });
   ctx.colliders.push({ x: ax, y: ay, radius: 1.05 });
 
-  // 6. Lore Echo Waystone stele on the west side of the sanctuary.
-  const lx = DUNGEON_CHAMBER.loreX;
-  const ly = DUNGEON_CHAMBER.loreZ;
+  // 7. Lore Echo Waystone stele at dynamic layout socket.
+  const lx = layout.loreX;
+  const ly = layout.loreZ;
   const stelePlinth = createTaperedBoxGeometry(1.18, 1.18, 0.98, 0.98, 0.36);
   addSeatedMesh(ctx, stelePlinth, ctx.stoneDarkMat, lx, ly, 0.38, 0.22, 0, 0, 1, 1, 1, { baseDarkness: 0.45 });
   const steleShaft = createTaperedBoxGeometry(0.68, 0.44, 0.48, 0.32, 2.05, 0.08, 0.05);
   addSeatedMesh(ctx, steleShaft, ctx.stoneTrimMat, lx, ly, 1.48, 0.22, 0, 0, 1, 1, 1, { baseDarkness: 0.30 });
   ctx.colliders.push({ x: lx, y: ly, radius: 0.72 });
+
+  // 8. Wall/pillar-mounted iron torch sconces (merged into the same <= 5 draw-call static batch).
+  for (let i = 0; i < layout.torches.length; i++) {
+    const t = layout.torches[i];
+    addTorchSconceBracket(ctx, t.x, t.z, t.y, t.rotY);
+  }
 }
 
 /** Build instanced sculpted rock batches for riverBoulders, bankStones, and hillOutcrops. */
@@ -2415,6 +2512,7 @@ export function buildLevel1ProceduralStructures(
     colliders: [],
     grassExclusions: [],
     grassDarkSpots: [],
+    outdoorTorchSockets: [],
     stoneWallMat,
     stoneDarkMat,
     stoneTrimMat,
@@ -2467,9 +2565,11 @@ export function buildLevel1ProceduralStructures(
     );
   }
 
-  // 3C. Off-map 18 x 22 flat Mini-Dungeon stone chamber merged into the exact same <= 5 draw calls.
+  // 3C. Seeded procedural off-map Mini-Dungeon merged into the exact same <= 5 draw calls.
   if (options?.includeOffMapChamber !== false) {
-    buildOffMapDungeonChamber(ctx, rand);
+    const layout =
+      options?.dungeonLayout ?? generateDungeonLayout(seed, options?.levelIndex ?? 1);
+    buildOffMapDungeonChamber(ctx, layout, rand);
   }
 
   // 4. Merge all static ruin & road-pillar pieces by material into <= 5 batched draw calls
@@ -2509,6 +2609,7 @@ export function buildLevel1ProceduralStructures(
     colliders: ctx.colliders,
     grassExclusions: ctx.grassExclusions,
     grassDarkSpots: ctx.grassDarkSpots,
+    outdoorTorchSockets: ctx.outdoorTorchSockets,
     dispose,
   };
 }

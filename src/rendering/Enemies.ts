@@ -1,7 +1,19 @@
 import * as THREE from 'three';
-import { createRoninModel } from './Lvl2';
+import { createArticulatedRig } from './ArticulatedRig';
 
-export type EnemyAssetId = 'blight_stalker' | 'spore_spitter' | 'blight_sentinel' | 'castle_warden' | 'the_ronin';
+export type EnemyAssetId =
+  | 'hollow_husk'
+  | 'blight_stalker'
+  | 'ash_caster'
+  | 'colonnade_lancer'
+  | 'hollow_sentinel'
+  | 'blind_gardener'
+  | 'spire_vanguard'
+  | 'pale_sovereign'
+  | 'spore_spitter'
+  | 'blight_sentinel'
+  | 'castle_warden'
+  | 'the_ronin';
 
 // High-contrast palette tuned for luminance-to-ASCII glyph ramps
 const PALETTE = {
@@ -56,95 +68,111 @@ function addPart(
 }
 
 /**
- * blight_stalker
- * Height: ~1.22 | Low, hunched quadruped hound with jagged pale spine ridges
- * and toxic green/violet glowing eyes (#44FF66 / #AA44FF).
+ * hollow_husk (L1, L2)
+ * Broad, hunched articulated silhouette (#1a1e24 cloth, #8b96a3 rusted cleaver)
+ * sharing ArticulatedRig's geometry cache (zero extra geometry buffers per instance).
+ */
+export function createHollowHuskModel(): THREE.Group {
+  const rig = createArticulatedRig({
+    heightScale: 1.06,
+    shoulderWidth: 0.31,
+    torsoWidth: 1.24,
+    hunchPitch: 0.28,
+    clothColor: 0x1a1e24,
+    armorColor: 0x8b96a3,
+    headStyle: 'hood',
+    leftPauldronScale: 1.15,
+    rightPauldronScale: 1.05,
+    cloakLength: 0.65,
+    cloakWidth: 1.18,
+    hasHipLantern: false,
+    attachOdachi: false,
+    weaponStyle: 'cleaver',
+  });
+  rig.root.name = 'hollow_husk';
+  rig.root.userData.articulatedRig = rig;
+  return rig.root;
+}
+
+/**
+ * blight_stalker (L2, L4)
+ * Tall, lean articulated silhouette (#141c18 cloth, pale bone-silver twin sickles)
+ * sharing ArticulatedRig's geometry cache (zero extra geometry buffers per instance).
  */
 export function createBlightStalkerModel(): THREE.Group {
-  const root = new THREE.Group();
-  root.name = 'blight_stalker';
-
-  const hideMat = createFlatMaterial(PALETTE.charcoal);
-  const muscleMat = createFlatMaterial(PALETTE.deepSlate);
-  const boneMat = createFlatMaterial(PALETTE.deadwoodPale);
-  const greenGlowMat = createEmissiveMaterial(PALETTE.toxicGreen, PALETTE.toxicGreen);
-  const violetGlowMat = createEmissiveMaterial(PALETTE.blightViolet, PALETTE.blightViolet);
-
-  // Four chunky legs planted at y = 0 (prowling stance)
-  const pawGeo = new THREE.BoxGeometry(0.18, 0.14, 0.24);
-  const frontLegGeo = new THREE.CylinderGeometry(0.09, 0.075, 0.56, 6);
-  const rearShinGeo = new THREE.CylinderGeometry(0.085, 0.075, 0.44, 6);
-  const haunchGeo = new THREE.DodecahedronGeometry(0.22, 0);
-
-  // Front legs (+Z)
-  addPart(root, pawGeo, hideMat, [-0.3, 0.07, 0.48]);
-  addPart(root, frontLegGeo, muscleMat, [-0.28, 0.36, 0.42], [-0.18, 0, -0.08]);
-  addPart(root, pawGeo, hideMat, [0.3, 0.07, 0.48]);
-  addPart(root, frontLegGeo, muscleMat, [0.28, 0.36, 0.42], [-0.18, 0, 0.08]);
-
-  // Rear haunches & legs (-Z)
-  addPart(root, pawGeo, hideMat, [-0.32, 0.07, -0.5]);
-  addPart(root, rearShinGeo, muscleMat, [-0.3, 0.28, -0.48], [0.22, 0, 0]);
-  addPart(root, haunchGeo, hideMat, [-0.26, 0.54, -0.34]);
-
-  addPart(root, pawGeo, hideMat, [0.32, 0.07, -0.5]);
-  addPart(root, rearShinGeo, muscleMat, [0.3, 0.28, -0.48], [0.22, 0, 0]);
-  addPart(root, haunchGeo, hideMat, [0.26, 0.54, -0.34]);
-
-  // Hunched torso: massive forward shoulders tapering to a lean waist
-  addPart(root, new THREE.DodecahedronGeometry(0.38, 0), hideMat, [0, 0.66, 0.26]);
-  addPart(
-    root,
-    new THREE.CylinderGeometry(0.28, 0.2, 0.72, 7),
-    muscleMat,
-    [0, 0.56, -0.18],
-    [Math.PI / 2 - 0.14, 0, 0],
-  );
-
-  // Oversized jagged spine ridges running from shoulders to rump (high-contrast silhouette)
-  const ridgeShape = new THREE.Shape();
-  ridgeShape.moveTo(-0.16, 0);
-  ridgeShape.lineTo(0.14, 0);
-  ridgeShape.lineTo(-0.08, 0.36);
-  ridgeShape.closePath();
-  const ridgeGeo = new THREE.ExtrudeGeometry(ridgeShape, {
-    depth: 0.14,
-    bevelEnabled: false,
+  const rig = createArticulatedRig({
+    heightScale: 1.14,
+    shoulderWidth: 0.22,
+    torsoWidth: 0.84,
+    hunchPitch: 0.14,
+    clothColor: 0x141c18,
+    armorColor: 0xd0dad2,
+    headStyle: 'hood_visor',
+    leftPauldronScale: 0.55,
+    rightPauldronScale: 0.55,
+    cloakLength: 0.96,
+    cloakWidth: 0.86,
+    hasHipLantern: false,
+    attachOdachi: false,
+    weaponStyle: 'twin_sickles',
   });
+  rig.root.name = 'blight_stalker';
+  rig.root.userData.articulatedRig = rig;
+  return rig.root;
+}
 
-  // Rotated so the ridge runs along the Z-axis with tips swept backward (-Z)
-  addPart(root, ridgeGeo, boneMat, [-0.07, 0.88, 0.34], [0, Math.PI / 2, 0]);
-  addPart(root, ridgeGeo, boneMat, [-0.07, 0.82, 0.04], [0, Math.PI / 2, 0]);
-  addPart(root, ridgeGeo, boneMat, [-0.07, 0.72, -0.24], [0, Math.PI / 2, 0]);
+/**
+ * ash_caster (L1-L4 backline)
+ * Hooded robed articulated silhouette (#1b1620 robes, glowing amber staff)
+ * sharing ArticulatedRig's geometry cache (zero extra geometry buffers per instance).
+ */
+export function createAshCasterModel(): THREE.Group {
+  const rig = createArticulatedRig({
+    heightScale: 1.02,
+    shoulderWidth: 0.23,
+    torsoWidth: 0.92,
+    hunchPitch: 0.06,
+    clothColor: 0x1b1620,
+    armorColor: 0x827890,
+    headStyle: 'hood',
+    leftPauldronScale: 0.40,
+    rightPauldronScale: 0.40,
+    cloakLength: 1.24,
+    cloakWidth: 1.16,
+    hasHipLantern: false,
+    attachOdachi: false,
+    weaponStyle: 'amber_staff',
+  });
+  rig.root.name = 'ash_caster';
+  rig.root.userData.articulatedRig = rig;
+  return rig.root;
+}
 
-  // Thick barbed tail swept backward (-Z)
-  addPart(root, new THREE.ConeGeometry(0.11, 0.58, 6), muscleMat, [0, 0.62, -0.74], [-1.25, 0, 0]);
-
-  // Low, forward-jutting skull facing +Z
-  const headGroup = new THREE.Group();
-  headGroup.position.set(0, 0.62, 0.72);
-  headGroup.rotation.set(0.16, 0, 0);
-
-  addPart(headGroup, new THREE.BoxGeometry(0.36, 0.28, 0.44), hideMat, [0, 0.06, 0]);
-  // Snout + bright pale lower jaw/fangs for crisp facial contrast
-  addPart(headGroup, new THREE.BoxGeometry(0.24, 0.16, 0.28), muscleMat, [0, 0.02, 0.26]);
-  addPart(headGroup, new THREE.BoxGeometry(0.22, 0.12, 0.26), boneMat, [0, -0.1, 0.22], [0.22, 0, 0]);
-  // Swept-back cranial horns
-  const earGeo = new THREE.ConeGeometry(0.08, 0.26, 5);
-  addPart(headGroup, earGeo, boneMat, [-0.16, 0.22, -0.12], [-0.65, 0, 0.3]);
-  addPart(headGroup, earGeo, boneMat, [0.16, 0.22, -0.12], [-0.65, 0, -0.3]);
-
-  // Toxic green main eyes + violet outer eye-cluster nodes (>= 0.13 diameter)
-  const mainEyeGeo = new THREE.DodecahedronGeometry(0.075, 0);
-  const subEyeGeo = new THREE.DodecahedronGeometry(0.065, 0);
-  addPart(headGroup, mainEyeGeo, greenGlowMat, [-0.14, 0.1, 0.2], [0, 0, 0], true);
-  addPart(headGroup, mainEyeGeo, greenGlowMat, [0.14, 0.1, 0.2], [0, 0, 0], true);
-  addPart(headGroup, subEyeGeo, violetGlowMat, [-0.19, 0.14, 0.08], [0, 0, 0], true);
-  addPart(headGroup, subEyeGeo, violetGlowMat, [0.19, 0.14, 0.08], [0, 0, 0], true);
-
-  root.add(headGroup);
-
-  return root;
+/**
+ * colonnade_lancer (L4, Dungeon Elites)
+ * Tall upright articulated silhouette (#22262e armor cloth, bright silver helm & longspear)
+ * sharing ArticulatedRig's geometry cache (zero extra geometry buffers per instance).
+ */
+export function createColonnadeLancerModel(): THREE.Group {
+  const rig = createArticulatedRig({
+    heightScale: 1.20,
+    shoulderWidth: 0.27,
+    torsoWidth: 1.02,
+    hunchPitch: 0.0,
+    clothColor: 0x22262e,
+    armorColor: 0xd6e2f0,
+    headStyle: 'helm',
+    leftPauldronScale: 1.18,
+    rightPauldronScale: 1.12,
+    cloakLength: 1.12,
+    cloakWidth: 1.02,
+    hasHipLantern: false,
+    attachOdachi: false,
+    weaponStyle: 'longspear',
+  });
+  rig.root.name = 'colonnade_lancer';
+  rig.root.userData.articulatedRig = rig;
+  return rig.root;
 }
 
 /**
@@ -315,10 +343,151 @@ export function createBlightSentinelModel(): THREE.Group {
   return root;
 }
 
+/**
+ * hollow_sentinel (Level 1 Boss — The Hollow Sentinel)
+ * Broad hunched knight (#14181f cloth, #9aa8ba jagged plate & heavy greatsword).
+ */
+export function createHollowSentinelModel(): THREE.Group {
+  const rig = createArticulatedRig({
+    heightScale: 1.0,
+    shoulderWidth: 0.34,
+    torsoWidth: 1.30,
+    hunchPitch: 0.22,
+    clothColor: 0x14181f,
+    armorColor: 0x9aa8ba,
+    headStyle: 'helm',
+    leftPauldronScale: 1.42,
+    rightPauldronScale: 1.32,
+    cloakLength: 1.05,
+    cloakWidth: 1.24,
+    hasHipLantern: false,
+    attachOdachi: false,
+    weaponStyle: 'greatsword',
+  });
+  rig.root.name = 'hollow_sentinel';
+  rig.root.userData.articulatedRig = rig;
+  return rig.root;
+}
+
+/**
+ * blind_gardener (Level 2 Boss — The Blind Gardener)
+ * Tall gaunt hooded figure (#161b18 tattered robe, #b8c7b0 twin curved crescent shears).
+ */
+export function createBlindGardenerModel(): THREE.Group {
+  const rig = createArticulatedRig({
+    heightScale: 1.04,
+    shoulderWidth: 0.22,
+    torsoWidth: 0.82,
+    hunchPitch: 0.14,
+    clothColor: 0x161b18,
+    armorColor: 0xb8c7b0,
+    headStyle: 'hood',
+    leftPauldronScale: 0.58,
+    rightPauldronScale: 0.58,
+    cloakLength: 1.32,
+    cloakWidth: 1.02,
+    hasHipLantern: false,
+    attachOdachi: false,
+    weaponStyle: 'crescent_shears',
+  });
+  rig.root.name = 'blind_gardener';
+  rig.root.userData.articulatedRig = rig;
+  return rig.root;
+}
+
+/**
+ * the_ronin (Level 3 Boss — The Ronin)
+ * Wide kasa hat, billowing dark coat (#12141a), lacquered silver-crimson trim (#d8c2a8),
+ * elongated curved odachi, backed by ArticulatedRig's shared geometry cache.
+ */
+export function createRoninBossModel(): THREE.Group {
+  const rig = createArticulatedRig({
+    heightScale: 1.04,
+    shoulderWidth: 0.26,
+    torsoWidth: 0.96,
+    hunchPitch: 0.04,
+    clothColor: 0x12141a,
+    armorColor: 0xd8c2a8,
+    accentColor: 0x8f2428,
+    headStyle: 'kasa',
+    leftPauldronScale: 0.72,
+    rightPauldronScale: 0.72,
+    cloakLength: 1.26,
+    cloakWidth: 1.22,
+    hasHipLantern: false,
+    attachOdachi: false,
+    weaponStyle: 'odachi',
+  });
+  rig.root.name = 'the_ronin';
+  rig.root.userData.articulatedRig = rig;
+  return rig.root;
+}
+
+/**
+ * spire_vanguard (Level 4 Boss — The Spire Vanguard)
+ * Tall silver-armored knight (#1e232c banner-cloak, #e6d8b8 morning-gold/silver longspear & helm).
+ */
+export function createSpireVanguardModel(): THREE.Group {
+  const rig = createArticulatedRig({
+    heightScale: 1.04,
+    shoulderWidth: 0.29,
+    torsoWidth: 1.08,
+    hunchPitch: 0.0,
+    clothColor: 0x1e232c,
+    armorColor: 0xe6d8b8,
+    headStyle: 'helm',
+    leftPauldronScale: 1.32,
+    rightPauldronScale: 1.22,
+    cloakLength: 1.28,
+    cloakWidth: 1.18,
+    hasHipLantern: false,
+    attachOdachi: false,
+    weaponStyle: 'longspear',
+  });
+  rig.root.name = 'spire_vanguard';
+  rig.root.userData.articulatedRig = rig;
+  return rig.root;
+}
+
+/**
+ * pale_sovereign (Level 5 Boss — The Pale Sovereign)
+ * Tattered ivory-charcoal royal mantle (#1c1a18), radiant pale-gold cracked crown
+ * & broken greatsword (#fff0c2).
+ */
+export function createPaleSovereignModel(): THREE.Group {
+  const rig = createArticulatedRig({
+    heightScale: 1.04,
+    shoulderWidth: 0.31,
+    torsoWidth: 1.14,
+    hunchPitch: 0.02,
+    clothColor: 0x1c1a18,
+    armorColor: 0xfff0c2,
+    accentColor: 0xfff0c2,
+    headStyle: 'crown',
+    leftPauldronScale: 1.36,
+    rightPauldronScale: 1.36,
+    cloakLength: 1.36,
+    cloakWidth: 1.30,
+    hasHipLantern: false,
+    attachOdachi: false,
+    weaponStyle: 'broken_greatsword',
+  });
+  rig.root.name = 'pale_sovereign';
+  rig.root.userData.articulatedRig = rig;
+  return rig.root;
+}
+
 export const ENEMY_MODEL_FACTORIES: Record<EnemyAssetId, () => THREE.Group> = {
+  hollow_husk: createHollowHuskModel,
   blight_stalker: createBlightStalkerModel,
+  ash_caster: createAshCasterModel,
+  colonnade_lancer: createColonnadeLancerModel,
+  hollow_sentinel: createHollowSentinelModel,
+  blind_gardener: createBlindGardenerModel,
+  spire_vanguard: createSpireVanguardModel,
+  pale_sovereign: createPaleSovereignModel,
   spore_spitter: createSporeSpitterModel,
   blight_sentinel: createBlightSentinelModel,
   castle_warden: createBlightSentinelModel,
-  the_ronin: createRoninModel,
+  the_ronin: createRoninBossModel,
 };

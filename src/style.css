@@ -505,6 +505,30 @@ body,
   background: #e8e8e8;
   transition: width 0.12s steps(8, end);
 }
+.hud-bossbar__posture-meter {
+  height: 5px;
+  margin-top: 4px;
+  background: #040608;
+  border: 1px solid #3c4d5a;
+  box-shadow: inset 1px 1px 0 rgba(0, 0, 0, 0.9);
+  overflow: hidden;
+}
+.hud-bossbar__posture-fill {
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(180deg, #9ef7ff 0 50%, #64d7e8 50% 100%);
+  transition: width 0.08s linear;
+}
+.hud-bossbar__posture-fill.is-staggered {
+  background: #ffffff;
+  box-shadow: 0 0 8px rgba(255, 255, 255, 0.9);
+  animation: hud-posture-break 0.24s steps(2, end) infinite;
+}
+@keyframes hud-posture-break {
+  0% { background: #ffffff; opacity: 1; }
+  50% { background: #7ef2ff; opacity: 0.72; }
+  100% { background: #ffffff; opacity: 1; }
+}
 
 /* ---------------------------------------------------------------------------
    Dialogue overlay — bottom-centre of the remaining playable viewport,
@@ -1405,12 +1429,53 @@ body,
   text-shadow: 1px 1px 0 #000;
 }
 
-/* --- Fullscreen fade-to-black curtain for dungeon archway transitions ------ */
+/* --- Non-blocking Boss Voice Caption (opening standoff & phase transitions) */
+
+.hud-boss-caption {
+  position: absolute;
+  bottom: 34px;
+  left: calc(50% + 92px);
+  transform: translateX(-50%);
+  width: min(560px, calc(100vw - 236px));
+  padding: 12px 18px;
+  background: rgba(8, 9, 12, 0.86);
+  border: 1px solid rgba(226, 206, 158, 0.48);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.78), 2px 2px 0 #000;
+  text-align: center;
+  opacity: 0;
+  transition: opacity 0.28s ease;
+  pointer-events: none;
+}
+.hud-boss-caption.is-visible {
+  opacity: 1;
+}
+.hud-boss-caption[hidden] {
+  display: none;
+}
+.hud-boss-caption__speaker {
+  margin-bottom: 5px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 2px;
+  text-transform: uppercase;
+  color: #e6d4a2;
+  text-shadow: 1px 1px 0 #000;
+}
+.hud-boss-caption__line {
+  font-family: Georgia, 'Times New Roman', 'JetBrains Mono', serif;
+  font-size: 15px;
+  font-style: italic;
+  line-height: 1.5;
+  color: #f4efe2;
+  text-shadow: 1px 1px 0 #000;
+}
+
+/* --- Fullscreen fade-to-black curtain for dungeon & portal level transitions */
 
 .hud-fade {
   position: fixed;
   inset: 0;
-  z-index: 750;
+  z-index: 950;
   background: #000000;
   opacity: 0;
   pointer-events: none;

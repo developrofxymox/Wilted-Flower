@@ -15,7 +15,6 @@ import type { BuildingPlacement } from '../rendering/BuildingLayer';
 import { WorldModelsLayer } from '../rendering/WorldModelsLayer';
 import type { WorldModelPlacement } from '../rendering/WorldModelsLayer';
 import { SunSealPortal } from '../rendering/SunSealPortal';
-import { DUNGEON_CHAMBER } from '../rendering/RuinsAndRocks';
 import { AssetRegistry } from '../data/AssetRegistry';
 import type { LevelData, PlacedEntity } from '../data/levelTypes';
 import { getLevelTheme, clonePalette, hexToColor, type LevelTheme } from './LevelTheme';
@@ -25,8 +24,10 @@ import {
   type LevelDefinition,
 } from '../world/LevelDefinitions';
 import {
+  generateDungeonLayout,
   generateGuidedValley,
   type DungeonEntrance,
+  type DungeonLayout,
   type ExtraExclusionZone,
   type GeneratedGuidedValley,
   type PortalPos,
@@ -46,6 +47,7 @@ export class LevelManager {
   private activeDef: LevelDefinition | null = LEVEL_DEFINITIONS[0];
   private readonly engine: Engine;
   private valleyWorld: GeneratedGuidedValley | null = null;
+  private dungeonLayout: DungeonLayout | null = null;
   private interactableCache: PlacedEntity[] = [];
 
   /** Custom levels loaded via the Level Loader (selectable from the UI). */
@@ -94,18 +96,34 @@ export class LevelManager {
     const world = generateGuidedValley(def);
     const entities: PlacedEntity[] = [];
 
-    // 1. Structured skirmish enemy packs inside open mid-path clearings (2 on L1/L2/L4; 0 on L5).
+    // 1. Structured skirmish enemy packs inside open mid-path clearings (L1/L2/L4; 0 on L5).
+    //    Level 1: hollow_husk + ash_caster | Level 2: blight_stalker + hollow_husk + ash_caster
+    //    Level 4: colonnade_lancer + blight_stalker + ash_caster | Level 5: clear solemn climb.
+    const packRoster: ReadonlyArray<readonly [number, number, string]> =
+      def.index === 1
+        ? [
+            [-2.4, -1.2, 'hollow_husk'],
+            [2.6, 0.8, 'hollow_husk'],
+            [0.4, 3.0, 'ash_caster'],
+          ]
+        : def.index === 2
+          ? [
+              [-2.5, -1.0, 'blight_stalker'],
+              [2.4, 0.8, 'hollow_husk'],
+              [0.3, 3.2, 'ash_caster'],
+            ]
+          : [
+              [-2.6, -1.0, 'colonnade_lancer'],
+              [2.6, 0.8, 'blight_stalker'],
+              [0.2, 3.4, 'ash_caster'],
+            ];
+
     for (let sIdx = 0; sIdx < world.skirmishNodes.length; sIdx++) {
       const sk = world.skirmishNodes[sIdx];
       const group = `skirmish_${sIdx + 1}`;
-      const offsets: ReadonlyArray<readonly [number, number, string]> = [
-        [-2.4, -1.2, 'blight_stalker'],
-        [2.6, 0.8, 'blight_stalker'],
-        [0.4, 2.8, 'spore_spitter'],
-      ];
-      const count = Math.min(sk.packSize, offsets.length);
+      const count = Math.min(sk.packSize, packRoster.length);
       for (let k = 0; k < count; k++) {
-        const [ox, oy, assetId] = offsets[k];
+        const [ox, oy, assetId] = packRoster[k];
         entities.push({
           id: `${def.id}_${group}_${k + 1}`,
           kind: 'enemy',
@@ -137,19 +155,25 @@ export class LevelManager {
       });
     }
 
-    // 3. Off-map Mini-Dungeon elite guard (when dungeon.guard === true).
+    // 3. Off-map Mini-Dungeon elite guard placed dynamically at the generated layout's guard socket:
+    //    Level 1 (Drowned Cellar) -> hollow_husk elite; Levels 2 & 4 -> colonnade_lancer elite.
     if (def.dungeon.guard) {
+      const dungeonLayout = generateDungeonLayout(def.seed, def.index);
+      const isL1Cellar = def.index === 1;
       entities.push({
         id: `${def.id}_dungeon_guard`,
         kind: 'enemy',
-        assetId: 'blight_sentinel',
-        x: DUNGEON_CHAMBER.guardX,
-        y: DUNGEON_CHAMBER.guardZ,
+        assetId: isL1Cellar ? 'hollow_husk' : 'colonnade_lancer',
+        x: dungeonLayout.guardX,
+        y: dungeonLayout.guardZ,
         group: 'dungeon_guard',
+        bossMaxHp: isL1Cellar ? 110 : def.index === 2 ? 135 : 155,
+        bossScale: isL1Cellar ? 1.24 : def.index === 2 ? 1.15 : 1.20,
+        bossDamage: isL1Cellar ? 18 : def.index === 2 ? 19 : 22,
       });
     }
 
-    // 4. Boss encounter seated cleanly at the center of the flattened north boss arena.
+    // 4. Multi-stage boss encounter seated cleanly at the center of the flattened north boss arena.
     const b = def.boss;
     entities.push({
       id: b.id,
@@ -158,6 +182,8 @@ export class LevelManager {
       x: world.bossArena.x,
       y: world.bossArena.z,
       group: 'boss',
+      bossId: b.bossId,
+      bossArenaRadius: def.terrain.bossArenaRadius,
       bossName: b.barTitle,
       bossSubtitle: b.barSubtitle,
       bossMaxHp: b.maxHp,
@@ -216,8 +242,14 @@ export class LevelManager {
         x: 0,
         y: 1.5,
         group: 'boss',
+        bossId: def.boss.bossId,
+        bossArenaRadius: def.terrain.bossArenaRadius,
         bossName: def.boss.barTitle,
         bossSubtitle: def.boss.barSubtitle,
+        bossMaxHp: def.boss.maxHp,
+        bossScale: def.boss.scale,
+        bossDamage: def.boss.damage,
+        bossSpeed: def.boss.speed,
       },
     ];
 
@@ -250,6 +282,11 @@ export class LevelManager {
   /** Mid-path (or wheatfield-edge) recessed gothic dungeon archway socket. */
   public getDungeonEntrance(): DungeonEntrance | null {
     return this.valleyWorld?.dungeonEntrance ?? this.activeDef?.dungeon.fixedEntrance ?? null;
+  }
+
+  /** Active seeded procedural off-map mini-dungeon layout (archetype, bounds, sockets, torches). */
+  public getDungeonLayout(): DungeonLayout | null {
+    return this.dungeonLayout;
   }
 
   /**
@@ -389,6 +426,10 @@ export class LevelManager {
     } else {
       this.valleyWorld = null;
     }
+
+    this.dungeonLayout = this.activeDef
+      ? generateDungeonLayout(data.forestSeed || this.activeDef.seed, this.activeDef.index)
+      : null;
 
     // Seed engine renderConfig with the active level's V2.2 lighting defaults BEFORE layer construction
     // so GrassLayer flowers, Fog, Forest spires, and Ground start with exact biome values on frame 1.
@@ -840,7 +881,9 @@ export class LevelManager {
       ? {
           extraDungeonEntrance: procWorld ? null : (this.activeDef?.dungeon.fixedEntrance ?? null),
           includeOffMapChamber: true,
-          seed: this.activeDef?.seed ?? 1337,
+          dungeonLayout: this.dungeonLayout,
+          levelIndex: this.activeDef?.index ?? 1,
+          seed: this.data.forestSeed || this.activeDef?.seed || 1337,
         }
       : undefined;
     if (this.worldModels) {

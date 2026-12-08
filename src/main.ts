@@ -13,6 +13,7 @@ const level = new LevelManager(engine);
 engine.setLevelManager(level);
 
 level.loadLevel(LevelManager.createLevel('act1_hollow'), false);
+engine.warmupShaders();
 
 engine.start();
 

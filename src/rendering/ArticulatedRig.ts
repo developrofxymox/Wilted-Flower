@@ -1,8 +1,28 @@
 import * as THREE from 'three';
 import { applyV2SurfacePatch, untrackV2Materials } from './ProceduralNormals';
 
-export type RigAnimationState = 'idle' | 'run' | 'dash' | 'slash' | 'parry' | 'stagger';
-export type RigHeadStyle = 'hood_visor' | 'helm' | 'kasa' | 'hood';
+export type RigAnimationState =
+  | 'idle'
+  | 'run'
+  | 'dash'
+  | 'slash'
+  | 'thrust'
+  | 'slam'
+  | 'spiral_cast'
+  | 'phase_shift'
+  | 'parry'
+  | 'stagger';
+export type RigHeadStyle = 'hood_visor' | 'helm' | 'kasa' | 'hood' | 'crown';
+export type RigWeaponStyle =
+  | 'none'
+  | 'odachi'
+  | 'cleaver'
+  | 'twin_sickles'
+  | 'amber_staff'
+  | 'longspear'
+  | 'greatsword'
+  | 'broken_greatsword'
+  | 'crescent_shears';
 
 export interface RigStyleConfig {
   /** Overall character height multiplier (1.0 ~= 1.90 world units). */
@@ -11,11 +31,15 @@ export interface RigStyleConfig {
   shoulderWidth: number;
   /** Torso silhouette width multiplier. */
   torsoWidth: number;
+  /** Optional resting forward torso hunch in radians (e.g. hunched husks). */
+  hunchPitch?: number;
   /** Matte dark under-cloth / tunic / cloak hex color (default #131820). */
   clothColor: number;
   /** Bright metallic trim / pauldrons / visor / blade hex color (default #b8c8dc). */
   armorColor: number;
-  /** Headwear silhouette style (reusable across Traveler, Ronin, and NPCs). */
+  /** Optional accent belt/sash/emissive trim hex color (e.g. Ronin crimson sash or Sovereign pale gold). */
+  accentColor?: number;
+  /** Headwear silhouette style (reusable across Traveler, Ronin, bosses, and NPCs). */
   headStyle: RigHeadStyle;
   /** Asymmetric left shoulder pauldron scale (0 hides left pauldron). */
   leftPauldronScale: number;
@@ -31,6 +55,8 @@ export interface RigStyleConfig {
   lanternColor: number;
   /** Attach a built-in tapered moonlit odachi directly inside rightHandSocket. */
   attachOdachi: boolean;
+  /** Optional shared-geometry weapon loadout for enemy/boss archetypes. */
+  weaponStyle?: RigWeaponStyle;
 }
 
 export const PLAYER_TRAVELER_RIG_STYLE: Readonly<RigStyleConfig> = {
@@ -132,6 +158,26 @@ interface SharedRigGeometries {
   odachiBlade: THREE.BufferGeometry;
   odachiFuller: THREE.BufferGeometry;
   odachiTip: THREE.BufferGeometry;
+  // Shared enemy archetype weapon geometries (allocated once, zero extra buffers per instance).
+  cleaverBlade: THREE.BufferGeometry;
+  cleaverSpine: THREE.BufferGeometry;
+  sickleHandle: THREE.BufferGeometry;
+  sickleBlade: THREE.BufferGeometry;
+  staffShaft: THREE.BufferGeometry;
+  staffCrown: THREE.BufferGeometry;
+  staffOrb: THREE.BufferGeometry;
+  spearShaft: THREE.BufferGeometry;
+  spearCollar: THREE.BufferGeometry;
+  spearHead: THREE.BufferGeometry;
+  // Shared boss crown & weapon geometries (allocated once, zero extra buffers per instance).
+  crownBand: THREE.BufferGeometry;
+  crownSpire: THREE.BufferGeometry;
+  greatswordGuard: THREE.BufferGeometry;
+  greatswordBlade: THREE.BufferGeometry;
+  greatswordFuller: THREE.BufferGeometry;
+  brokenGreatswordBlade: THREE.BufferGeometry;
+  brokenGreatswordCore: THREE.BufferGeometry;
+  shearBlade: THREE.BufferGeometry;
 }
 
 let cachedGeos: SharedRigGeometries | null = null;
@@ -184,6 +230,90 @@ function getSharedRigGeometries(): SharedRigGeometries {
   });
   odachiBlade.translate(0, 0.44, -0.018);
 
+  // Broad rusted cleaver blade (hollow_husk)
+  const cleaverShape = new THREE.Shape();
+  cleaverShape.moveTo(-0.04, 0);
+  cleaverShape.lineTo(0.11, 0);
+  cleaverShape.lineTo(0.19, 0.72);
+  cleaverShape.lineTo(0.13, 0.96);
+  cleaverShape.lineTo(-0.03, 0.88);
+  cleaverShape.closePath();
+  const cleaverBlade = new THREE.ExtrudeGeometry(cleaverShape, {
+    depth: 0.048,
+    bevelEnabled: false,
+  });
+  cleaverBlade.translate(0, 0.34, -0.024);
+
+  // Curved pale bone-silver sickle blade (blight_stalker twin sickles)
+  const sickleShape = new THREE.Shape();
+  sickleShape.moveTo(-0.02, 0);
+  sickleShape.lineTo(0.05, 0);
+  sickleShape.lineTo(0.16, 0.28);
+  sickleShape.lineTo(0.24, 0.56);
+  sickleShape.lineTo(0.04, 0.68);
+  sickleShape.lineTo(-0.06, 0.54);
+  sickleShape.lineTo(0.10, 0.48);
+  sickleShape.lineTo(0.04, 0.24);
+  sickleShape.closePath();
+  const sickleBlade = new THREE.ExtrudeGeometry(sickleShape, {
+    depth: 0.034,
+    bevelEnabled: false,
+  });
+  sickleBlade.translate(0, 0.26, -0.017);
+
+  // Heavy jagged greatsword blade (The Hollow Sentinel)
+  const gsShape = new THREE.Shape();
+  gsShape.moveTo(-0.085, 0);
+  gsShape.lineTo(0.085, 0);
+  gsShape.lineTo(0.11, 0.42);
+  gsShape.lineTo(0.075, 0.56);
+  gsShape.lineTo(0.105, 0.96);
+  gsShape.lineTo(0.06, 1.38);
+  gsShape.lineTo(0.0, 1.62);
+  gsShape.lineTo(-0.065, 1.36);
+  gsShape.lineTo(-0.095, 0.88);
+  gsShape.lineTo(-0.07, 0.48);
+  gsShape.closePath();
+  const greatswordBlade = new THREE.ExtrudeGeometry(gsShape, {
+    depth: 0.056,
+    bevelEnabled: false,
+  });
+  greatswordBlade.translate(0, 0.44, -0.028);
+
+  // Radiant broken royal greatsword blade (The Pale Sovereign)
+  const bgsShape = new THREE.Shape();
+  bgsShape.moveTo(-0.095, 0);
+  bgsShape.lineTo(0.095, 0);
+  bgsShape.lineTo(0.115, 0.78);
+  bgsShape.lineTo(0.055, 1.24);
+  bgsShape.lineTo(0.02, 1.12);
+  bgsShape.lineTo(-0.04, 1.38);
+  bgsShape.lineTo(-0.09, 1.16);
+  bgsShape.lineTo(-0.11, 0.72);
+  bgsShape.closePath();
+  const brokenGreatswordBlade = new THREE.ExtrudeGeometry(bgsShape, {
+    depth: 0.052,
+    bevelEnabled: false,
+  });
+  brokenGreatswordBlade.translate(0, 0.44, -0.026);
+
+  // Long curved crescent shear blade (The Blind Gardener)
+  const shearShape = new THREE.Shape();
+  shearShape.moveTo(-0.03, 0);
+  shearShape.lineTo(0.06, 0);
+  shearShape.lineTo(0.22, 0.44);
+  shearShape.lineTo(0.32, 0.86);
+  shearShape.lineTo(0.12, 1.08);
+  shearShape.lineTo(-0.04, 0.94);
+  shearShape.lineTo(0.14, 0.76);
+  shearShape.lineTo(0.07, 0.36);
+  shearShape.closePath();
+  const shearBlade = new THREE.ExtrudeGeometry(shearShape, {
+    depth: 0.038,
+    bevelEnabled: false,
+  });
+  shearBlade.translate(0, 0.28, -0.019);
+
   cachedGeos = {
     pelvis: createShiftedGeo(new THREE.CylinderGeometry(0.16, 0.19, 0.22, 8), 0, 0.02, 0),
     belt: createShiftedGeo(new THREE.CylinderGeometry(0.195, 0.205, 0.075, 8), 0, 0.11, 0),
@@ -200,7 +330,7 @@ function getSharedRigGeometries(): SharedRigGeometries {
     visorBrow: createShiftedGeo(new THREE.BoxGeometry(0.23, 0.068, 0.14), 0, 0.135, 0.11),
     helmDome: createShiftedGeo(new THREE.SphereGeometry(0.165, 10, 8), 0, 0.13, 0.0),
     helmCrest: createShiftedGeo(new THREE.BoxGeometry(0.045, 0.12, 0.26), 0, 0.26, -0.02),
-    kasaCone: createShiftedGeo(new THREE.ConeGeometry(0.46, 0.18, 12), 0, 0.26, 0.0),
+    kasaCone: createShiftedGeo(new THREE.ConeGeometry(0.54, 0.22, 12), 0, 0.27, 0.0),
     pauldronDome: createShiftedGeo(
       new THREE.SphereGeometry(0.14, 9, 6, 0, Math.PI * 2, 0, Math.PI * 0.62),
       0,
@@ -228,6 +358,24 @@ function getSharedRigGeometries(): SharedRigGeometries {
     odachiBlade,
     odachiFuller: createShiftedGeo(new THREE.BoxGeometry(0.034, 0.78, 0.046), -0.008, 0.84, 0),
     odachiTip: createShiftedGeo(new THREE.ConeGeometry(0.032, 0.24, 4), 0.005, 1.56, 0),
+    cleaverBlade,
+    cleaverSpine: createShiftedGeo(new THREE.BoxGeometry(0.055, 0.90, 0.062), -0.025, 0.78, 0),
+    sickleHandle: createShiftedGeo(new THREE.CylinderGeometry(0.028, 0.034, 0.30, 6), 0, 0.14, 0),
+    sickleBlade,
+    staffShaft: createShiftedGeo(new THREE.CylinderGeometry(0.032, 0.040, 1.85, 6), 0, 0.62, 0),
+    staffCrown: createShiftedGeo(new THREE.TorusGeometry(0.13, 0.028, 6, 10), 0, 1.58, 0),
+    staffOrb: createShiftedGeo(new THREE.OctahedronGeometry(0.105, 0), 0, 1.58, 0),
+    spearShaft: createShiftedGeo(new THREE.CylinderGeometry(0.028, 0.032, 2.05, 6), 0, 0.72, 0),
+    spearCollar: createShiftedGeo(new THREE.CylinderGeometry(0.058, 0.045, 0.12, 6), 0, 1.72, 0),
+    spearHead: createShiftedGeo(new THREE.ConeGeometry(0.068, 0.48, 4), 0, 2.00, 0),
+    crownBand: createShiftedGeo(new THREE.CylinderGeometry(0.18, 0.165, 0.075, 8), 0, 0.22, 0),
+    crownSpire: createShiftedGeo(new THREE.ConeGeometry(0.034, 0.19, 4), 0, 0.32, 0),
+    greatswordGuard: createShiftedGeo(new THREE.BoxGeometry(0.42, 0.08, 0.14), 0, 0.42, 0),
+    greatswordBlade,
+    greatswordFuller: createShiftedGeo(new THREE.BoxGeometry(0.046, 1.15, 0.066), 0, 1.04, 0),
+    brokenGreatswordBlade,
+    brokenGreatswordCore: createShiftedGeo(new THREE.BoxGeometry(0.044, 1.08, 0.064), 0, 1.02, 0),
+    shearBlade,
   };
 
   return cachedGeos;
@@ -441,7 +589,13 @@ export class ArticulatedRig {
     const dampFast = 1 - Math.exp(-18 * dt);
     const dampMed = 1 - Math.exp(-12 * dt);
 
-    const moving = speedRatio > 0.05 && state !== 'dash' && state !== 'stagger';
+    const moving =
+      speedRatio > 0.05 &&
+      state !== 'dash' &&
+      state !== 'stagger' &&
+      state !== 'phase_shift' &&
+      state !== 'slam' &&
+      state !== 'spiral_cast';
     const targetRunBlend = moving ? clamp(speedRatio, 0, 1) : 0;
     this.runBlend += (targetRunBlend - this.runBlend) * dampMed;
 
@@ -490,6 +644,77 @@ export class ArticulatedRig {
       rKneeX = 0.32;
       lFootX = -0.08;
       rFootX = -0.08;
+    } else if (state === 'slam') {
+      // Overhead leap/heft during windup (0..0.38), crushing drop on impact (0.38..0.70).
+      if (progress < 0.38) {
+        const u = smoothstep(0, 0.38, progress);
+        pelvisYOffset = lerp(0, 0.10, u);
+        lHipX = -0.18 * u;
+        rHipX = 0.22 * u;
+        lKneeX = 0.24 * u;
+        rKneeX = 0.26 * u;
+      } else if (progress < 0.70) {
+        const u = smoothstep(0.38, 0.70, progress);
+        pelvisYOffset = lerp(0.10, -0.18, u);
+        lHipX = lerp(-0.18, -0.52, u);
+        rHipX = lerp(0.22, 0.44, u);
+        lKneeX = lerp(0.24, 0.72, u);
+        rKneeX = lerp(0.26, 0.68, u);
+      } else {
+        const u = smoothstep(0.70, 1.0, progress);
+        pelvisYOffset = lerp(-0.18, 0, u);
+        lHipX = lerp(-0.52, -0.08, u);
+        rHipX = lerp(0.44, 0.10, u);
+        lKneeX = lerp(0.72, 0.14, u);
+        rKneeX = lerp(0.68, 0.14, u);
+      }
+    } else if (state === 'thrust') {
+      // Deep fencing/lancer lunge stance during active piercing thrust.
+      if (progress < 0.30) {
+        const u = smoothstep(0, 0.30, progress);
+        pelvisYOffset = -0.06 * u;
+        pelvisYaw = -0.35 * u;
+        lHipX = -0.20 * u;
+        rHipX = 0.28 * u;
+        lKneeX = 0.30 * u;
+        rKneeX = 0.38 * u;
+      } else if (progress < 0.68) {
+        const u = smoothstep(0.30, 0.68, progress);
+        pelvisYOffset = lerp(-0.06, -0.16, u);
+        pelvisYaw = lerp(-0.35, 0.24, u);
+        lHipX = lerp(-0.20, -0.72, u);
+        rHipX = lerp(0.28, 0.64, u);
+        lKneeX = lerp(0.30, 0.78, u);
+        rKneeX = lerp(0.38, 0.56, u);
+      } else {
+        const u = smoothstep(0.68, 1.0, progress);
+        pelvisYOffset = lerp(-0.16, 0, u);
+        pelvisYaw = lerp(0.24, 0, u);
+        lHipX = lerp(-0.72, -0.08, u);
+        rHipX = lerp(0.64, 0.10, u);
+        lKneeX = lerp(0.78, 0.14, u);
+        rKneeX = lerp(0.56, 0.14, u);
+      }
+    } else if (state === 'spiral_cast') {
+      // Wide grounded channeling stance.
+      pelvisYOffset = -0.05 + Math.sin(progress * Math.PI * 4) * 0.02;
+      lHipX = -0.18;
+      rHipX = 0.18;
+      lKneeX = 0.26;
+      rKneeX = 0.26;
+    } else if (state === 'phase_shift') {
+      // Crouch gather (0..0.35) then explosive rising eruption (0.35..1.0).
+      if (progress < 0.35) {
+        const u = smoothstep(0, 0.35, progress);
+        pelvisYOffset = -0.16 * u;
+        lKneeX = 0.52 * u;
+        rKneeX = 0.52 * u;
+      } else {
+        const u = smoothstep(0.35, 1.0, progress);
+        pelvisYOffset = lerp(-0.16, 0.06, u);
+        lKneeX = lerp(0.52, 0.10, u);
+        rKneeX = lerp(0.52, 0.10, u);
+      }
     } else if (state === 'stagger') {
       // Recoil step back.
       const recoil = Math.sin(progress * Math.PI);
@@ -513,7 +738,8 @@ export class ArticulatedRig {
     // 2. UPPER BODY TARGETS (Torso, Head, Arms, Weapon Hand Socket)
     // ------------------------------------------------------------------
     // Base idle / run targets: blade held low and slightly angled at the right side.
-    let tPitch = (0.04 + idleBreath * 0.025) * (1 - rb) + 0.22 * rb;
+    const baseHunch = this.style.hunchPitch ?? 0;
+    let tPitch = baseHunch + (0.04 + idleBreath * 0.025) * (1 - rb) + 0.22 * rb;
     let tYaw = -pelvisYaw - swing * 0.15 * rb;
     let tRoll = -swing * 0.04 * rb;
     let hPitch = -tPitch * 0.45;
@@ -619,6 +845,145 @@ export class ArticulatedRig {
         lsZ = lerp(0.28, 0.14, u);
         leX = lerp(-0.34, -0.24, u);
         cloakExtraYaw = lerp(0.45, 0.0, u);
+      }
+    } else if (state === 'thrust') {
+      // Crisp piercing spear/blade thrust: coil back (0..0.30), drive forward (0.30..0.68), recover.
+      poseDamp = 1 - Math.exp(-34 * dt);
+      if (progress < 0.30) {
+        const u = smoothstep(0, 0.30, progress);
+        tPitch = baseHunch + lerp(0.08, 0.22, u);
+        tYaw = -pelvisYaw + lerp(0, -0.58, u);
+        hYaw = lerp(0, 0.42, u);
+        rsX = lerp(-0.20, 0.52, u);
+        rsY = lerp(-0.14, -0.35, u);
+        rsZ = lerp(-0.18, -0.30, u);
+        reX = lerp(-0.36, -1.25, u);
+        rhX = lerp(0.16, 0.28, u);
+        rhY = lerp(-0.22, 0.05, u);
+        rhZ = lerp(0.18, 0.05, u);
+        lsX = lerp(0.08, -0.95, u);
+        lsZ = lerp(0.14, 0.16, u);
+        leX = lerp(-0.24, -0.25, u);
+        cloakExtraYaw = -0.24 * u;
+      } else if (progress < 0.68) {
+        const u = smoothstep(0.30, 0.68, progress);
+        tPitch = baseHunch + lerp(0.22, 0.42, u);
+        tYaw = -pelvisYaw + lerp(-0.58, 0.48, u);
+        hYaw = lerp(0.42, -0.32, u);
+        rsX = lerp(0.52, -1.52, u);
+        rsY = lerp(-0.35, 0.14, u);
+        rsZ = lerp(-0.30, -0.06, u);
+        reX = lerp(-1.25, -0.06, u);
+        rhX = lerp(0.28, 0.04, u);
+        rhY = lerp(0.05, 0.0, u);
+        rhZ = lerp(0.05, 0.0, u);
+        lsX = lerp(-0.95, 0.62, u);
+        lsZ = lerp(0.16, 0.34, u);
+        leX = lerp(-0.25, -0.35, u);
+        cloakExtraPitch = 0.48 * Math.sin(u * Math.PI);
+        cloakExtraYaw = lerp(-0.24, 0.32, u);
+      } else {
+        const u = smoothstep(0.68, 1.0, progress);
+        tPitch = baseHunch + lerp(0.42, 0.08, u);
+        tYaw = -pelvisYaw + lerp(0.48, 0.0, u);
+        rsX = lerp(-1.52, -0.20, u);
+        rsY = lerp(0.14, -0.14, u);
+        rsZ = lerp(-0.06, -0.18, u);
+        reX = lerp(-0.06, -0.36, u);
+        rhX = lerp(0.04, 0.16, u);
+        rhY = lerp(0.0, -0.22, u);
+        rhZ = lerp(0.0, 0.18, u);
+        lsX = lerp(0.62, 0.08, u);
+        lsZ = lerp(0.34, 0.14, u);
+        leX = lerp(-0.35, -0.24, u);
+      }
+    } else if (state === 'slam') {
+      // Heavy overhead weapon slam: hoist overhead (0..0.38), crush earthward (0.38..0.70), recover.
+      poseDamp = 1 - Math.exp(-30 * dt);
+      if (progress < 0.38) {
+        const u = smoothstep(0, 0.38, progress);
+        tPitch = baseHunch + lerp(0.06, -0.22, u);
+        hPitch = lerp(0, 0.18, u);
+        rsX = lerp(-0.20, -2.55, u);
+        rsY = lerp(-0.14, 0.12, u);
+        rsZ = lerp(-0.18, -0.14, u);
+        reX = lerp(-0.36, -0.52, u);
+        rhX = lerp(0.16, -0.26, u);
+        lsX = lerp(0.08, -2.20, u);
+        lsZ = lerp(0.14, 0.24, u);
+        leX = lerp(-0.24, -0.58, u);
+        cloakExtraPitch = -0.10 * u;
+      } else if (progress < 0.70) {
+        const u = smoothstep(0.38, 0.70, progress);
+        tPitch = baseHunch + lerp(-0.22, 0.56, u);
+        hPitch = lerp(0.18, -0.24, u);
+        rsX = lerp(-2.55, -0.44, u);
+        rsY = lerp(0.12, 0.10, u);
+        rsZ = lerp(-0.14, -0.06, u);
+        reX = lerp(-0.52, -0.18, u);
+        rhX = lerp(-0.26, 0.42, u);
+        lsX = lerp(-2.20, -0.48, u);
+        lsZ = lerp(0.24, 0.18, u);
+        leX = lerp(-0.58, -0.24, u);
+        cloakExtraPitch = 0.62 * Math.sin(u * Math.PI);
+      } else {
+        const u = smoothstep(0.70, 1.0, progress);
+        tPitch = baseHunch + lerp(0.56, 0.08, u);
+        rsX = lerp(-0.44, -0.20, u);
+        reX = lerp(-0.18, -0.36, u);
+        rhX = lerp(0.42, 0.16, u);
+        lsX = lerp(-0.48, 0.08, u);
+        lsZ = lerp(0.18, 0.14, u);
+        leX = lerp(-0.24, -0.24, u);
+      }
+    } else if (state === 'spiral_cast') {
+      // Wide-armed bullet-hell channeling stance with rhythmic torso sweep.
+      poseDamp = 1 - Math.exp(-22 * dt);
+      const sway = Math.sin(progress * Math.PI * 4);
+      tPitch = baseHunch - 0.08;
+      tYaw = -pelvisYaw + sway * 0.44;
+      tRoll = -sway * 0.10;
+      hPitch = -0.10;
+      rsX = -1.32;
+      rsY = 0.25 + sway * 0.25;
+      rsZ = -0.82;
+      reX = -0.28;
+      rhX = -0.12;
+      rhZ = -0.24;
+      lsX = -1.32;
+      lsY = -0.25 + sway * 0.25;
+      lsZ = 0.82;
+      leX = -0.28;
+      cloakExtraPitch = 0.44;
+      cloakExtraYaw = -sway * 0.38;
+    } else if (state === 'phase_shift') {
+      // Dramatic 0.85s phase transition: gather inward (0..0.35), erupt arms wide (0.35..1.0).
+      poseDamp = 1 - Math.exp(-26 * dt);
+      if (progress < 0.35) {
+        const u = smoothstep(0, 0.35, progress);
+        tPitch = baseHunch + lerp(0.08, 0.34, u);
+        hPitch = 0.24 * u;
+        rsX = lerp(-0.20, -1.05, u);
+        rsY = lerp(-0.14, 0.65, u);
+        rsZ = lerp(-0.18, 0.22, u);
+        reX = lerp(-0.36, -1.15, u);
+        lsX = lerp(0.08, -1.05, u);
+        lsY = lerp(0, -0.65, u);
+        lsZ = lerp(0.14, -0.22, u);
+        leX = lerp(-0.24, -1.15, u);
+      } else {
+        const u = smoothstep(0.35, 1.0, progress);
+        tPitch = baseHunch + lerp(0.34, -0.28, u);
+        hPitch = lerp(0.24, -0.32, u);
+        rsX = lerp(-1.05, -1.65, u);
+        rsY = lerp(0.65, -0.45, u);
+        rsZ = lerp(0.22, -1.05, u);
+        reX = lerp(-1.15, -0.12, u);
+        lsX = lerp(-1.05, -1.65, u);
+        lsY = lerp(-0.65, 0.45, u);
+        lsZ = lerp(-0.22, 1.05, u);
+        leX = lerp(-1.15, -0.12, u);
+        cloakExtraPitch = 0.72 * Math.sin(u * Math.PI);
       }
     } else if (state === 'parry') {
       // Shoulders squared, weapon snapped diagonally across chest guard.
@@ -789,8 +1154,26 @@ export function createArticulatedRig(
   const pelvis = new THREE.Group();
   pelvis.name = 'pelvis';
   pelvis.position.set(0, pelvisBaseY, 0);
+  const accentMat =
+    style.accentColor !== undefined
+      ? new THREE.MeshPhongMaterial({
+          color: style.accentColor,
+          specular: 0xffe8b8,
+          shininess: 22,
+          flatShading: false,
+        })
+      : null;
+  if (accentMat) {
+    applyV2SurfacePatch(accentMat, {
+      normalKind: 'armor',
+      normalScale: 0.9,
+      isCharacter: true,
+    });
+    applyCharacterSpecularShoulder(accentMat);
+    ownedMaterials.push(accentMat);
+  }
   addMesh(pelvis, g.pelvis, clothMat, 0, 0, 0, 0, 0, 0, style.torsoWidth, 1, 1);
-  addMesh(pelvis, g.belt, armorMat, 0, 0, 0, 0, 0, 0, style.torsoWidth, 1, 1);
+  addMesh(pelvis, g.belt, accentMat ?? armorMat, 0, 0, 0, 0, 0, 0, style.torsoWidth, 1, 1);
   addMesh(pelvis, g.beltBuckle, armorMat);
   // Layered dark tunic skirts hanging below the belt.
   addMesh(pelvis, g.tunicSkirtFront, clothMat, 0, 0.06, 0.14, -0.08, 0, 0, style.torsoWidth, 1, 1);
@@ -840,6 +1223,24 @@ export function createArticulatedRig(
   } else if (style.headStyle === 'kasa') {
     addMesh(head, g.kasaCone, armorMat);
     addMesh(head, g.visorBrow, clothMat, 0, -0.02, 0.0);
+  } else if (style.headStyle === 'crown') {
+    // Cracked radiant royal crown (The Pale Sovereign): 5 uneven spires around a glowing band.
+    const crownMat = new THREE.MeshStandardMaterial({
+      color: style.armorColor,
+      emissive: style.armorColor,
+      emissiveIntensity: 0.48,
+      roughness: 0.28,
+      metalness: 0.4,
+      flatShading: true,
+    });
+    ownedMaterials.push(crownMat);
+    addMesh(head, g.helmDome, clothMat, 0, -0.01, 0, 0, 0, 0, 0.96, 0.96, 0.96);
+    addMesh(head, g.crownBand, crownMat);
+    addMesh(head, g.crownSpire, crownMat, 0, 0.02, 0.16, 0.14, 0, 0, 1.0, 1.25, 1.0);
+    addMesh(head, g.crownSpire, crownMat, -0.14, 0.0, 0.09, 0.08, 0, 0.18, 0.9, 1.05, 0.9);
+    addMesh(head, g.crownSpire, crownMat, 0.14, -0.02, 0.09, 0.08, 0, -0.22, 0.85, 0.72, 0.85);
+    addMesh(head, g.crownSpire, crownMat, -0.12, -0.01, -0.11, -0.12, 0, 0.15, 0.85, 0.92, 0.85);
+    addMesh(head, g.crownSpire, crownMat, 0.12, -0.01, -0.11, -0.12, 0, -0.15, 0.85, 0.95, 0.85);
   } else {
     addMesh(head, g.hoodShell, clothMat);
     addMesh(head, g.hoodPeak, clothMat, 0, 0, 0, -0.4, 0, 0);
@@ -927,7 +1328,10 @@ export function createArticulatedRig(
   bladeTipAnchor.position.set(0, 0, -1.66); // Tip of odachi in weaponMount space
   weaponMount.add(bladeTipAnchor);
 
-  if (style.attachOdachi) {
+  const weaponStyle: RigWeaponStyle =
+    style.weaponStyle ?? (style.attachOdachi ? 'odachi' : 'none');
+
+  if (weaponStyle === 'odachi') {
     const odachi = createMoonlitOdachiModel(style.armorColor, style.clothColor);
     odachi.rotation.x = -Math.PI / 2;
     odachi.traverse((node) => {
@@ -937,6 +1341,99 @@ export function createArticulatedRig(
       }
     });
     weaponMount.add(odachi);
+  } else if (weaponStyle === 'cleaver') {
+    const cleaver = new THREE.Group();
+    cleaver.rotation.x = -Math.PI / 2;
+    addMesh(cleaver, g.odachiGrip, clothMat);
+    addMesh(cleaver, g.cleaverBlade, armorMat);
+    addMesh(cleaver, g.cleaverSpine, clothMat);
+    weaponMount.add(cleaver);
+  } else if (weaponStyle === 'twin_sickles') {
+    const rightSickle = new THREE.Group();
+    rightSickle.rotation.x = -Math.PI / 2;
+    addMesh(rightSickle, g.sickleHandle, clothMat);
+    addMesh(rightSickle, g.sickleBlade, armorMat);
+    weaponMount.add(rightSickle);
+
+    const leftMount = new THREE.Group();
+    leftMount.position.set(-0.01, -0.02, 0.04);
+    leftMount.rotation.x = Math.PI;
+    const leftSickle = new THREE.Group();
+    leftSickle.rotation.set(-Math.PI / 2, Math.PI, 0);
+    addMesh(leftSickle, g.sickleHandle, clothMat);
+    addMesh(leftSickle, g.sickleBlade, armorMat);
+    leftMount.add(leftSickle);
+    leftArm.handSocket.add(leftMount);
+  } else if (weaponStyle === 'amber_staff') {
+    const staff = new THREE.Group();
+    staff.rotation.x = -Math.PI * 0.42;
+    const amberMat = new THREE.MeshStandardMaterial({
+      color: 0xffb84d,
+      emissive: 0xff9e2c,
+      emissiveIntensity: 1.45,
+      roughness: 0.25,
+      flatShading: true,
+    });
+    ownedMaterials.push(amberMat);
+    addMesh(staff, g.staffShaft, clothMat);
+    addMesh(staff, g.staffCrown, armorMat);
+    addMesh(staff, g.staffOrb, amberMat, 0, 0, 0, 0, 0, 0, 1, 1, 1, true);
+    weaponMount.add(staff);
+  } else if (weaponStyle === 'longspear') {
+    const spear = new THREE.Group();
+    spear.rotation.x = -Math.PI / 2;
+    addMesh(spear, g.spearShaft, clothMat);
+    addMesh(spear, g.spearCollar, armorMat);
+    addMesh(spear, g.spearHead, armorMat);
+    weaponMount.add(spear);
+  } else if (weaponStyle === 'greatsword') {
+    const gs = new THREE.Group();
+    gs.rotation.x = -Math.PI / 2;
+    addMesh(gs, g.odachiPommel, armorMat);
+    addMesh(gs, g.odachiGrip, clothMat);
+    addMesh(gs, g.greatswordGuard, armorMat);
+    const blade = addMesh(gs, g.greatswordBlade, armorMat);
+    blade.userData.isBlade = true;
+    addMesh(gs, g.greatswordFuller, clothMat);
+    weaponMount.add(gs);
+  } else if (weaponStyle === 'broken_greatsword') {
+    const bgs = new THREE.Group();
+    bgs.rotation.x = -Math.PI / 2;
+    const radiantMat = new THREE.MeshStandardMaterial({
+      color: style.armorColor,
+      emissive: style.armorColor,
+      emissiveIntensity: 0.58,
+      roughness: 0.24,
+      metalness: 0.35,
+      flatShading: true,
+    });
+    ownedMaterials.push(radiantMat);
+    addMesh(bgs, g.odachiPommel, armorMat);
+    addMesh(bgs, g.odachiGrip, clothMat);
+    addMesh(bgs, g.greatswordGuard, armorMat);
+    const blade = addMesh(bgs, g.brokenGreatswordBlade, armorMat);
+    blade.userData.isBlade = true;
+    const core = addMesh(bgs, g.brokenGreatswordCore, radiantMat, 0, 0, 0, 0, 0, 0, 1, 1, 1, true);
+    core.userData.isBlade = true;
+    weaponMount.add(bgs);
+  } else if (weaponStyle === 'crescent_shears') {
+    const rightShear = new THREE.Group();
+    rightShear.rotation.x = -Math.PI / 2;
+    addMesh(rightShear, g.sickleHandle, clothMat);
+    const rBlade = addMesh(rightShear, g.shearBlade, armorMat);
+    rBlade.userData.isBlade = true;
+    weaponMount.add(rightShear);
+
+    const leftMount = new THREE.Group();
+    leftMount.position.set(-0.01, -0.02, 0.04);
+    leftMount.rotation.x = Math.PI;
+    const leftShear = new THREE.Group();
+    leftShear.rotation.set(-Math.PI / 2, Math.PI, 0);
+    addMesh(leftShear, g.sickleHandle, clothMat);
+    const lBlade = addMesh(leftShear, g.shearBlade, armorMat);
+    lBlade.userData.isBlade = true;
+    leftMount.add(leftShear);
+    leftArm.handSocket.add(leftMount);
   }
 
   // --- Legs: leftHip -> leftKnee -> leftFoot, rightHip -> rightKnee -> rightFoot ---

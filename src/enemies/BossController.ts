@@ -1,0 +1,846 @@
+import type { Enemy } from '../core/EnemyManager';
+import type { FanParryMode, HazardPool } from '../combat/HazardPool';
+import type { RigAnimationState } from '../rendering/ArticulatedRig';
+
+export type BossAttackKind =
+  | 'arc'
+  | 'thrust'
+  | 'slam_ring'
+  | 'bramble'
+  | 'radial_burst'
+  | 'fan_volley'
+  | 'spiral_barrage';
+
+export type BossWeaponKind =
+  | 'greatsword'
+  | 'broken_greatsword'
+  | 'crescent_shears'
+  | 'halberd'
+  | 'cleaver'
+  | 'staff'
+  | 'spear'
+  | 'odachi';
+
+export type BossControllerState =
+  | 'idle'
+  | 'chase'
+  | 'windup'
+  | 'active'
+  | 'recovery'
+  | 'phase_shift'
+  | 'stagger';
+
+export interface BossMoveDef {
+  id: string;
+  minPhase: number;
+  maxPhase?: number;
+  minRange: number;
+  maxRange: number;
+  weight: number;
+  windup: number;
+  active: number;
+  recovery: number;
+  /** Signed movement speed along aim direction (negative = agile retreat / backstep). */
+  lungeSpeed: number;
+  attackKind: BossAttackKind;
+  parryable: boolean;
+  chainTo?: string;
+  /** Minimum phase index required to follow `chainTo` (defaults to 0). */
+  chainMinPhase?: number;
+  bulletCount?: number;
+  bulletSpeed?: number;
+  spreadRad?: number;
+  parryEveryN?: number;
+  fanParryMode?: FanParryMode;
+  postureOnDeflect?: number;
+  damage?: number;
+  hitRadius?: number;
+  ringMaxRadius?: number;
+  brambleRadius?: number;
+  brambleCount?: number;
+  brambleActiveTime?: number;
+  /** Angular offset in radians from player vector (e.g. zigzag graze dash / feint side-step). */
+  dashAngleOffset?: number;
+  /** If true (and `phaseIndex >= beamMinPhase`), leaves a delayed golden light-beam trail along thrust vector. */
+  spawnBeamTrail?: boolean;
+  beamMinPhase?: number;
+  /** If true, places a telegraphed ground circle at the target landing spot during windup before slam_ring impact. */
+  plungeTelegraph?: boolean;
+  zoneColorHex?: number;
+}
+
+export interface BossPhaseDef {
+  thresholdHpRatio: number;
+  phaseName: string;
+  dialogueLine: string;
+  moveSpeedMult: number;
+  attackRateMult: number;
+  enableBulletHell?: boolean;
+  /** Constricts the outer N units of the boss clearing with a glowing perimeter hazard ring. */
+  constrictArenaInset?: number;
+}
+
+export interface BossArchetypeDef {
+  id: string;
+  displayName: string;
+  barTitle: string;
+  openingLine: string;
+  shrineOpeningLine?: string;
+  maxHp: number;
+  maxPosture: number;
+  scale: number;
+  baseSpeed: number;
+  aggroRange: number;
+  primaryColor: number;
+  trimColor: number;
+  weaponKind: BossWeaponKind;
+  phases: readonly BossPhaseDef[];
+  moves: readonly BossMoveDef[];
+}
+
+export interface BossCombatContext {
+  playerX: number;
+  playerZ: number;
+  foundRoninShrine: boolean;
+  hazardPool: HazardPool;
+  onOpeningLine: (speaker: string, line: string) => void;
+  onPhaseShiftPulse: (x: number, z: number, speaker: string, line: string) => void;
+  onStaggerTriggered: (x: number, z: number) => void;
+}
+
+const PHASE_SHIFT_DURATION = 0.85;
+const STAGGER_DURATION = 1.6;
+const STAGGER_DAMAGE_MULT = 1.5;
+const POSTURE_DECAY_DELAY = 4.2;
+const POSTURE_DECAY_PER_SEC = 9.0;
+const SPIRAL_STEP_INTERVAL = 0.085;
+const SPIRAL_RAD_PER_STEP = 0.44;
+
+/**
+ * Reusable data-driven multi-phase boss state machine (zero per-frame allocations).
+ * Drives opening standoff captions, phase transitions (0.85s invulnerable knockback
+ * pulse + non-blocking mid-fight dialogue + optional arena perimeter constriction),
+ * posture accumulation & 1.6s Stagger vulnerability (1.5x incoming damage),
+ * weighted move selection with `chainTo` combos, and `HazardPool` bullet-hell emission.
+ */
+export class BossController {
+  public readonly def: BossArchetypeDef;
+
+  private phaseIndex = 0;
+  private state: BossControllerState = 'idle';
+  private stateTimer = 0;
+  private stateDuration = 0;
+  private posture = 0;
+  private timeSincePostureHit = 0;
+  private activeMove: BossMoveDef | null = null;
+  private moveFired = false;
+  private moveHitConsumed = false;
+  private hasSpokenOpening = false;
+  private spiralAngle = 0;
+  private spiralAccum = 0;
+  private spiralStepCount = 0;
+  private aimDirX = 0;
+  private aimDirZ = 1;
+  private arenaX = 0;
+  private arenaZ = 0;
+  private arenaRadius = 16.0;
+  private arenaConstricted = false;
+  private rngState: number;
+
+  constructor(def: BossArchetypeDef, seed = 1337) {
+    this.def = def;
+    this.rngState = (seed ^ 0x9e3779b9) >>> 0;
+  }
+
+  public setArenaBounds(x: number, z: number, radius: number): void {
+    this.arenaX = x;
+    this.arenaZ = z;
+    this.arenaRadius = Math.max(8, radius);
+  }
+
+  public get currentPhaseIndex(): number {
+    return this.phaseIndex;
+  }
+
+  public get currentPhase(): BossPhaseDef {
+    return this.def.phases[this.phaseIndex] ?? this.def.phases[0];
+  }
+
+  public get currentState(): BossControllerState {
+    return this.state;
+  }
+
+  public get currentMove(): BossMoveDef | null {
+    return this.activeMove;
+  }
+
+  public get currentPosture(): number {
+    return this.posture;
+  }
+
+  public get postureRatio(): number {
+    return this.def.maxPosture > 0 ? Math.min(1, this.posture / this.def.maxPosture) : 0;
+  }
+
+  /** Normalized 0..1 remaining stagger window (drives pulsing white posture bar during Stagger). */
+  public get staggerRatio(): number {
+    if (this.state !== 'stagger' || this.stateDuration <= 0) return 0;
+    return Math.max(0, Math.min(1, this.stateTimer / this.stateDuration));
+  }
+
+  public get isInvulnerable(): boolean {
+    return this.state === 'phase_shift';
+  }
+
+  public get isStaggered(): boolean {
+    return this.state === 'stagger';
+  }
+
+  public get isCurrentMoveParryable(): boolean {
+    return this.activeMove ? this.activeMove.parryable : true;
+  }
+
+  public get isMoveHitConsumed(): boolean {
+    return this.moveHitConsumed;
+  }
+
+  /** Mark the opening line as already delivered (e.g. after pre-fight Ronin standoff). */
+  public markOpeningSpoken(): void {
+    this.hasSpokenOpening = true;
+  }
+
+  /** Resolve the boss's opening standoff line (respects Level 3 Buried Shrine flag). */
+  public getOpeningLine(foundRoninShrine: boolean): string {
+    if (foundRoninShrine && this.def.shrineOpeningLine) {
+      return this.def.shrineOpeningLine;
+    }
+    return this.def.openingLine;
+  }
+
+  /** Incoming damage multiplier: 0 during invulnerable phase shift, 1.5x while staggered, 1.0x otherwise. */
+  public getIncomingDamageMultiplier(): number {
+    if (this.state === 'phase_shift') return 0;
+    if (this.state === 'stagger') return STAGGER_DAMAGE_MULT;
+    return 1.0;
+  }
+
+  /** Mark a melee strike as having landed on the player so it cannot double-hit within one active window. */
+  public consumeActiveMeleeHit(): void {
+    this.moveHitConsumed = true;
+  }
+
+  /** Reset controller cleanly for a fresh encounter / retry. */
+  public reset(): void {
+    this.phaseIndex = 0;
+    this.state = 'idle';
+    this.stateTimer = 0;
+    this.stateDuration = 0;
+    this.posture = 0;
+    this.timeSincePostureHit = 0;
+    this.activeMove = null;
+    this.moveFired = false;
+    this.moveHitConsumed = false;
+    this.hasSpokenOpening = false;
+    this.spiralAngle = 0;
+    this.spiralAccum = 0;
+    this.spiralStepCount = 0;
+    this.arenaConstricted = false;
+  }
+
+  /**
+   * Handle a successful player melee parry against the boss's current parryable move:
+   * negates this hit's active hitbox (preserving multi-hit combo chains unless posture breaks)
+   * and applies posture damage.
+   */
+  public onMeleeAttackParried(
+    postureAmount: number,
+    enemy: Enemy,
+    sourceX: number,
+    sourceZ: number,
+    ctx?: BossCombatContext,
+  ): boolean {
+    this.moveHitConsumed = true;
+    enemy.attackHitRadius = 0;
+    const broke = this.addPostureDamage(postureAmount, enemy, sourceX, sourceZ, ctx);
+    if (!broke) {
+      // Crisp micro-shove on parried steel while preserving rhythmic combo follow-ups.
+      const dx = enemy.x - sourceX;
+      const dz = enemy.y - sourceZ;
+      const d = Math.hypot(dx, dz) || 1;
+      enemy.kbx += (dx / d) * 8.0;
+      enemy.kby += (dz / d) * 8.0;
+    }
+    return broke;
+  }
+
+  /**
+   * Accumulate posture damage from melee parries or deflected cyan projectiles.
+   * Crossing `maxPosture` triggers the 1.6s vulnerable Stagger state (1.5x damage).
+   */
+  public addPostureDamage(
+    amount: number,
+    enemy: Enemy,
+    sourceX: number,
+    sourceZ: number,
+    ctx?: BossCombatContext,
+  ): boolean {
+    if (amount <= 0 || this.state === 'phase_shift' || this.state === 'stagger') {
+      return false;
+    }
+    this.posture += amount;
+    this.timeSincePostureHit = 0;
+
+    if (this.posture >= this.def.maxPosture) {
+      this.posture = 0;
+      this.state = 'stagger';
+      this.stateDuration = STAGGER_DURATION;
+      this.stateTimer = STAGGER_DURATION;
+      this.activeMove = null;
+      this.moveFired = false;
+      this.moveHitConsumed = true;
+
+      enemy.staggerTimer = Math.max(enemy.staggerTimer, STAGGER_DURATION);
+      enemy.state = 'idle';
+      enemy.attackHitRadius = 0;
+      enemy.vx = 0;
+      enemy.vy = 0;
+
+      const dx = enemy.x - sourceX;
+      const dz = enemy.y - sourceZ;
+      const d = Math.hypot(dx, dz) || 1;
+      enemy.kbx += (dx / d) * 18;
+      enemy.kby += (dz / d) * 18;
+
+      ctx?.onStaggerTriggered(enemy.x, enemy.y);
+      return true;
+    }
+    return false;
+  }
+
+  /** Fill an ArticulatedRig animation pose state matching every boss move kind (zero allocations). */
+  public fillRigAnimState(out: { state: RigAnimationState; progress: number }): void {
+    const dur = this.stateDuration > 0 ? this.stateDuration : 0.4;
+    const u = Math.max(0, Math.min(1, 1 - this.stateTimer / dur));
+
+    if (this.state === 'stagger') {
+      out.state = 'stagger';
+      out.progress = u;
+      return;
+    }
+    if (this.state === 'phase_shift') {
+      out.state = 'phase_shift';
+      out.progress = u;
+      return;
+    }
+
+    const kind = this.activeMove?.attackKind;
+    if (this.state === 'windup') {
+      if (kind === 'slam_ring') {
+        out.state = 'slam';
+        out.progress = u * 0.36;
+      } else if (kind === 'thrust') {
+        out.state = 'thrust';
+        out.progress = u * 0.28;
+      } else if (kind === 'radial_burst' || kind === 'fan_volley' || kind === 'spiral_barrage') {
+        out.state = 'spiral_cast';
+        out.progress = u * 0.25;
+      } else {
+        out.state = 'slash';
+        out.progress = u * 0.22;
+      }
+      return;
+    }
+
+    if (this.state === 'active') {
+      if (kind === 'slam_ring') {
+        out.state = 'slam';
+        out.progress = 0.38 + u * 0.34;
+      } else if (kind === 'thrust') {
+        out.state = 'thrust';
+        out.progress = 0.30 + u * 0.42;
+      } else if (kind === 'radial_burst' || kind === 'fan_volley' || kind === 'spiral_barrage') {
+        out.state = 'spiral_cast';
+        out.progress = 0.25 + u * 0.75;
+      } else {
+        out.state = 'slash';
+        out.progress = 0.23 + u * 0.38;
+      }
+      return;
+    }
+
+    if (this.state === 'recovery') {
+      out.state = 'idle';
+      out.progress = u;
+      return;
+    }
+
+    out.state = this.state === 'chase' ? 'run' : 'idle';
+    out.progress = 0;
+  }
+
+  /** Advance the boss state machine for one frame (zero allocations). */
+  public update(
+    dt: number,
+    enemy: Enemy,
+    baseSpeed: number,
+    aggroRange: number,
+    ctx: BossCombatContext,
+  ): void {
+    // 1. Check HP threshold for next phase transition (supports 2-phase and 3-phase bosses).
+    const nextPhaseIdx = this.phaseIndex + 1;
+    if (nextPhaseIdx < this.def.phases.length && this.state !== 'phase_shift') {
+      const nextPhase = this.def.phases[nextPhaseIdx];
+      const hpRatio = enemy.maxHp > 0 ? enemy.hp / enemy.maxHp : 0;
+      if (hpRatio <= nextPhase.thresholdHpRatio) {
+        this.beginPhaseShift(nextPhaseIdx, enemy, ctx);
+        return;
+      }
+    }
+
+    // 2. Passive posture decay after sustained pause without parries/deflections.
+    if (this.posture > 0 && this.state !== 'stagger') {
+      this.timeSincePostureHit += dt;
+      if (this.timeSincePostureHit >= POSTURE_DECAY_DELAY) {
+        this.posture = Math.max(0, this.posture - POSTURE_DECAY_PER_SEC * dt);
+      }
+    }
+
+    const dx = ctx.playerX - enemy.x;
+    const dz = ctx.playerZ - enemy.y;
+    const dist = Math.hypot(dx, dz) || 1e-5;
+    const nx = dx / dist;
+    const nz = dz / dist;
+    const phase = this.currentPhase;
+    const rateMult = Math.max(0.25, phase.attackRateMult);
+
+    switch (this.state) {
+      case 'phase_shift': {
+        enemy.vx = 0;
+        enemy.vy = 0;
+        enemy.state = 'phase_transition';
+        this.stateTimer -= dt;
+        enemy.stateTimer = Math.max(0, this.stateTimer);
+        if (this.stateTimer <= 0) {
+          this.state = 'chase';
+          enemy.state = 'chase';
+        }
+        break;
+      }
+
+      case 'stagger': {
+        enemy.vx = 0;
+        enemy.vy = 0;
+        enemy.state = 'idle';
+        this.stateTimer -= dt;
+        enemy.staggerTimer = Math.max(0, this.stateTimer);
+        if (this.stateTimer <= 0) {
+          this.state = 'chase';
+          enemy.state = 'chase';
+        }
+        break;
+      }
+
+      case 'idle': {
+        enemy.vx = 0;
+        enemy.vy = 0;
+        enemy.state = 'idle';
+        if (dist <= aggroRange) {
+          this.state = 'chase';
+          enemy.state = 'chase';
+          if (!this.hasSpokenOpening) {
+            this.hasSpokenOpening = true;
+            const line = this.getOpeningLine(ctx.foundRoninShrine);
+            if (line) {
+              ctx.onOpeningLine(this.def.displayName, line);
+            }
+          }
+        }
+        break;
+      }
+
+      case 'chase': {
+        if (dist > aggroRange * 1.9) {
+          this.state = 'idle';
+          enemy.state = 'idle';
+          enemy.vx = 0;
+          enemy.vy = 0;
+          break;
+        }
+        const chosen = this.pickWeightedMove(dist, phase.enableBulletHell === true);
+        if (chosen) {
+          this.startMoveWindup(chosen, enemy, nx, nz, rateMult, ctx);
+        } else {
+          const moveSpeed = baseSpeed * phase.moveSpeedMult;
+          enemy.vx = nx * moveSpeed;
+          enemy.vy = nz * moveSpeed;
+          enemy.state = 'chase';
+        }
+        break;
+      }
+
+      case 'windup': {
+        enemy.vx = 0;
+        enemy.vy = 0;
+        enemy.state = 'telegraph';
+        this.stateTimer -= dt;
+        enemy.stateTimer = Math.max(0, this.stateTimer);
+        if (this.stateTimer <= 0 && this.activeMove) {
+          this.enterMoveActive(this.activeMove, enemy, nx, nz, rateMult, ctx);
+        }
+        break;
+      }
+
+      case 'active': {
+        const move = this.activeMove;
+        enemy.state = 'attack';
+        this.stateTimer -= dt;
+        enemy.stateTimer = Math.max(0, this.stateTimer);
+
+        if (move && move.attackKind === 'spiral_barrage') {
+          this.tickSpiralBarrage(dt, move, enemy, ctx);
+        }
+
+        if (this.stateTimer <= 0) {
+          if (move?.chainTo && this.phaseIndex >= (move.chainMinPhase ?? 0)) {
+            const nextMove = this.findMoveById(move.chainTo);
+            if (nextMove) {
+              this.startMoveWindup(nextMove, enemy, nx, nz, rateMult, ctx);
+              break;
+            }
+          }
+          const rec = (move ? move.recovery : 0.62) / rateMult;
+          this.state = 'recovery';
+          this.stateDuration = rec;
+          this.stateTimer = rec;
+          this.activeMove = null;
+          this.moveHitConsumed = true;
+          enemy.state = 'recover';
+          enemy.stateTimer = rec;
+          enemy.attackHitRadius = 0;
+          enemy.vx = 0;
+          enemy.vy = 0;
+        }
+        break;
+      }
+
+      case 'recovery': {
+        enemy.vx = 0;
+        enemy.vy = 0;
+        enemy.state = 'recover';
+        this.stateTimer -= dt;
+        enemy.stateTimer = Math.max(0, this.stateTimer);
+        if (this.stateTimer <= 0) {
+          this.state = dist <= aggroRange * 1.6 ? 'chase' : 'idle';
+          enemy.state = this.state;
+        }
+        break;
+      }
+    }
+  }
+
+  private beginPhaseShift(newPhaseIndex: number, enemy: Enemy, ctx: BossCombatContext): void {
+    this.phaseIndex = newPhaseIndex;
+    this.state = 'phase_shift';
+    this.stateDuration = PHASE_SHIFT_DURATION;
+    this.stateTimer = PHASE_SHIFT_DURATION;
+    this.activeMove = null;
+    this.moveFired = false;
+    this.moveHitConsumed = true;
+    this.posture = 0;
+
+    enemy.state = 'phase_transition';
+    enemy.stateTimer = PHASE_SHIFT_DURATION;
+    enemy.staggerTimer = 0;
+    enemy.attackHitRadius = 0;
+    enemy.vx = 0;
+    enemy.vy = 0;
+
+    ctx.hazardPool.clearHostileProjectiles();
+    ctx.hazardPool.spawnShockwaveRing(enemy.x, enemy.y, 10.5, 12.0, 0.75, 0, this.def.trimColor);
+
+    const phase = this.def.phases[newPhaseIndex];
+
+    // Optional outer Sunlit Haze Arena Ring constriction (Pale Sovereign Phase 3 — Noon Unbound).
+    if (phase.constrictArenaInset && phase.constrictArenaInset > 0 && !this.arenaConstricted) {
+      this.arenaConstricted = true;
+      const safeRadius = Math.max(6.5, this.arenaRadius - phase.constrictArenaInset);
+      ctx.hazardPool.setArenaRingHazard(
+        true,
+        this.arenaX,
+        this.arenaZ,
+        safeRadius,
+        this.arenaRadius,
+        14,
+        0xffe494,
+      );
+    }
+
+    const speaker = phase.phaseName
+      ? `${this.def.displayName} — ${phase.phaseName}`
+      : this.def.displayName;
+    ctx.onPhaseShiftPulse(enemy.x, enemy.y, speaker, phase.dialogueLine);
+  }
+
+  private startMoveWindup(
+    move: BossMoveDef,
+    enemy: Enemy,
+    nx: number,
+    nz: number,
+    rateMult: number,
+    ctx: BossCombatContext,
+  ): void {
+    const windup = Math.max(0.18, move.windup / rateMult);
+    this.activeMove = move;
+    this.moveFired = false;
+    this.moveHitConsumed = false;
+    this.state = 'windup';
+    this.stateDuration = windup;
+    this.stateTimer = windup;
+    this.aimDirX = nx;
+    this.aimDirZ = nz;
+
+    enemy.state = 'telegraph';
+    enemy.stateTimer = windup;
+    enemy.telegraphDuration = windup;
+    enemy.attackHitRadius = 0;
+    enemy.vx = 0;
+    enemy.vy = 0;
+    enemy.kbx = -nx * 2.8;
+    enemy.kby = -nz * 2.8;
+
+    // Vaulting Plunge pre-telegraphs a golden landing circle at the player's position during windup.
+    if (move.plungeTelegraph) {
+      ctx.hazardPool.spawnGroundCircle(
+        ctx.playerX,
+        ctx.playerZ,
+        move.brambleRadius ?? 2.8,
+        windup,
+        0.35,
+        move.damage ?? 22,
+        move.zoneColorHex ?? 0xffd268,
+      );
+    }
+  }
+
+  private enterMoveActive(
+    move: BossMoveDef,
+    enemy: Enemy,
+    nx: number,
+    nz: number,
+    rateMult: number,
+    ctx: BossCombatContext,
+  ): void {
+    const activeDur = Math.max(0.12, move.active / rateMult);
+    this.state = 'active';
+    this.stateDuration = activeDur;
+    this.stateTimer = activeDur;
+    this.moveHitConsumed = false;
+    enemy.state = 'attack';
+    enemy.stateTimer = activeDur;
+    enemy.attackDuration = activeDur;
+
+    // Apply optional angular offset for zigzag dashes & feint steps.
+    const offset = move.dashAngleOffset ?? 0;
+    let moveX = nx;
+    let moveZ = nz;
+    if (offset !== 0) {
+      const c = Math.cos(offset);
+      const s = Math.sin(offset);
+      moveX = nx * c - nz * s;
+      moveZ = nx * s + nz * c;
+    }
+    this.aimDirX = moveX;
+    this.aimDirZ = moveZ;
+
+    const aimAngle = Math.atan2(nz, nx);
+    const dmg = move.damage ?? enemy.damageOverride ?? 20;
+
+    if (move.attackKind === 'arc' || move.attackKind === 'thrust') {
+      enemy.attackHitRadius = move.hitRadius ?? (move.attackKind === 'arc' ? 2.5 : 1.85);
+      enemy.vx = moveX * move.lungeSpeed;
+      enemy.vy = moveZ * move.lungeSpeed;
+
+      // Spire Vanguard Phase 2 delayed light-beam trail along thrust vector.
+      if (move.spawnBeamTrail && this.phaseIndex >= (move.beamMinPhase ?? 1)) {
+        const beamLen = 9.5;
+        const rotY = Math.atan2(moveX, -moveZ);
+        ctx.hazardPool.spawnGroundLine(
+          enemy.x + moveX * (beamLen * 0.45),
+          enemy.y + moveZ * (beamLen * 0.45),
+          rotY,
+          1.45,
+          beamLen,
+          0.62,
+          0.42,
+          Math.round(dmg * 0.8),
+          move.zoneColorHex ?? 0xffe084,
+        );
+      }
+      return;
+    }
+
+    // Non-melee hazard emitters set melee contact hit radius only when moving forward aggressively.
+    enemy.attackHitRadius = move.lungeSpeed > 2.0 ? (move.hitRadius ?? 1.6) : 0;
+    enemy.vx = moveX * move.lungeSpeed;
+    enemy.vy = moveZ * move.lungeSpeed;
+
+    if (this.moveFired) return;
+    this.moveFired = true;
+
+    if (move.attackKind === 'slam_ring') {
+      ctx.hazardPool.spawnShockwaveRing(
+        enemy.x,
+        enemy.y,
+        move.ringMaxRadius ?? 12.0,
+        9.4,
+        0.72,
+        dmg,
+        move.zoneColorHex ?? this.def.trimColor,
+      );
+    } else if (move.attackKind === 'bramble') {
+      const count = Math.max(1, move.brambleCount ?? 1);
+      const activeTime = move.brambleActiveTime ?? 5.5;
+      const radius = move.brambleRadius ?? 2.15;
+      const colorHex = move.zoneColorHex ?? 0x98b85c;
+      if (count === 1) {
+        ctx.hazardPool.spawnGroundCircle(ctx.playerX, ctx.playerZ, radius, 0.65, activeTime, dmg, colorHex);
+      } else {
+        // Fan out 2-3 Blight Brambles across the retreating arc between boss and player.
+        const perpX = -nz;
+        const perpZ = nx;
+        const midX = (enemy.x + ctx.playerX) * 0.5;
+        const midZ = (enemy.y + ctx.playerZ) * 0.5;
+        const half = (count - 1) * 0.5;
+        for (let i = 0; i < count; i++) {
+          const span = (i - half) * 3.1;
+          const fwdBias = (Math.abs(i - half) * 0.9);
+          ctx.hazardPool.spawnGroundCircle(
+            midX + perpX * span + nx * fwdBias,
+            midZ + perpZ * span + nz * fwdBias,
+            radius,
+            0.65,
+            activeTime,
+            dmg,
+            colorHex,
+          );
+        }
+      }
+    } else if (move.attackKind === 'radial_burst') {
+      ctx.hazardPool.spawnRadialBurst(
+        enemy.x,
+        enemy.y,
+        move.bulletCount ?? 12,
+        move.bulletSpeed ?? 8.4,
+        aimAngle,
+        move.parryEveryN ?? 4,
+        dmg,
+        enemy.id,
+        move.postureOnDeflect,
+      );
+    } else if (move.attackKind === 'fan_volley') {
+      const parrySpec = move.fanParryMode ?? (move.parryable ? 'center' : 'none');
+      ctx.hazardPool.spawnFanVolley(
+        enemy.x,
+        enemy.y,
+        aimAngle,
+        move.spreadRad ?? 0.95,
+        move.bulletCount ?? 5,
+        move.bulletSpeed ?? 9.2,
+        parrySpec,
+        dmg,
+        enemy.id,
+        move.postureOnDeflect,
+      );
+    } else if (move.attackKind === 'spiral_barrage') {
+      this.spiralAngle = aimAngle;
+      this.spiralAccum = SPIRAL_STEP_INTERVAL;
+      this.spiralStepCount = 0;
+    }
+  }
+
+  private tickSpiralBarrage(
+    dt: number,
+    move: BossMoveDef,
+    enemy: Enemy,
+    ctx: BossCombatContext,
+  ): void {
+    this.spiralAccum += dt;
+    const parryEvery = move.parryEveryN ?? 5;
+    const dmg = move.damage ?? 12;
+    const speed = move.bulletSpeed ?? 8.0;
+    while (this.spiralAccum >= SPIRAL_STEP_INTERVAL) {
+      this.spiralAccum -= SPIRAL_STEP_INTERVAL;
+      const isParryable = parryEvery > 0 && this.spiralStepCount % parryEvery === 0;
+      ctx.hazardPool.spawnSpiralStep(
+        enemy.x,
+        enemy.y,
+        this.spiralAngle,
+        speed,
+        isParryable,
+        dmg,
+        enemy.id,
+        move.postureOnDeflect,
+      );
+      this.spiralAngle += SPIRAL_RAD_PER_STEP;
+      this.spiralStepCount += 1;
+    }
+  }
+
+  /** Zero-allocation two-pass weighted roll over `this.def.moves`. */
+  private pickWeightedMove(dist: number, allowBulletHell: boolean): BossMoveDef | null {
+    const moves = this.def.moves;
+    let totalWeight = 0;
+    for (let i = 0; i < moves.length; i++) {
+      const m = moves[i];
+      if (!this.isMoveEligible(m, dist, allowBulletHell)) continue;
+      totalWeight += m.weight;
+    }
+    if (totalWeight <= 0) return null;
+
+    let roll = this.nextRand() * totalWeight;
+    for (let i = 0; i < moves.length; i++) {
+      const m = moves[i];
+      if (!this.isMoveEligible(m, dist, allowBulletHell)) continue;
+      roll -= m.weight;
+      if (roll <= 0) return m;
+    }
+    return null;
+  }
+
+  private isMoveEligible(m: BossMoveDef, dist: number, allowBulletHell: boolean): boolean {
+    if (this.phaseIndex < m.minPhase) return false;
+    if (m.maxPhase !== undefined && this.phaseIndex > m.maxPhase) return false;
+    if (dist < m.minRange || dist > m.maxRange) return false;
+    if (
+      !allowBulletHell &&
+      (m.attackKind === 'radial_burst' || m.attackKind === 'spiral_barrage')
+    ) {
+      return false;
+    }
+    return m.weight > 0;
+  }
+
+  private findMoveById(id: string): BossMoveDef | null {
+    const moves = this.def.moves;
+    for (let i = 0; i < moves.length; i++) {
+      if (moves[i].id === id) return moves[i];
+    }
+    return null;
+  }
+
+  private nextRand(): number {
+    let x = (this.rngState = (this.rngState + 0x6d2b79f5) >>> 0);
+    x = Math.imul(x ^ (x >>> 15), 1 | x);
+    x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x;
+    return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
+  }
+
+  /** Last locked strike heading (read-only helper for facing alignment if needed). */
+  public get lastAimX(): number {
+    return this.aimDirX;
+  }
+
+  public get lastAimZ(): number {
+    return this.aimDirZ;
+  }
+}

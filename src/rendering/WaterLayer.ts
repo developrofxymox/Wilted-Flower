@@ -589,7 +589,9 @@ export class WaterLayer implements IRenderLayer {
     this.object3D = new THREE.Mesh(geometry, this.material);
     this.object3D.rotation.x = -Math.PI / 2;
     this.object3D.position.y = terrain.hasElevation ? 0.0 : -0.05;
-    this.object3D.receiveShadow = true;
+    // Exclude water completely from shadow-map reception and player-centered proximity falloff
+    // so far rivers and lakes stay smooth, continuous, and undisrupted across the whole screen.
+    this.object3D.receiveShadow = false;
   }
 
   public setLights(lights: WaterLight[]): void {

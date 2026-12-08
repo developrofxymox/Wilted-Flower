@@ -174,15 +174,17 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
     return max(vec2(2.0), floor(rawCell + 0.5));
   }
 
-  // Wrap the world/entity pixel anchor per tier inside the fragment shader so
-  // world, ground, water, fog and characters never share a mismatched modulo.
+  // Wrap the world/entity pixel anchor per tier inside the fragment shader using
+  // consistent half-up rounding floor(anchorPx + 0.5) so grid phases stay exact
+  // integer pixels and never flip sign or jump when player velocity drops to 0.
   void evalLockedGrid(
     vec2 anchorPx,
     vec2 cellSize,
     out vec2 cellUv,
     out vec2 cellCenterPx
   ) {
-    vec2 offset = mod(anchorPx, cellSize);
+    vec2 snappedAnchor = floor(anchorPx + 0.5);
+    vec2 offset = mod(snappedAnchor, cellSize);
     vec2 rel = gl_FragCoord.xy - offset;
     vec2 cell = floor(rel / cellSize);
     cellUv = clamp((rel - cell * cellSize) / cellSize, vec2(0.0), vec2(1.0));
@@ -1106,12 +1108,16 @@ export class AsciiPostProcess {
     const height = this.drawSize.y;
     if (width <= 0 || height <= 0) return;
 
-    const contMod = (px: number, period: number): number => ((px % period) + period) % period;
+    const posIntMod = (px: number, period: number): number => {
+      const m = px % period;
+      return m < 0 ? m + period : m === 0 ? 0 : m;
+    };
 
-    // 1. World / Ground / Water / Fog / World-Locked Enemies anchored continuously to world origin (0, 0, 0).
+    // 1. World / Ground / Water / Fog / World-Locked Enemies anchored to world origin (0, 0, 0),
+    //    rounded consistently with `Math.floor(anchorPx + 0.5)` so grid offsets never flip sign or jump at rest.
     this.projVec.set(0, 0, 0).project(worldCamera);
-    const wPx = (this.projVec.x * 0.5 + 0.5) * width;
-    const wPy = (this.projVec.y * 0.5 + 0.5) * height;
+    const wPx = Math.floor((this.projVec.x * 0.5 + 0.5) * width + 0.5);
+    const wPy = Math.floor((this.projVec.y * 0.5 + 0.5) * height + 0.5);
     (u.uWorldOriginPx.value as THREE.Vector2).set(wPx, wPy);
 
     const wc = u.uWorldCell.value as THREE.Vector2;
@@ -1129,15 +1135,15 @@ export class AsciiPostProcess {
       cc.y,
     );
 
-    const anchorX = lcmX <= 65536 ? contMod(wPx, lcmX) : wPx;
-    const anchorY = lcmY <= 65536 ? contMod(wPy, lcmY) : wPy;
+    const anchorX = lcmX <= 65536 ? posIntMod(wPx, lcmX) : wPx;
+    const anchorY = lcmY <= 65536 ? posIntMod(wPy, lcmY) : wPy;
     (u.uWorldAnchorPx.value as THREE.Vector2).set(anchorX, anchorY);
 
-    // 2. Player 2x ASCII grid anchored continuously to the player's projected torso.
+    // 2. Player 2x ASCII grid anchored consistently to the player's projected torso.
     this.projVec.set(playerPos.x, playerY + 0.9, -playerPos.y).project(worldCamera);
-    const cPx = (this.projVec.x * 0.5 + 0.5) * width;
-    const cPy = (this.projVec.y * 0.5 + 0.5) * height;
-    (u.uCharAnchorPx.value as THREE.Vector2).set(cPx, cPy);
+    const cPx = Math.floor((this.projVec.x * 0.5 + 0.5) * width + 0.5);
+    const cPy = Math.floor((this.projVec.y * 0.5 + 0.5) * height + 0.5);
+    (u.uCharAnchorPx.value as THREE.Vector2).set(posIntMod(cPx, cc.x), posIntMod(cPy, cc.y));
   }
 
   /** O(1) check whether the cached scene visibility lists are still in sync with `worldScene`. */

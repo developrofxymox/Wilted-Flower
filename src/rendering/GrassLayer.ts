@@ -461,15 +461,17 @@ const GRASS_FRAGMENT_SHADER = /* glsl */ `
   varying vec3 vWorldPos;
 
   // 4-tap PCF lookup against the primary directional light's shadow map.
+  // Explicitly rejects UV outside [0.02, 0.98] or depth > 1.0 and smoothly fades
+  // shadowFactor back to 1.0 (unshadowed) near the frustum border.
   float sampleDirectionalShadow(vec3 worldPos) {
     if (uHasDirShadow < 0.5) return 1.0;
     vec4 sc = uDirShadowMatrix * vec4(worldPos, 1.0);
     if (sc.w <= 0.0) return 1.0;
     vec3 proj = sc.xyz / sc.w;
     if (
-      proj.x <= 0.0 || proj.x >= 1.0 ||
-      proj.y <= 0.0 || proj.y >= 1.0 ||
-      proj.z <= 0.0 || proj.z >= 1.0
+      proj.x <= 0.02 || proj.x >= 0.98 ||
+      proj.y <= 0.02 || proj.y >= 0.98 ||
+      proj.z <= 0.0 || proj.z > 1.0
     ) {
       return 1.0;
     }
@@ -480,7 +482,10 @@ const GRASS_FRAGMENT_SHADER = /* glsl */ `
     float s1 = step(z, unpackRGBAToDepth(texture2D(uDirShadowMap, proj.xy + vec2( o.x, -o.y))));
     float s2 = step(z, unpackRGBAToDepth(texture2D(uDirShadowMap, proj.xy + vec2(-o.x,  o.y))));
     float s3 = step(z, unpackRGBAToDepth(texture2D(uDirShadowMap, proj.xy + vec2( o.x,  o.y))));
-    return (s0 + s1 + s2 + s3) * 0.25;
+    float rawShadow = (s0 + s1 + s2 + s3) * 0.25;
+    float edgeDist = min(min(proj.x - 0.02, 0.98 - proj.x), min(proj.y - 0.02, 0.98 - proj.y));
+    float frustumFade = smoothstep(0.0, 0.05, edgeDist) * (1.0 - smoothstep(0.95, 1.0, proj.z));
+    return mix(1.0, rawShadow, frustumFade);
   }
 
   void main() {
@@ -664,9 +669,9 @@ const FLOWER_FRAGMENT_SHADER = /* glsl */ `
     if (sc.w <= 0.0) return 1.0;
     vec3 proj = sc.xyz / sc.w;
     if (
-      proj.x <= 0.0 || proj.x >= 1.0 ||
-      proj.y <= 0.0 || proj.y >= 1.0 ||
-      proj.z <= 0.0 || proj.z >= 1.0
+      proj.x <= 0.02 || proj.x >= 0.98 ||
+      proj.y <= 0.02 || proj.y >= 0.98 ||
+      proj.z <= 0.0 || proj.z > 1.0
     ) {
       return 1.0;
     }
@@ -677,7 +682,10 @@ const FLOWER_FRAGMENT_SHADER = /* glsl */ `
     float s1 = step(z, unpackRGBAToDepth(texture2D(uDirShadowMap, proj.xy + vec2( o.x, -o.y))));
     float s2 = step(z, unpackRGBAToDepth(texture2D(uDirShadowMap, proj.xy + vec2(-o.x,  o.y))));
     float s3 = step(z, unpackRGBAToDepth(texture2D(uDirShadowMap, proj.xy + vec2( o.x,  o.y))));
-    return (s0 + s1 + s2 + s3) * 0.25;
+    float rawShadow = (s0 + s1 + s2 + s3) * 0.25;
+    float edgeDist = min(min(proj.x - 0.02, 0.98 - proj.x), min(proj.y - 0.02, 0.98 - proj.y));
+    float frustumFade = smoothstep(0.0, 0.05, edgeDist) * (1.0 - smoothstep(0.95, 1.0, proj.z));
+    return mix(1.0, rawShadow, frustumFade);
   }
 
   void main() {

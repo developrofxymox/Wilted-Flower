@@ -4,6 +4,7 @@ import { InputManager } from './InputManager';
 import { CollisionSystem } from './CollisionSystem';
 import { PlayerStats } from './PlayerStats';
 import { EnemyManager } from './EnemyManager';
+import { HazardPool, type HazardPlayerState } from '../combat/HazardPool';
 import { ProgressionSystem } from './ProgressionSystem';
 import { GlyphAtlas } from '../rendering/GlyphAtlas';
 import { AsciiPostProcess, type AsciiPostRenderParams } from '../rendering/AsciiPostProcess';
@@ -38,6 +39,7 @@ import { DUNGEON_CHAMBER } from '../rendering/RuinsAndRocks';
 import {
   getLevelDefinition,
   getNextLevelDefinition,
+  LEVEL_DEFINITIONS,
   type DungeonBoonKind,
 } from '../world/LevelDefinitions';
 import { AssetRegistry } from '../data/AssetRegistry';
@@ -97,6 +99,8 @@ const PARRY_STAMINA_REFUND = 35;
 const PARRY_FLASH_DURATION = 0.1;
 const BOSS_AGGRO_RANGE = 22;
 const DUNGEON_FADE_HALF_DURATION = 0.15; // 0.15s out + 0.15s in = 0.30s smooth fade-to-black
+const LEVEL_FADE_OUT_DURATION = 0.35;    // 0.35s fade to solid black before level build
+const LEVEL_FADE_IN_DURATION = 0.55;     // 0.55s fade back out after 1 clean rendered frame
 const LORE_ECHO_DURATION = 6.5;
 const LORE_ECHO_MAX_DIST = 4.5;
 
@@ -159,8 +163,10 @@ export class Engine {
   private readonly deathScreen: DeathScreen;
   private readonly victoryScreen: VictoryScreen;
   public readonly stats = new PlayerStats();
+  public readonly hazardPool = new HazardPool();
   public readonly enemies: EnemyManager;
   private readonly enemyLayer: EnemyLayer;
+  private readonly hazardPlayerScratch: HazardPlayerState;
   public readonly progression = new ProgressionSystem();
   public readonly inventory = new InventorySystem();
   private readonly layers: IRenderLayer[] = [];
@@ -219,7 +225,6 @@ export class Engine {
   // user-toggleable from the Settings tab.
   private readonly camFocus = new THREE.Vector2(0, 0);
   private camFocusY = 0;
-  private readonly prevPlayerPos = new THREE.Vector2(0, 0);
   private cameraLeanEnabled = this.loadCameraLeanEnabled();
   private leanAmount = 0;
 
@@ -257,15 +262,31 @@ export class Engine {
   private levelHadBoss = false;
   private bossDefeated = false;
   private portalTransitionPending = false;
+  private isTransitioning = false;
+  private levelTransitionPhase:
+    | 'none'
+    | 'fade_out'
+    | 'wait_black_paint'
+    | 'wait_first_frame'
+    | 'fade_in' = 'none';
+  private levelTransitionTimer = 0;
+  private pendingTransitionLevelId: string | null = null;
+  private pendingTransitionWhisper: string | null = null;
+  private levelTransitionRafId: number | null = null;
   private lastBossX = 0;
   private lastBossY = 0;
   private lastBossName = 'The Boss';
   private potionCooldown = 0;
   private potionPulseTimer = 0;
 
-  // Persistent boss-rush run boons (survive across Levels 1 -> 5; reset on fresh run).
+  // Persistent boss-rush run boons & run timer (survive across Levels 1 -> 5; reset on fresh run).
   private readonly claimedBoons = new Set<DungeonBoonKind>();
   private foundRoninShrine = false;
+  private runElapsedSeconds = 0;
+  private victoryDelayTimer = 0;
+  private cachedBossSubKey = '';
+  private cachedBossSubPhase = -1;
+  private cachedBossSubtitle = '';
 
   // Off-map Mini-Dungeon chamber transition, clamped lantern lighting, and Lore Echo state.
   private inDungeon = false;
@@ -390,6 +411,29 @@ export class Engine {
     this.enemies = new EnemyManager(this);
     this.enemyLayer = new EnemyLayer(this.enemies);
     this.addLayer(this.enemyLayer);
+    this.scene.add(this.hazardPool.object3D);
+
+    this.hazardPlayerScratch = {
+      x: 0,
+      z: 0,
+      aimX: 0,
+      aimZ: 1,
+      radius: PLAYER_RADIUS,
+      isDashing: false,
+      isParryActive: false,
+      onDamage: (damage, knockDirX, knockDirZ) => {
+        if (this.stats.takeDamage(damage)) {
+          this.applyPlayerKnockback(knockDirX * 3.4, knockDirZ * 3.4);
+          this.triggerShake(0.22);
+        }
+      },
+      onParryDeflect: (projX, projZ, dirX, dirZ) => {
+        this.enemies.spawnClashSpark(this.playerPos.x, this.playerPos.y, projX, projZ);
+        this.onParrySuccess();
+        this.triggerCameraPunch(-dirX, -dirZ, 0.22);
+        this.playClang();
+      },
+    };
 
     this.hud = new Hud(container);
     this.dialogueBox = new DialogueBox(container);
@@ -438,7 +482,12 @@ export class Engine {
     );
 
     this.startScreen = new StartScreen(container, {
-      onSelectLevel: (id) => this.loadLevel(id),
+      onSelectLevel: (id) => {
+        if (id === 'act1_hollow') {
+          this.resetRunBoons();
+        }
+        this.loadLevel(id);
+      },
       onOpenOptions: () => this.openModalFromTitle('settings'),
       onOpenAssets: () => this.openModalFromTitle('assets'),
       getCustomLevels: () => this.getCustomLevels(),
@@ -516,6 +565,8 @@ export class Engine {
       bossName: '',
       bossSubtitle: '',
       bossHpFraction: 0,
+      bossPostureFraction: 0,
+      bossStaggered: false,
     };
 
     this.applyViewport();
@@ -593,8 +644,38 @@ export class Engine {
     this.levelManager = levelManager;
   }
 
-  /** Load a level by id (any of the 5 built-in acts, legacy aliases, or custom JSON). */
+  /**
+   * Load a level by id (any of the 5 built-in acts, legacy aliases, or custom JSON)
+   * through a smooth fade-to-black transition that paints a solid black frame before
+   * synchronous level generation so no hitch or pop is ever visible.
+   */
   public loadLevel(id: string): void {
+    this.transitionToLevel(id);
+  }
+
+  /** Begin a fade-to-black transition to `id` (portal ascent or menu level switch). */
+  public transitionToLevel(id: string): void {
+    if (this.isTransitioning) return;
+    const def = getLevelDefinition(id);
+    if (!def && !this.levelManager?.getCustomLevel(id)) return;
+
+    this.isTransitioning = true;
+    this.portalTransitionPending = true;
+    this.pendingTransitionLevelId = id;
+    this.pendingTransitionWhisper = null;
+    this.levelTransitionPhase = 'fade_out';
+    this.levelTransitionTimer = 0;
+    this.dungeonFadePhase = 'none';
+    this.dungeonFadeTimer = 0;
+
+    this.closeInventory();
+    this.dismissLoreEcho();
+    this.hud.setInteractPrompt(null);
+    this.drainGameplayInput();
+  }
+
+  /** Execute synchronous level creation + handoff (called while covered by solid black). */
+  private loadLevelImmediate(id: string, announce = true, keepFadeBlack = false): void {
     let data: LevelData;
     const def = getLevelDefinition(id);
     if (def) {
@@ -604,7 +685,7 @@ export class Engine {
       if (!custom) return;
       data = custom;
     }
-    this.beginLevelLoad(data);
+    this.beginLevelLoad(data, announce, keepFadeBlack);
   }
 
   /** Mark AsciiPostProcess's scene visibility partition dirty (e.g. dungeon toggle). */
@@ -612,11 +693,18 @@ export class Engine {
     this.postProcess.invalidateSceneCache();
   }
 
-  /** Clear persistent run boons when beginning a brand-new boss-rush run. */
+  /** Clear persistent run boons & timer when beginning a brand-new boss-rush run. */
   public resetRunBoons(): void {
     this.claimedBoons.clear();
     this.foundRoninShrine = false;
+    this.runElapsedSeconds = 0;
+    this.victoryDelayTimer = 0;
     this.applyRunBoonsToStats(false);
+  }
+
+  /** Whether the player has visited Level 3's Buried Shrine (alters Ronin's opening standoff line). */
+  public hasFoundRoninShrine(): boolean {
+    return this.foundRoninShrine;
   }
 
   private applyRunBoonsToStats(grantFlaskDelta: boolean): void {
@@ -632,7 +720,7 @@ export class Engine {
   }
 
   /** Common reset + level handoff, then leave any menu / death / victory screen. */
-  private beginLevelLoad(data: LevelData): void {
+  private beginLevelLoad(data: LevelData, announce = true, keepFadeBlack = false): void {
     this.pendingRoninStart = false;
     this.pendingRoninPhase2 = false;
     this.roninInteract = false;
@@ -641,14 +729,22 @@ export class Engine {
     this.deathScreenActive = false;
     this.victoryScreenActive = false;
     this.bossDefeated = false;
-    this.portalTransitionPending = false;
+    this.victoryDelayTimer = 0;
+    this.cachedBossSubKey = '';
+    this.cachedBossSubPhase = -1;
+    this.cachedBossSubtitle = '';
+    if (!keepFadeBlack) {
+      this.portalTransitionPending = false;
+    }
     this.inDungeon = false;
     this.savedOutdoorRenderConfig = null;
     this.dungeonFadePhase = 'none';
     this.dungeonFadeTimer = 0;
     this.activeDungeonInteract = null;
     this.dismissLoreEcho();
-    this.hud.setFadeAlpha(0);
+    this.hud.hideBossDialogue();
+    this.hazardPool.clear();
+    this.hud.setFadeAlpha(keepFadeBlack ? 1 : 0);
     this.lanternLight.intensity = 1.0;
     this.lanternLight.distance = 5.5;
     this.applyRunBoonsToStats(false);
@@ -656,7 +752,7 @@ export class Engine {
     this.deathScreen.hide();
     this.victoryScreen.hide();
     this.hud.setVisible(true);
-    this.levelManager?.loadLevel(data);
+    this.levelManager?.loadLevel(data, announce);
     const boss = this.enemies.getBoss();
     this.levelHadBoss = !!boss;
     if (boss) {
@@ -667,6 +763,45 @@ export class Engine {
     this.postProcess.invalidateSceneCache();
     this.closeInventory();
     this.drainGameplayInput();
+    // Pre-compile WebGL shaders and warm up the multi-pass post-process pipeline while
+    // covered by the solid black overlay so the first movement frame never hitches.
+    this.warmupShaders();
+  }
+
+  /**
+   * Synchronously pre-compile every active scene's WebGL shader programs and execute
+   * a 1-frame warm-up pass through the active post-process pipeline (called behind the
+   * solid-black transition curtain or on initial boot) to eliminate first-move hitches.
+   */
+  public warmupShaders(): void {
+    this.camera.updateMatrixWorld(true);
+    syncV2SurfacePlayer(this.playerPos, this.camera, this.getPlayerGroundY());
+    this.renderer.compile(this.scene, this.camera);
+    if (!this.inDungeon) {
+      if (this.grassScene.children.length > 0) {
+        this.renderer.compile(this.grassScene, this.camera);
+      }
+      if (this.canopyScene.children.length > 0) {
+        this.renderer.compile(this.canopyScene, this.camera);
+      }
+      if (this.atmoScene.children.length > 0) {
+        this.renderer.compile(this.atmoScene, this.camera);
+      }
+      if (this.weatherScene.children.length > 0) {
+        this.renderer.compile(this.weatherScene, this.camera);
+      }
+    }
+    this.renderPlayerReflection();
+    this.syncGrassDirectionalShadow();
+    const rp = this.postRenderParams;
+    rp.groundObject = this.inDungeon ? null : this.groundObject;
+    rp.waterObject = this.inDungeon ? null : this.waterObject;
+    rp.grassScene = this.inDungeon ? null : this.grassScene;
+    rp.canopyScene = this.inDungeon ? null : this.canopyScene;
+    rp.atmoScene = this.inDungeon ? null : this.atmoScene;
+    rp.weatherScene = this.inDungeon ? null : this.weatherScene;
+    rp.characterObjects = this.fillCharacterObjects();
+    this.postProcess.render(rp);
   }
 
   /** Apply a level's theme to the lighting rig + post-process (called on load). */
@@ -756,7 +891,6 @@ export class Engine {
     this.playerPos.set(x, y);
     this.camFocus.set(x, y);
     this.camFocusY = gy;
-    this.prevPlayerPos.set(x, y);
     this.player3D.group.position.set(x, gy, -y);
     this.camera.position.set(x, CAMERA_HEIGHT + gy, -y + CAMERA_BACK);
     this.camera.lookAt(x, LOOK_HEIGHT + gy, -y);
@@ -778,6 +912,16 @@ export class Engine {
   /** Show the non-blocking 1-line upper-center Arrival Whisper on level entry. */
   public showArrivalWhisper(text: string): void {
     this.hud.showArrivalWhisper(text);
+  }
+
+  /** Show a non-blocking boss voice caption (opening standoff or phase transition, 3.8s). */
+  public showBossDialogue(speaker: string, line: string, durationMs = 3800): void {
+    this.hud.showBossDialogue(speaker, line, durationMs);
+  }
+
+  /** Active canonical level id (e.g. 'act1_hollow', 'act4_colonnade'). */
+  public getActiveLevelId(): string {
+    return this.activeTheme.id;
   }
 
   /** True while the player's active parry window is open. */
@@ -926,6 +1070,7 @@ export class Engine {
     this.bufferTimer = 0;
     this.stats.reset();
     this.weapon.resetState();
+    this.hazardPool.clear();
     this.radiantCooldown = 0;
     this.radiantBurstTimer = 0;
     this.parryCooldown = 0;
@@ -1016,11 +1161,11 @@ export class Engine {
     return this.worldPickScratch;
   }
 
-  /** Character roots isolated into the dedicated `charRT` by the post-process (reuses scratch). */
+  /** Character & 2x-fine combat VFX roots isolated into `charRT` by the post-process (reuses scratch). */
   private fillCharacterObjects(): THREE.Object3D[] {
     const out = this.characterObjectsScratch;
     out.length = 0;
-    out.push(this.player3D.group, this.enemyLayer.object3D);
+    out.push(this.player3D.group, this.enemyLayer.object3D, this.hazardPool.object3D);
     if (this.levelManager) {
       const npcs = this.levelManager.getCharacterObjects();
       for (let i = 0; i < npcs.length; i++) {
@@ -1230,9 +1375,9 @@ export class Engine {
     const state = this.input.getState();
     const screenPaused = this.startScreenActive || this.deathScreenActive || this.victoryScreenActive;
 
-    // Camera zoom (scroll in / out), paused while a modal or screen is open.
+    // Camera zoom (scroll in / out), paused while a modal, transition, or screen is open.
     const wheel = this.input.takeWheelDelta();
-    if (wheel !== 0 && !this.dialogueOpen && !this.inventoryOpen && !screenPaused) {
+    if (wheel !== 0 && !this.isTransitioning && !this.dialogueOpen && !this.inventoryOpen && !screenPaused) {
       this.viewHeight = THREE.MathUtils.clamp(this.viewHeight * Math.exp(wheel * 0.0015), 9.0, 19.5);
       this.applyViewport();
     }
@@ -1252,7 +1397,13 @@ export class Engine {
       this.camPunchZ = 0;
     }
 
-    if (this.deathScreenActive || this.victoryScreenActive) {
+    if (this.isTransitioning) {
+      // Locked during smooth fade-to-black portal / menu level transitions.
+      this.drainGameplayInput();
+      this.input.consumeHeal();
+      this.input.consumeInventory();
+      this.updateLevelTransition(dt);
+    } else if (this.deathScreenActive || this.victoryScreenActive) {
       // Fully frozen: pause movement, AI, regen and menus while the overlay shows.
       this.drainGameplayInput();
       this.input.consumeHeal();
@@ -1486,6 +1637,8 @@ export class Engine {
   }
 
   private updateGameplay(dt: number, state: InputState): void {
+    this.runElapsedSeconds += dt;
+
     // Feed corruption to the stats for Blight Dash + move-speed bonuses.
     this.stats.corruption = this.progression.corruption;
 
@@ -1584,18 +1737,13 @@ export class Engine {
     this.collision.resolve(this.playerPos, PLAYER_RADIUS);
 
     if (this.inDungeon) {
-      const halfW = DUNGEON_CHAMBER.width * 0.5 - 0.85;
-      const halfL = DUNGEON_CHAMBER.length * 0.5 - 0.95;
-      this.playerPos.x = THREE.MathUtils.clamp(
-        this.playerPos.x,
-        DUNGEON_CHAMBER.centerX - halfW,
-        DUNGEON_CHAMBER.centerX + halfW,
-      );
-      this.playerPos.y = THREE.MathUtils.clamp(
-        this.playerPos.y,
-        DUNGEON_CHAMBER.centerZ - halfL,
-        DUNGEON_CHAMBER.centerZ + halfL,
-      );
+      const layout = this.levelManager?.getDungeonLayout();
+      const minX = layout ? layout.minX : DUNGEON_CHAMBER.centerX - DUNGEON_CHAMBER.width * 0.5 + 0.85;
+      const maxX = layout ? layout.maxX : DUNGEON_CHAMBER.centerX + DUNGEON_CHAMBER.width * 0.5 - 0.85;
+      const minZ = layout ? layout.minZ : DUNGEON_CHAMBER.centerZ - DUNGEON_CHAMBER.length * 0.5 + 0.95;
+      const maxZ = layout ? layout.maxZ : DUNGEON_CHAMBER.centerZ + DUNGEON_CHAMBER.length * 0.5 - 0.95;
+      this.playerPos.x = THREE.MathUtils.clamp(this.playerPos.x, minX, maxX);
+      this.playerPos.y = THREE.MathUtils.clamp(this.playerPos.y, minZ, maxZ);
     } else {
       const valleyBounds = this.levelManager?.getValleyBounds();
       if (valleyBounds) {
@@ -1649,8 +1797,18 @@ export class Engine {
       this.stats.staggerProgress,
     );
 
-    // Enemy AI, sword/enemy hits and projectiles.
+    // Enemy AI, sword/enemy hits, projectiles, and zero-allocation bullet-hell HazardPool.
     this.enemies.update(dt);
+    const hp = this.hazardPlayerScratch;
+    hp.x = this.playerPos.x;
+    hp.z = this.playerPos.y;
+    hp.aimX = aimX;
+    hp.aimZ = aimY;
+    hp.radius = PLAYER_RADIUS;
+    hp.isDashing = this.stats.isDashing;
+    hp.isParryActive = this.parryActiveTimer > 0;
+    this.hazardPool.update(dt, hp, this.enemies, this.terrain, this.collision);
+
     this.parryActiveTimer = Math.max(0, this.parryActiveTimer - dt);
     if (this.parryActiveTimer <= 0) {
       this.parryJustSucceeded = false;
@@ -1665,19 +1823,36 @@ export class Engine {
 
     if (this.levelHadBoss && !this.bossDefeated && !this.enemies.hasAliveGroup('boss')) {
       this.bossDefeated = true;
-      this.triggerHitstop(0.24);
+      // Immediately clear every projectile, shockwave ring, bramble, and arena ring post-victory.
+      this.hazardPool.clear();
+      this.hud.hideBossDialogue();
+      this.triggerHitstop(0.11);
       this.enemies.spawnShockwave(this.lastBossX, this.lastBossY, 1.0, 0.93, 0.65);
-      this.levelManager?.activatePortal();
 
       const nextDef = getNextLevelDefinition(this.activeTheme.id);
-      if (this.activeTheme.id === 'act3_wheatfield') {
-        this.hud.showToast('The Ronin lowers his blade — the Sun Seal awakens.');
-      } else if (nextDef) {
-        this.hud.showToast(`${this.lastBossName} falls — step into the Sun Seal to ascend.`);
+      if (nextDef) {
+        this.levelManager?.activatePortal();
+        if (this.activeTheme.id === 'act3_wheatfield') {
+          this.hud.showToast('The Ronin lowers his blade — the Sun Seal awakens.');
+        } else {
+          this.hud.showToast(`${this.lastBossName} falls — step into the Sun Seal to ascend.`);
+        }
       } else {
-        this.hud.showToast(`${this.lastBossName} falls — step into the Sun Seal to claim high noon.`);
+        // Level 5 finale (The Pale Sovereign): display End-of-Run / Sun Restored overlay after finisher beat.
+        this.triggerScreenFlash(0.18);
+        this.victoryDelayTimer = 0.95;
+        this.hud.showToast(`${this.lastBossName} falls — high noon breaks over the valley.`);
       }
       this.hud.flashInventoryButton();
+    }
+
+    if (this.victoryDelayTimer > 0) {
+      this.victoryDelayTimer = Math.max(0, this.victoryDelayTimer - dt);
+      if (this.victoryDelayTimer <= 0 && !this.victoryScreenActive) {
+        this.portalTransitionPending = true;
+        this.showVictoryScreen();
+        return;
+      }
     }
 
     // Step into the awakened Sun Seal Portal to transition 1 -> 2 -> 3 -> 4 -> 5 -> Victory banner.
@@ -1686,13 +1861,13 @@ export class Engine {
       !this.portalTransitionPending &&
       this.levelManager?.isPlayerInPortal(this.playerPos.x, this.playerPos.y)
     ) {
-      this.portalTransitionPending = true;
-      this.triggerScreenFlash(0.18);
       const nextDef = getNextLevelDefinition(this.activeTheme.id);
       if (nextDef) {
-        this.loadLevel(nextDef.id);
+        this.transitionToLevel(nextDef.id);
         return;
       }
+      this.portalTransitionPending = true;
+      this.triggerScreenFlash(0.18);
       this.showVictoryScreen();
       return;
     }
@@ -1700,10 +1875,10 @@ export class Engine {
     // Auto-dismiss Lore Echo caption after 6.5s or if the player walks > 4.5 units away.
     if (this.loreEchoActive) {
       this.loreEchoTimer -= dt;
-      const distFromLore = Math.hypot(
-        this.playerPos.x - DUNGEON_CHAMBER.loreX,
-        this.playerPos.y - DUNGEON_CHAMBER.loreZ,
-      );
+      const layout = this.levelManager?.getDungeonLayout();
+      const loreX = layout ? layout.loreX : DUNGEON_CHAMBER.loreX;
+      const loreZ = layout ? layout.loreZ : DUNGEON_CHAMBER.loreZ;
+      const distFromLore = Math.hypot(this.playerPos.x - loreX, this.playerPos.y - loreZ);
       if (this.loreEchoTimer <= 0 || distFromLore > LORE_ECHO_MAX_DIST || !this.inDungeon) {
         this.dismissLoreEcho();
       }
@@ -1717,18 +1892,33 @@ export class Engine {
 
     this.updateInteractPrompt();
     const boss = liveBoss;
+    const bossCtrl = boss?.bossController;
     const bossIsRonin = boss?.assetId === 'the_ronin';
     const bossInRange =
       !!boss && Math.hypot(boss.x - this.playerPos.x, boss.y - this.playerPos.y) < BOSS_AGGRO_RANGE;
     const bossVisible = bossIsRonin ? bossInRange && boss.roninPhase !== 0 : bossInRange;
-    const bossName = bossIsRonin
-      ? 'THE RONIN'
-      : (boss?.displayName ?? this.levelManager?.getActiveDefinition()?.boss.barTitle ?? 'GUARDIAN');
-    const bossSubtitle = bossIsRonin
-      ? boss.roninPhase === 2
-        ? '— Unsheathed'
-        : '— Wandering Blade'
-      : (boss?.displaySubtitle ?? this.levelManager?.getActiveDefinition()?.boss.barSubtitle ?? '');
+    const bossName = bossCtrl
+      ? bossCtrl.def.barTitle
+      : bossIsRonin
+        ? 'THE RONIN'
+        : (boss?.displayName ?? this.levelManager?.getActiveDefinition()?.boss.barTitle ?? 'GUARDIAN');
+
+    let bossSubtitle = '';
+    if (bossCtrl) {
+      const phaseIdx = bossCtrl.currentPhaseIndex;
+      if (this.cachedBossSubKey !== bossCtrl.def.id || this.cachedBossSubPhase !== phaseIdx) {
+        this.cachedBossSubKey = bossCtrl.def.id;
+        this.cachedBossSubPhase = phaseIdx;
+        const pName = bossCtrl.currentPhase.phaseName;
+        this.cachedBossSubtitle = pName ? `— ${pName}` : '';
+      }
+      bossSubtitle = this.cachedBossSubtitle;
+    } else if (bossIsRonin) {
+      bossSubtitle = boss.roninPhase === 2 ? '— Stance of Stillness' : '— Wandering Blade';
+    } else {
+      bossSubtitle =
+        boss?.displaySubtitle ?? this.levelManager?.getActiveDefinition()?.boss.barSubtitle ?? '';
+    }
 
     const hs = this.hudStateScratch;
     hs.health = this.stats.health;
@@ -1757,6 +1947,12 @@ export class Engine {
     hs.bossName = bossName;
     hs.bossSubtitle = bossSubtitle;
     hs.bossHpFraction = boss ? boss.hp / boss.maxHp : 0;
+    hs.bossPostureFraction = bossCtrl
+      ? bossCtrl.isStaggered
+        ? bossCtrl.staggerRatio
+        : bossCtrl.postureRatio
+      : 0;
+    hs.bossStaggered = bossCtrl ? bossCtrl.isStaggered : false;
     this.hud.update(hs);
     if (this.player3D.consumePortraitDirty()) {
       this.hud.drawPortrait(this.player3D.getPortraitPixels());
@@ -1772,33 +1968,19 @@ export class Engine {
   }
 
   /**
-   * Track the tilted camera behind the player and move the moon light. Uses V2.2
-   * exponential follow damping (`1 - exp(-11.5 * dt)`) with a tight rest snap so
-   * the camera settles cleanly with the player without lingering sub-pixel crawl.
+   * Track the tilted camera behind the player and move the moon light. Uses
+   * pure continuous exponential follow damping (`1 - exp(-11.5 * dt)`) with
+   * no epsilon deadzone snap so decelerating to a halt never jumps on the
+   * final frame.
    */
   private updateFollowCamera(dt: number, moveX: number, advanceFollow = true): void {
     const playerGroundY = this.getPlayerGroundY();
 
     if (advanceFollow) {
       const followDamp = 1 - Math.exp(-11.5 * dt);
-      const dxF = this.playerPos.x - this.camFocus.x;
-      const dyF = this.playerPos.y - this.camFocus.y;
-      const playerSpeed = dt > 0 ? this.playerPos.distanceTo(this.prevPlayerPos) / dt : 0;
-      this.prevPlayerPos.copy(this.playerPos);
-
-      if (Math.hypot(dxF, dyF) < 0.0008 && playerSpeed < 0.01) {
-        this.camFocus.copy(this.playerPos);
-      } else {
-        this.camFocus.x += dxF * followDamp;
-        this.camFocus.y += dyF * followDamp;
-      }
-
-      const dyElev = playerGroundY - this.camFocusY;
-      if (Math.abs(dyElev) < 0.0008) {
-        this.camFocusY = playerGroundY;
-      } else {
-        this.camFocusY += dyElev * followDamp;
-      }
+      this.camFocus.x += (this.playerPos.x - this.camFocus.x) * followDamp;
+      this.camFocus.y += (this.playerPos.y - this.camFocus.y) * followDamp;
+      this.camFocusY += (playerGroundY - this.camFocusY) * followDamp;
     }
 
     this.camera.position.set(
@@ -1810,11 +1992,7 @@ export class Engine {
     if (this.cameraLeanEnabled) {
       if (advanceFollow) {
         const leanDamp = 1 - Math.exp(-10 * dt);
-        if (Math.abs(moveX - this.leanAmount) < 0.0008 && Math.abs(moveX) < 0.01) {
-          this.leanAmount = 0;
-        } else {
-          this.leanAmount += (moveX - this.leanAmount) * leanDamp;
-        }
+        this.leanAmount += (moveX - this.leanAmount) * leanDamp;
       }
       this.camera.position.x += this.leanAmount * 1.4;
     }
@@ -1824,7 +2002,7 @@ export class Engine {
       this.camera.position.x += (Math.random() * 2 - 1) * amp;
       this.camera.position.z += (Math.random() * 2 - 1) * amp;
     }
-    // Damped directional camera punch (settles to exact 0 so uWorldGridOffset locks cleanly).
+    // Damped directional camera punch (decays continuously without abrupt snaps).
     this.camera.position.x += this.camPunchX;
     this.camera.position.z += this.camPunchZ;
     this.camera.lookAt(
@@ -1844,8 +2022,9 @@ export class Engine {
 
   /**
    * Snap the primary directional light's shadow frustum in light-view space to
-   * exact shadow-map texel increments so shadows never crawl or shimmer as the
-   * camera pans across the level.
+   * exact shadow-map texel increments (`Math.floor(coord / texelSize) * texelSize`)
+   * using pre-allocated scratch vectors (zero per-frame allocations) so shadows
+   * never swim while moving or flash when decelerating to a halt.
    */
   private updateKeyLightShadowCamera(
     centerX = this.camFocus.x,
@@ -1859,9 +2038,9 @@ export class Engine {
     this.shadowUp.crossVectors(this.shadowFwd, this.shadowRight).normalize();
 
     this.shadowCenter.set(centerX, 0, -centerY);
-    const rSnap = Math.round(this.shadowCenter.dot(this.shadowRight) / texelSizeX) * texelSizeX;
-    const uSnap = Math.round(this.shadowCenter.dot(this.shadowUp) / texelSizeY) * texelSizeY;
-    const fSnap = Math.round(this.shadowCenter.dot(this.shadowFwd) / texelSizeX) * texelSizeX;
+    const rSnap = Math.floor(this.shadowCenter.dot(this.shadowRight) / texelSizeX) * texelSizeX;
+    const uSnap = Math.floor(this.shadowCenter.dot(this.shadowUp) / texelSizeY) * texelSizeY;
+    const fSnap = Math.floor(this.shadowCenter.dot(this.shadowFwd) / texelSizeX) * texelSizeX;
 
     this.moonLight.target.position
       .set(0, 0, 0)
@@ -1971,17 +2150,25 @@ export class Engine {
       this.roninInteract = false;
       lm.setInteractableHighlight(null);
 
+      const layout = lm.getDungeonLayout();
+      const exitArchX = layout ? layout.exitArchX : DUNGEON_CHAMBER.exitArchX;
+      const exitArchZ = layout ? layout.exitArchZ : DUNGEON_CHAMBER.exitArchZ;
+      const loreX = layout ? layout.loreX : DUNGEON_CHAMBER.loreX;
+      const loreZ = layout ? layout.loreZ : DUNGEON_CHAMBER.loreZ;
+      const boonX = layout ? layout.boonX : DUNGEON_CHAMBER.boonX;
+      const boonZ = layout ? layout.boonZ : DUNGEON_CHAMBER.boonZ;
+
       const dExit = Math.hypot(
-        this.playerPos.x - DUNGEON_CHAMBER.exitArchX,
-        this.playerPos.y - (DUNGEON_CHAMBER.exitArchZ + 1.1),
+        this.playerPos.x - exitArchX,
+        this.playerPos.y - (exitArchZ + 1.1),
       );
       const dLore = Math.hypot(
-        this.playerPos.x - DUNGEON_CHAMBER.loreX,
-        this.playerPos.y - DUNGEON_CHAMBER.loreZ,
+        this.playerPos.x - loreX,
+        this.playerPos.y - loreZ,
       );
       const dBoon = Math.hypot(
-        this.playerPos.x - DUNGEON_CHAMBER.boonX,
-        this.playerPos.y - DUNGEON_CHAMBER.boonZ,
+        this.playerPos.x - boonX,
+        this.playerPos.y - boonZ,
       );
       const boonClaimed = this.claimedBoons.has(activeDef.dungeon.boon);
 
@@ -2171,10 +2358,67 @@ export class Engine {
     }
 
     this.levelManager?.setDungeonBoonClaimed(true);
-    this.enemies.spawnShockwave(DUNGEON_CHAMBER.boonX, DUNGEON_CHAMBER.boonZ, 1.0, 0.92, 0.65);
+    const layout = this.levelManager?.getDungeonLayout();
+    const boonX = layout ? layout.boonX : DUNGEON_CHAMBER.boonX;
+    const boonZ = layout ? layout.boonZ : DUNGEON_CHAMBER.boonZ;
+    this.enemies.spawnShockwave(boonX, boonZ, 1.0, 0.92, 0.65);
     this.triggerScreenFlash(0.12);
     this.playPotionChime();
     this.hud.showToast(`${boonName} claimed — ${boonDescription}`);
+  }
+
+  private updateLevelTransition(dt: number): void {
+    if (this.levelTransitionPhase === 'fade_out') {
+      this.levelTransitionTimer += dt;
+      const alpha = Math.min(1, this.levelTransitionTimer / LEVEL_FADE_OUT_DURATION);
+      this.hud.setFadeAlpha(alpha);
+      if (this.levelTransitionTimer >= LEVEL_FADE_OUT_DURATION) {
+        this.hud.setFadeAlpha(1);
+        this.levelTransitionPhase = 'wait_black_paint';
+        this.levelTransitionTimer = 0;
+        // Wait one requestAnimationFrame so the browser paints the solid black frame
+        // BEFORE running synchronous level generation & geometry batching.
+        if (this.levelTransitionRafId !== null) {
+          cancelAnimationFrame(this.levelTransitionRafId);
+        }
+        this.levelTransitionRafId = requestAnimationFrame(() => {
+          this.levelTransitionRafId = null;
+          if (!this.isTransitioning || this.levelTransitionPhase !== 'wait_black_paint') return;
+          const targetId = this.pendingTransitionLevelId;
+          this.pendingTransitionLevelId = null;
+          if (targetId) {
+            this.loadLevelImmediate(targetId, false, true);
+            this.pendingTransitionWhisper =
+              this.levelManager?.getActiveDefinition()?.arrivalWhisper ?? null;
+          }
+          this.levelTransitionPhase = 'wait_first_frame';
+          this.levelTransitionTimer = 0;
+        });
+      }
+    } else if (this.levelTransitionPhase === 'wait_first_frame') {
+      // Allow 1 full clean WebGL render of the newly loaded level behind solid black
+      // before beginning the smooth 0.55s fade back out.
+      this.hud.setFadeAlpha(1);
+      this.levelTransitionPhase = 'fade_in';
+      this.levelTransitionTimer = 0;
+    } else if (this.levelTransitionPhase === 'fade_in') {
+      this.levelTransitionTimer += dt;
+      const alpha = Math.max(0, 1 - this.levelTransitionTimer / LEVEL_FADE_IN_DURATION);
+      this.hud.setFadeAlpha(alpha);
+      if (this.levelTransitionTimer >= LEVEL_FADE_IN_DURATION) {
+        this.hud.setFadeAlpha(0);
+        this.levelTransitionPhase = 'none';
+        this.levelTransitionTimer = 0;
+        this.isTransitioning = false;
+        this.portalTransitionPending = false;
+        this.drainGameplayInput();
+        const whisper = this.pendingTransitionWhisper;
+        this.pendingTransitionWhisper = null;
+        if (whisper) {
+          this.hud.showArrivalWhisper(whisper);
+        }
+      }
+    }
   }
 
   private beginDungeonFade(target: 'enter' | 'exit'): void {
@@ -2234,13 +2478,13 @@ export class Engine {
     this.renderConfig.blackBloomStrength = 0.72;
     this.renderConfig.whiteBloomStrength = 0.65;
 
-    this.moonLight.intensity = 0.52;
+    this.moonLight.intensity = 0.42;
     this.moonLight.color.set('#748aa8');
-    this.hemiLight.intensity = 0.30;
+    this.hemiLight.intensity = 0.28;
     this.hemiLight.color.set('#384a62');
     this.hemiLight.groundColor.set('#080b10');
-    this.lanternLight.intensity = 2.7;
-    this.lanternLight.distance = 8.5;
+    this.lanternLight.intensity = 2.0;
+    this.lanternLight.distance = 8.0;
     this.postProcess.setBgColor(this.cryptVoidColorScratch);
 
     this.applyRenderConfig();
@@ -2251,7 +2495,13 @@ export class Engine {
     this.knockbackY = 0;
     this.lungeVx = 0;
     this.lungeVy = 0;
-    this.setPlayerPosition(DUNGEON_CHAMBER.spawnX, DUNGEON_CHAMBER.spawnZ);
+    this.hazardPool.clear();
+    const layout = lm.getDungeonLayout();
+    this.setPlayerPosition(
+      layout ? layout.spawnX : DUNGEON_CHAMBER.spawnX,
+      layout ? layout.spawnZ : DUNGEON_CHAMBER.spawnZ,
+    );
+    this.renderer.compile(this.scene, this.camera);
     this.hud.showArrivalWhisper(def.dungeon.name);
   }
 
@@ -2281,6 +2531,7 @@ export class Engine {
     this.knockbackY = 0;
     this.lungeVx = 0;
     this.lungeVy = 0;
+    this.hazardPool.clear();
     this.setPlayerPosition(this.dungeonReturnPos.x, this.dungeonReturnPos.y);
   }
 
@@ -2354,16 +2605,31 @@ export class Engine {
   /** Show the Death Screen with an optional death-context subtitle. */
   private showDeathScreen(): void {
     this.deathScreenActive = true;
+    this.victoryDelayTimer = 0;
+    this.hud.hideBossDialogue();
     this.hud.setVisible(false);
     this.deathScreen.show(this.deathContext ?? undefined);
   }
 
-  /** Show the Victory / End-of-Demo banner after completing Level 5. */
+  /** Show the End-of-Run / Sun Restored Victory overlay summarizing run time & claimed boons. */
   private showVictoryScreen(): void {
     this.victoryScreenActive = true;
+    this.victoryDelayTimer = 0;
+    this.hud.hideBossDialogue();
     this.hud.setVisible(false);
     this.drainGameplayInput();
-    this.victoryScreen.show();
+    const boonNames: string[] = [];
+    for (let i = 0; i < LEVEL_DEFINITIONS.length; i++) {
+      const dungeon = LEVEL_DEFINITIONS[i].dungeon;
+      if (this.claimedBoons.has(dungeon.boon)) {
+        boonNames.push(dungeon.boonName);
+      }
+    }
+    this.victoryScreen.show({
+      elapsedSeconds: this.runElapsedSeconds,
+      boonNames,
+      totalBoons: LEVEL_DEFINITIONS.length,
+    });
   }
 
   /** Retry the current level with full HP, stamina, flasks and fresh enemies. */
@@ -2375,6 +2641,16 @@ export class Engine {
 
   /** Return cleanly to the Title Screen (from Settings, Death, or Victory Screen). */
   public returnToTitle(): void {
+    if (this.levelTransitionRafId !== null) {
+      cancelAnimationFrame(this.levelTransitionRafId);
+      this.levelTransitionRafId = null;
+    }
+    this.isTransitioning = false;
+    this.levelTransitionPhase = 'none';
+    this.levelTransitionTimer = 0;
+    this.pendingTransitionLevelId = null;
+    this.pendingTransitionWhisper = null;
+    this.portalTransitionPending = false;
     if (this.inDungeon) {
       this.completeExitDungeon();
     }
@@ -2382,7 +2658,9 @@ export class Engine {
     this.deathScreenActive = false;
     this.victoryScreenActive = false;
     this.dungeonFadePhase = 'none';
+    this.victoryDelayTimer = 0;
     this.dismissLoreEcho();
+    this.hud.hideBossDialogue();
     this.hud.clearArrivalWhisper();
     this.hud.setFadeAlpha(0);
     this.deathScreen.hide();
@@ -2596,6 +2874,7 @@ export class Engine {
 
   public dispose(): void {
     if (this.rafId !== null) cancelAnimationFrame(this.rafId);
+    if (this.levelTransitionRafId !== null) cancelAnimationFrame(this.levelTransitionRafId);
     window.removeEventListener('resize', this.onResize);
     this.input.dispose();
     this.player3D.dispose();
@@ -2609,6 +2888,7 @@ export class Engine {
     for (const layer of this.layers) {
       layer.dispose();
     }
+    this.hazardPool.dispose();
     this.postProcess.dispose();
     this.atlas.dispose();
     disposeProceduralNormals();

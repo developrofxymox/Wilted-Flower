@@ -2,6 +2,9 @@ import type { Engine } from './Engine';
 import type { PlacedEntity } from '../data/levelTypes';
 import { AssetRegistry } from '../data/AssetRegistry';
 import type { EnemyArchetype } from '../data/AssetRegistry';
+import type { HazardEnemyBridge } from '../combat/HazardPool';
+import { BossController, type BossCombatContext } from '../enemies/BossController';
+import { BOSS_ROSTER } from '../enemies/BossRoster';
 import { PLAYER_RADIUS } from './world';
 
 export type EnemyState =
@@ -9,6 +12,7 @@ export type EnemyState =
   | 'chase'
   | 'telegraph'
   | 'attack'
+  | 'backstep'
   | 'recover'
   | 'pre_fight'
   | 'phase_transition';
@@ -41,6 +45,16 @@ export interface Enemy {
   attackHitRadius: number;
   /** Distance at which a melee enemy coils for its joust lunge. */
   strikeRange: number;
+  /** Combo step tracker for multi-hit regular archetypes (e.g. colonnade_lancer 2-hit cadence). */
+  comboStep?: number;
+  /** Cast counter for ash_caster (alternates occasional crimson bolts on Level 4). */
+  castCount?: number;
+  /** Duration of the active telegraph windup (drives smooth ArticulatedRig windup progress). */
+  telegraphDuration?: number;
+  /** Duration of the active attack window (drives smooth ArticulatedRig swing progress). */
+  attackDuration?: number;
+  /** Optional data-driven multi-phase boss controller (Pass 2 bosses). */
+  bossController?: BossController;
   /** Optional quest grouping, e.g. 'alley', 'patrol', 'boss'. */
   group?: string;
   /** Ronin boss phase: 0 = pre-fight, 1 = phase one, 2 = phase two (Unsheathed). */
@@ -190,7 +204,7 @@ const RONIN_BACKSTEP_SPEED = 24;
  * Right-click parries negate incoming melee/projectile hits, stagger attackers
  * and deflect spore orbs back as friendly projectiles.
  */
-export class EnemyManager {
+export class EnemyManager implements HazardEnemyBridge {
   private readonly engine: Engine;
   private enemies: Enemy[] = [];
   private projectiles: EnemyProjectile[] = [];
@@ -199,11 +213,14 @@ export class EnemyManager {
   private readonly clashes: ClashSpark[] = [];
   private readonly parrySparks: ParrySpark[] = [];
   private readonly shockwaves: Shockwave[] = [];
+  private readonly bossCtxScratch: BossCombatContext;
   private spawns: Array<{
     assetId: string;
     x: number;
     y: number;
     group?: string;
+    bossId?: string;
+    bossArenaRadius?: number;
     bossName?: string;
     bossSubtitle?: string;
     bossMaxHp?: number;
@@ -243,6 +260,89 @@ export class EnemyManager {
     for (let i = 0; i < MAX_SHOCKWAVES; i++) {
       this.shockwaves.push({ active: false, x: 0, y: 0, age: 0, life: SHOCKWAVE_LIFE, r: 1, g: 1, b: 1 });
     }
+    this.bossCtxScratch = {
+      playerX: 0,
+      playerZ: 0,
+      foundRoninShrine: false,
+      hazardPool: engine.hazardPool,
+      onOpeningLine: (speaker, line) => {
+        this.engine.showBossDialogue(speaker, line);
+      },
+      onPhaseShiftPulse: (bx, bz, speaker, line) => {
+        this.spawnShockwave(bx, bz, 1.0, 0.72, 0.35);
+        const dx = this.engine.playerPos.x - bx;
+        const dy = this.engine.playerPos.y - bz;
+        const d = Math.hypot(dx, dy);
+        if (d > 0.01 && d < 4.5) {
+          this.engine.applyPlayerKnockback((dx / d) * 18, (dy / d) * 18);
+        }
+        this.engine.triggerShake(0.28);
+        this.engine.showBossDialogue(speaker, line);
+      },
+      onStaggerTriggered: (bx, bz) => {
+        this.spawnShockwave(bx, bz, 0.82, 0.94, 1.0);
+        this.engine.triggerHitstop(0.095);
+        this.engine.triggerShake(0.24, 0.22);
+        this.engine.playClang();
+      },
+    };
+  }
+
+  public getEnemyRadius(assetId: string): number {
+    return AssetRegistry.getEnemyArchetype(assetId).radius;
+  }
+
+  public findEnemyById(id: string): Enemy | null {
+    for (let i = 0; i < this.enemies.length; i++) {
+      if (this.enemies[i].id === id) return this.enemies[i];
+    }
+    return null;
+  }
+
+  /** Called by HazardPool when a deflected gold-white cyan bolt impacts an enemy/boss. */
+  public onDeflectedHazardHit(
+    enemyId: string,
+    damage: number,
+    postureDamage: number,
+    hitDirX: number,
+    hitDirZ: number,
+  ): void {
+    const enemy = this.findEnemyById(enemyId);
+    if (!enemy || enemy.hp <= 0) return;
+    if (enemy.roninInvuln !== undefined && enemy.roninInvuln > 0) return;
+
+    const dmgMult = enemy.bossController ? enemy.bossController.getIncomingDamageMultiplier() : 1.0;
+    if (dmgMult <= 0) return;
+
+    enemy.hp -= Math.round(damage * dmgMult);
+    enemy.hitFlashTimer = ENEMY_HIT_FLASH_DURATION;
+    enemy.kbx += hitDirX * ENEMY_KNOCKBACK;
+    enemy.kby += hitDirZ * ENEMY_KNOCKBACK;
+
+    if (enemy.bossController) {
+      this.bossCtxScratch.playerX = this.engine.playerPos.x;
+      this.bossCtxScratch.playerZ = this.engine.playerPos.y;
+      enemy.bossController.addPostureDamage(
+        postureDamage,
+        enemy,
+        enemy.x - hitDirX,
+        enemy.y - hitDirZ,
+        this.bossCtxScratch,
+      );
+    } else if (enemy.assetId === 'the_ronin') {
+      enemy.staggerTimer = Math.max(enemy.staggerTimer, 0.45);
+      enemy.vx = 0;
+      enemy.vy = 0;
+    } else {
+      // Deflected bolts cleanly stagger regular mobs & interrupt casts.
+      enemy.staggerTimer = Math.max(enemy.staggerTimer, 1.2);
+      enemy.state = 'idle';
+      enemy.vx = 0;
+      enemy.vy = 0;
+    }
+
+    this.spawnClashSpark(enemy.x, enemy.y, enemy.x - hitDirX * 0.4, enemy.y - hitDirZ * 0.4);
+    this.engine.onMeleeHit(hitDirX, hitDirZ, true);
   }
 
   getEnemies(): readonly Enemy[] {
@@ -299,6 +399,8 @@ export class EnemyManager {
         x: e.x,
         y: e.y,
         group: e.group,
+        bossId: e.bossId,
+        bossArenaRadius: e.bossArenaRadius,
         bossName: e.bossName,
         bossSubtitle: e.bossSubtitle,
         bossMaxHp: e.bossMaxHp,
@@ -389,6 +491,8 @@ export class EnemyManager {
     x: number;
     y: number;
     group?: string;
+    bossId?: string;
+    bossArenaRadius?: number;
     bossName?: string;
     bossSubtitle?: string;
     bossMaxHp?: number;
@@ -400,8 +504,16 @@ export class EnemyManager {
   }): Enemy {
     const { assetId, x, y, group } = spec;
     const archetype = AssetRegistry.getEnemyArchetype(assetId);
-    const maxHp = spec.bossMaxHp ?? archetype.maxHp;
+    const bossDef = spec.bossId ? BOSS_ROSTER[spec.bossId] : undefined;
+    const maxHp = spec.bossMaxHp ?? bossDef?.maxHp ?? archetype.maxHp;
     this.idCounter += 1;
+
+    let bossController: BossController | undefined;
+    if (bossDef) {
+      bossController = new BossController(bossDef, (this.idCounter * 2654435761) >>> 0);
+      bossController.setArenaBounds(x, y, spec.bossArenaRadius ?? 16.0);
+    }
+
     this.enemies.push({
       id: `enemy_${this.idCounter}`,
       assetId,
@@ -422,6 +534,11 @@ export class EnemyManager {
       attackVariant: 0,
       attackHitRadius: archetype.radius,
       strikeRange: this.meleeStrikeRange(assetId),
+      comboStep: 0,
+      castCount: 0,
+      telegraphDuration: archetype.telegraphTime,
+      attackDuration: LUNGE_DURATION,
+      bossController,
       group,
       roninPhase: assetId === 'the_ronin' ? 0 : undefined,
       roninMove: undefined,
@@ -432,13 +549,13 @@ export class EnemyManager {
       roninHitsTimer: 0,
       roninBarrage: 0,
       roninPunish: 0,
-      displayName: spec.bossName,
+      displayName: spec.bossName ?? bossDef?.barTitle,
       displaySubtitle: spec.bossSubtitle,
-      scaleOverride: spec.bossScale,
+      scaleOverride: spec.bossScale ?? bossDef?.scale,
       tintHex: spec.bossTint,
       emissiveHex: spec.bossEmissive,
       damageOverride: spec.bossDamage,
-      speedOverride: spec.bossSpeed,
+      speedOverride: spec.bossSpeed ?? bossDef?.baseSpeed,
     });
     return this.enemies[this.enemies.length - 1];
   }
@@ -446,8 +563,12 @@ export class EnemyManager {
   /** Readiness distance for the melee "joust" coil, per archetype. */
   private meleeStrikeRange(assetId: string): number {
     switch (assetId) {
+      case 'hollow_husk':
+        return 2.85;
       case 'blight_stalker':
-        return 2.6;
+        return 3.1;
+      case 'colonnade_lancer':
+        return 3.6;
       case 'castle_warden':
         return 3.4;
       case 'the_ronin':
@@ -487,7 +608,33 @@ export class EnemyManager {
       const nx = dx / dist;
       const ny = dy / dist;
 
-      if (enemy.staggerTimer > 0) {
+      if (enemy.bossController) {
+        if (enemy.assetId === 'the_ronin' && enemy.roninPhase === 0) {
+          // Preserve The Ronin's peaceful pre-fight standoff until spoken to.
+          enemy.vx = 0;
+          enemy.vy = 0;
+          enemy.roninGlow = 0;
+        } else {
+          if (enemy.assetId === 'the_ronin' && (enemy.roninHitsTimer ?? 0) > 0) {
+            enemy.roninHitsTimer = Math.max(0, (enemy.roninHitsTimer ?? 0) - dt);
+            if (enemy.roninHitsTimer === 0) enemy.roninHits = 0;
+          }
+          this.bossCtxScratch.playerX = px;
+          this.bossCtxScratch.playerZ = py;
+          this.bossCtxScratch.foundRoninShrine = this.engine.hasFoundRoninShrine();
+          const baseSpeed = enemy.speedOverride ?? enemy.bossController.def.baseSpeed;
+          const aggro = enemy.bossController.def.aggroRange;
+          enemy.bossController.update(dt, enemy, baseSpeed, aggro, this.bossCtxScratch);
+          if (enemy.assetId === 'the_ronin') {
+            enemy.roninPhase = enemy.bossController.currentPhaseIndex + 1;
+            enemy.roninGlow = enemy.bossController.currentPhaseIndex >= 1 ? 1.0 : 0.35;
+            if (enemy.bossController.isStaggered) {
+              enemy.roninHits = 0;
+              enemy.roninHitsTimer = 0;
+            }
+          }
+        }
+      } else if (enemy.staggerTimer > 0) {
         // Staggered: freeze AI and momentum (backward knockback still decays).
         enemy.staggerTimer = Math.max(0, enemy.staggerTimer - dt);
         // Finishing a stagger/pause cycle resets the Ronin's anti-spam counter.
@@ -504,6 +651,8 @@ export class EnemyManager {
         enemy.vy = 0;
       } else if (enemy.assetId === 'the_ronin') {
         this.updateRoninEnemy(enemy, archetype, dt, dist, nx, ny, px, py);
+      } else if (enemy.assetId === 'ash_caster') {
+        this.updateAshCasterEnemy(enemy, archetype, dt, dist, nx, ny, px, py);
       } else if (archetype.kind === 'melee') {
         this.updateMeleeEnemy(enemy, archetype, dt, dist, nx, ny);
       } else {
@@ -529,33 +678,48 @@ export class EnemyManager {
         enemy.kby = 0;
       }
 
-      // Melee contact: only an active lunge bites (never while stunned/staggered).
+      // Melee contact: only an active lunge bites (never while stunned/staggered/backstepping).
+      const bossHitSpent = enemy.bossController ? enemy.bossController.isMoveHitConsumed : false;
       if (
         archetype.kind === 'melee' &&
         enemy.state === 'attack' &&
+        enemy.attackHitRadius > 0.05 &&
+        !bossHitSpent &&
         enemy.stunTimer <= 0 &&
         enemy.staggerTimer <= 0
       ) {
         const d = Math.hypot(px - enemy.x, py - enemy.y);
         if (d < enemy.attackHitRadius + PLAYER_RADIUS) {
-          if (this.engine.isParryActive()) {
+          const moveParryable = enemy.bossController
+            ? enemy.bossController.isCurrentMoveParryable
+            : true;
+          if (moveParryable && this.engine.isParryActive()) {
             this.engine.onParrySuccess();
             const rdx = px - enemy.x;
             const rdy = py - enemy.y;
             const rd = Math.hypot(rdx, rdy) || 1;
             this.engine.onMeleeParry(rdx / rd, rdy / rd);
             this.spawnClashSpark(px, py, enemy.x, enemy.y);
-            this.staggerEnemy(
-              enemy,
-              enemy.assetId === 'castle_warden'
-                ? BOSS_STAGGER_DURATION
-                : enemy.assetId === 'the_ronin'
-                  ? RONIN_STAGGER_DURATION
-                  : PARRY_STAGGER_DURATION,
-              px,
-              py,
-            );
+            if (enemy.bossController) {
+              this.bossCtxScratch.playerX = px;
+              this.bossCtxScratch.playerZ = py;
+              this.bossCtxScratch.foundRoninShrine = this.engine.hasFoundRoninShrine();
+              enemy.bossController.onMeleeAttackParried(34, enemy, px, py, this.bossCtxScratch);
+            } else {
+              enemy.comboStep = 0;
+              this.staggerEnemy(
+                enemy,
+                enemy.assetId === 'castle_warden'
+                  ? BOSS_STAGGER_DURATION
+                  : enemy.assetId === 'the_ronin'
+                    ? RONIN_STAGGER_DURATION
+                    : PARRY_STAGGER_DURATION,
+                px,
+                py,
+              );
+            }
           } else {
+            enemy.bossController?.consumeActiveMeleeHit();
             this.hitPlayer(enemy, archetype);
           }
         }
@@ -571,22 +735,37 @@ export class EnemyManager {
     nx: number,
     ny: number
   ): void {
+    const id = enemy.assetId;
     switch (enemy.state) {
       case 'idle':
         enemy.vx = 0;
         enemy.vy = 0;
+        enemy.comboStep = 0;
         if (dist <= archetype.aggroRange) enemy.state = 'chase';
         break;
 
       case 'chase':
-        if (dist > archetype.aggroRange * 1.4) {
+        if (dist > archetype.aggroRange * 1.45) {
           enemy.state = 'idle';
+          enemy.comboStep = 0;
           enemy.vx = 0;
           enemy.vy = 0;
         } else if (dist <= enemy.strikeRange) {
-          // Joust coil: pause, settle backward slightly, then lunge.
+          // Archetype-tuned coil windup:
+          // hollow_husk = slow 0.55s overhead sweep, blight_stalker = snappy 0.36s lunge,
+          // colonnade_lancer = crisp 0.42s initial thrust windup.
+          const windup =
+            id === 'hollow_husk'
+              ? 0.55
+              : id === 'blight_stalker'
+                ? 0.36
+                : id === 'colonnade_lancer'
+                  ? 0.42
+                  : TELEGRAPH_COIL_DURATION;
           enemy.state = 'telegraph';
-          enemy.stateTimer = TELEGRAPH_COIL_DURATION;
+          enemy.stateTimer = windup;
+          enemy.telegraphDuration = windup;
+          enemy.comboStep = 0;
           enemy.vx = 0;
           enemy.vy = 0;
           enemy.kbx = -nx * COIL_PULLBACK_IMPULSE;
@@ -610,8 +789,41 @@ export class EnemyManager {
       case 'attack':
         enemy.stateTimer -= dt;
         if (enemy.stateTimer <= 0) {
+          if (id === 'blight_stalker') {
+            // Blight Stalker: immediately follows its forward lunge with an agile retreating backstep.
+            enemy.state = 'backstep';
+            enemy.stateTimer = 0.20;
+            enemy.attackHitRadius = 0;
+            enemy.vx = -nx * 14.5;
+            enemy.vy = -ny * 14.5;
+          } else if (id === 'colonnade_lancer' && (enemy.comboStep ?? 0) === 0) {
+            // Colonnade Lancer 2-hit thrust cadence: stab -> 0.22s beat -> deep lunge!
+            enemy.comboStep = 1;
+            enemy.state = 'telegraph';
+            enemy.stateTimer = 0.22;
+            enemy.telegraphDuration = 0.22;
+            enemy.vx = 0;
+            enemy.vy = 0;
+          } else {
+            enemy.comboStep = 0;
+            enemy.state = 'recover';
+            enemy.stateTimer =
+              id === 'hollow_husk'
+                ? 0.78
+                : id === 'colonnade_lancer'
+                  ? 0.72
+                  : RECOVERY_DURATION;
+            enemy.vx = 0;
+            enemy.vy = 0;
+          }
+        }
+        break;
+
+      case 'backstep':
+        enemy.stateTimer -= dt;
+        if (enemy.stateTimer <= 0) {
           enemy.state = 'recover';
-          enemy.stateTimer = RECOVERY_DURATION;
+          enemy.stateTimer = 0.48;
           enemy.vx = 0;
           enemy.vy = 0;
         }
@@ -628,14 +840,51 @@ export class EnemyManager {
     }
   }
 
-  /** Start a melee attack; the Castle Warden alternates lunge vs wide sweep. */
+  /** Start a melee attack tuned per regular archetype (or Castle Warden boss). */
   private beginMeleeAttack(
     enemy: Enemy,
     archetype: EnemyArchetype,
     nx: number,
     ny: number,
   ): void {
-    const isBoss = archetype.id === 'castle_warden';
+    const id = archetype.id;
+
+    if (id === 'hollow_husk') {
+      // Broad overhead cleaver sweep (parryable, teaches parry timing).
+      enemy.attackHitRadius = 1.65;
+      enemy.vx = nx * 11.5;
+      enemy.vy = ny * 11.5;
+      enemy.state = 'attack';
+      enemy.stateTimer = 0.22;
+      enemy.attackDuration = 0.22;
+      return;
+    }
+
+    if (id === 'blight_stalker') {
+      // Fast twin-sickle lunge strike before immediate retreating backstep.
+      enemy.attackHitRadius = archetype.radius + 0.42;
+      enemy.vx = nx * 18.5;
+      enemy.vy = ny * 18.5;
+      enemy.state = 'attack';
+      enemy.stateTimer = 0.17;
+      enemy.attackDuration = 0.17;
+      return;
+    }
+
+    if (id === 'colonnade_lancer') {
+      const isSecondThrust = (enemy.comboStep ?? 0) >= 1;
+      enemy.attackHitRadius = isSecondThrust ? 1.55 : 1.38;
+      const spd = isSecondThrust ? 20.0 : 14.5;
+      const dur = isSecondThrust ? 0.19 : 0.15;
+      enemy.vx = nx * spd;
+      enemy.vy = ny * spd;
+      enemy.state = 'attack';
+      enemy.stateTimer = dur;
+      enemy.attackDuration = dur;
+      return;
+    }
+
+    const isBoss = id === 'castle_warden';
     let variant = 0;
     if (isBoss) {
       enemy.attackVariant = (enemy.attackVariant + 1) % 2;
@@ -656,6 +905,120 @@ export class EnemyManager {
 
     enemy.state = 'attack';
     enemy.stateTimer = LUNGE_DURATION;
+    enemy.attackDuration = LUNGE_DURATION;
+  }
+
+  /**
+   * Ash Caster backline AI: holds medium distance (8-13 units) and casts telegraphed
+   * cyan parryable bolts via HazardPool (plus occasional crimson unparryable bolts on Level 4).
+   */
+  private updateAshCasterEnemy(
+    enemy: Enemy,
+    archetype: EnemyArchetype,
+    dt: number,
+    dist: number,
+    nx: number,
+    ny: number,
+    px: number,
+    py: number,
+  ): void {
+    const moveSpeed = enemy.speedOverride ?? archetype.speed;
+    const minBand = 8.0;
+    const maxBand = 13.0;
+
+    switch (enemy.state) {
+      case 'idle':
+        enemy.vx = 0;
+        enemy.vy = 0;
+        if (dist <= archetype.aggroRange) enemy.state = 'chase';
+        break;
+
+      case 'chase':
+        if (dist > archetype.aggroRange * 1.5) {
+          enemy.state = 'idle';
+          enemy.vx = 0;
+          enemy.vy = 0;
+          break;
+        }
+        if (dist > maxBand) {
+          enemy.vx = nx * moveSpeed;
+          enemy.vy = ny * moveSpeed;
+        } else if (dist < minBand) {
+          // Backpedal smoothly to stay inside the 8-13 unit casting band.
+          enemy.vx = -nx * moveSpeed * 0.92;
+          enemy.vy = -ny * moveSpeed * 0.92;
+        } else {
+          // Inside optimal band: telegraph a color-coded HazardPool bolt!
+          enemy.state = 'telegraph';
+          enemy.stateTimer = archetype.telegraphTime;
+          enemy.telegraphDuration = archetype.telegraphTime;
+          enemy.vx = 0;
+          enemy.vy = 0;
+        }
+        break;
+
+      case 'telegraph':
+        enemy.stateTimer -= dt;
+        if (dist > archetype.aggroRange * 1.65) {
+          enemy.state = 'idle';
+          enemy.stateTimer = 0;
+          enemy.vx = 0;
+          enemy.vy = 0;
+          break;
+        }
+        if (dist < minBand * 0.72) {
+          enemy.vx = -nx * moveSpeed * 0.65;
+          enemy.vy = -ny * moveSpeed * 0.65;
+        } else {
+          enemy.vx = 0;
+          enemy.vy = 0;
+        }
+        if (enemy.stateTimer <= 0) {
+          const castIdx = (enemy.castCount ?? 0) + 1;
+          enemy.castCount = castIdx;
+          const isLevel4 = this.engine.getActiveLevelId() === 'act4_colonnade';
+          // Cyan parryable bolts by default; occasional crimson unparryable bolt every 3rd cast on L4.
+          const parryable = !(isLevel4 && castIdx % 3 === 0);
+          const dx = px - enemy.x;
+          const dy = py - enemy.y;
+          const d = Math.hypot(dx, dy) || 1;
+          const boltSpeed = parryable ? 8.8 : 10.2;
+          this.engine.hazardPool.spawnProjectile(
+            enemy.x + (dx / d) * 0.45,
+            enemy.y + (dy / d) * 0.45,
+            (dx / d) * boltSpeed,
+            (dy / d) * boltSpeed,
+            parryable,
+            enemy.damageOverride ?? archetype.damage,
+            0.34,
+            3.8,
+            enemy.id,
+          );
+          enemy.state = 'recover';
+          enemy.stateTimer = archetype.attackCooldown;
+        }
+        break;
+
+      case 'recover':
+        enemy.stateTimer -= dt;
+        if (dist < minBand) {
+          enemy.vx = -nx * moveSpeed * 0.85;
+          enemy.vy = -ny * moveSpeed * 0.85;
+        } else {
+          enemy.vx = 0;
+          enemy.vy = 0;
+        }
+        if (enemy.stateTimer <= 0) {
+          enemy.state = dist <= archetype.aggroRange ? 'chase' : 'idle';
+        }
+        break;
+
+      default:
+        enemy.vx = 0;
+        enemy.vy = 0;
+        enemy.state = 'chase';
+        break;
+    }
   }
 
   private updateRangedEnemy(
@@ -740,6 +1103,11 @@ export class EnemyManager {
     ronin.roninHitsTimer = 0;
     ronin.roninBarrage = 0;
     ronin.roninPunish = 0;
+    if (ronin.bossController) {
+      ronin.bossController.markOpeningSpoken();
+      const line = ronin.bossController.getOpeningLine(this.engine.hasFoundRoninShrine());
+      this.engine.showBossDialogue(ronin.bossController.def.displayName, line);
+    }
   }
 
   private updateRoninEnemy(
@@ -1161,8 +1529,12 @@ export class EnemyManager {
       const d = Math.hypot(enemy.x - x, enemy.y - y);
       if (d > radius) continue;
       if (enemy.roninInvuln !== undefined && enemy.roninInvuln > 0) continue;
-      enemy.hp -= damage;
-      enemy.stunTimer = Math.max(enemy.stunTimer, stunDuration);
+      if (enemy.bossController?.isInvulnerable) continue;
+      const mult = enemy.bossController ? enemy.bossController.getIncomingDamageMultiplier() : 1.0;
+      enemy.hp -= Math.round(damage * mult);
+      if (!enemy.bossController) {
+        enemy.stunTimer = Math.max(enemy.stunTimer, stunDuration);
+      }
     }
   }
 
@@ -1199,8 +1571,12 @@ export class EnemyManager {
         continue;
       }
 
-      // Anti-spam: a 2nd+ consecutive hit on the Ronin is parried and punished.
-      if (enemy.assetId === 'the_ronin') {
+      // Anti-spam: a 2nd+ consecutive hit on the Ronin is parried and punished (unless staggered!).
+      if (
+        enemy.assetId === 'the_ronin' &&
+        enemy.staggerTimer <= 0 &&
+        !(enemy.bossController?.isStaggered)
+      ) {
         enemy.roninHits = (enemy.roninHits ?? 0) + 1;
         enemy.roninHitsTimer = RONIN_HITS_DECAY;
         if ((enemy.roninHits ?? 0) >= 2) {
@@ -1209,12 +1585,17 @@ export class EnemyManager {
         }
       }
 
-      // Riposte: a swing against a staggered enemy deals 2x damage.
-      const riposte = enemy.staggerTimer > 0 ? 2 : 1;
-      enemy.hp -= this.swordDamage * riposte;
+      // Riposte: a swing against a staggered regular enemy deals 2x damage; BossController applies 1.5x (or 0 invuln).
+      const dmgMult = enemy.bossController
+        ? enemy.bossController.getIncomingDamageMultiplier()
+        : enemy.staggerTimer > 0
+          ? 2
+          : 1;
+      if (dmgMult <= 0) continue;
+      enemy.hp -= Math.round(this.swordDamage * dmgMult);
       enemy.hitFlashTimer = ENEMY_HIT_FLASH_DURATION;
 
-      const isHeavyOrKill = weapon.isHeavyFinisher || riposte > 1 || enemy.hp <= 0;
+      const isHeavyOrKill = weapon.isHeavyFinisher || dmgMult > 1 || enemy.hp <= 0;
       const sx = dist > 0.001 ? dx / dist : aimDirX;
       const sy = dist > 0.001 ? dy / dist : aimDirY;
       const kbImpulse = isHeavyOrKill ? ENEMY_KNOCKBACK_HEAVY : ENEMY_KNOCKBACK;
@@ -1372,7 +1753,7 @@ export class EnemyManager {
    * Emit a parry ring flash + radial burst of short bright sparks centered on the
    * blade clash midpoint using pre-allocated pools (zero heap allocations).
    */
-  private spawnClashSpark(px: number, py: number, ex: number, ey: number): void {
+  public spawnClashSpark(px: number, py: number, ex: number, ey: number): void {
     const mx = (px + ex) * 0.5;
     const my = (py + ey) * 0.5;
 
@@ -1474,7 +1855,9 @@ export class EnemyManager {
   }
 
   private hitPlayer(enemy: Enemy, archetype: EnemyArchetype): void {
-    const damage = enemy.damageOverride ?? archetype.damage;
+    const moveDamage = enemy.bossController?.currentMove?.damage;
+    const damage = moveDamage !== undefined ? moveDamage : (enemy.damageOverride ?? archetype.damage);
+    if (damage <= 0) return;
     if (!this.engine.stats.takeDamage(damage)) return;
 
     const dx = this.engine.playerPos.x - enemy.x;

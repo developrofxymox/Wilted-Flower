@@ -106,4 +106,34 @@ export class CollisionSystem {
       }
     }
   }
+
+  /**
+   * Fast O(1) spatial-hash overlap test for projectiles against static walls/pillars
+   * (zero heap allocations).
+   */
+  overlaps(x: number, y: number, radius: number): boolean {
+    if (this.colliders.length === 0) return false;
+    if (this.gridDirty) this.rebuildGrid();
+
+    const searchPad = radius + this.maxColliderRadius;
+    const minCx = Math.floor((x - searchPad) * INV_CELL_SIZE);
+    const maxCx = Math.floor((x + searchPad) * INV_CELL_SIZE);
+    const minCy = Math.floor((y - searchPad) * INV_CELL_SIZE);
+    const maxCy = Math.floor((y + searchPad) * INV_CELL_SIZE);
+
+    for (let cy = minCy; cy <= maxCy; cy++) {
+      for (let cx = minCx; cx <= maxCx; cx++) {
+        const bucket = this.grid.get(cellKey(cx, cy));
+        if (!bucket) continue;
+        for (let i = 0; i < bucket.length; i++) {
+          const c = bucket[i];
+          const dx = x - c.x;
+          const dy = y - c.y;
+          const minDist = c.radius + radius;
+          if (dx * dx + dy * dy < minDist * minDist) return true;
+        }
+      }
+    }
+    return false;
+  }
 }

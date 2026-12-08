@@ -3,6 +3,12 @@ export interface VictoryScreenCallbacks {
   onMainMenu(): void;
 }
 
+export interface VictoryRunSummary {
+  elapsedSeconds: number;
+  boonNames: readonly string[];
+  totalBoons: number;
+}
+
 const CSS = `
   .wf-victory {
     position: absolute;
@@ -14,7 +20,7 @@ const CSS = `
     font-family: 'JetBrains Mono', 'Fira Code', monospace;
     -webkit-font-smoothing: none;
     -moz-osx-font-smoothing: grayscale;
-    background: radial-gradient(ellipse at 50% 42%, rgba(42,36,24,0.62), rgba(10,9,7,0.92));
+    background: radial-gradient(ellipse at 50% 42%, rgba(58,48,28,0.68), rgba(10,9,7,0.93));
     color: #f4efe2;
     user-select: none;
     animation: wf-victory-fade 0.85s ease both;
@@ -25,7 +31,7 @@ const CSS = `
     to { opacity: 1; }
   }
   .wf-victory__frame {
-    width: min(500px, calc(100vw - 32px));
+    width: min(520px, calc(100vw - 32px));
     padding: 32px 30px 26px;
     text-align: center;
     background:
@@ -48,11 +54,11 @@ const CSS = `
   }
   .wf-victory__title {
     margin: 0 0 8px;
-    font-size: 34px;
+    font-size: 32px;
     font-weight: 700;
-    letter-spacing: 6px;
+    letter-spacing: 5px;
     color: #fff8e2;
-    text-shadow: 2px 2px 0 #000, 0 0 18px rgba(255, 236, 178, 0.35);
+    text-shadow: 2px 2px 0 #000, 0 0 18px rgba(255, 236, 178, 0.38);
   }
   .wf-victory__rule {
     height: 2px;
@@ -61,11 +67,52 @@ const CSS = `
     box-shadow: 0 1px 0 #665a3c;
   }
   .wf-victory__quote {
-    margin: 0 0 22px;
-    font-size: 13px;
+    margin: 0 0 18px;
+    font-family: Georgia, 'Times New Roman', serif;
+    font-style: italic;
+    font-size: 14px;
     line-height: 1.6;
     color: #e4dcc8;
     text-shadow: 1px 1px 0 #000;
+  }
+  .wf-victory__stats {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    margin-bottom: 14px;
+    text-align: left;
+  }
+  .wf-victory__stat {
+    padding: 9px 11px;
+    background: rgba(12, 10, 7, 0.85);
+    border: 2px solid;
+    border-top-color: #14120c;
+    border-left-color: #14120c;
+    border-bottom-color: #5c5035;
+    border-right-color: #5c5035;
+  }
+  .wf-victory__stat-label {
+    font-size: 10px;
+    letter-spacing: 1.5px;
+    color: #b4a47c;
+    text-transform: uppercase;
+    margin-bottom: 4px;
+  }
+  .wf-victory__stat-val {
+    font-size: 16px;
+    font-weight: 700;
+    color: #fff8e2;
+    font-variant-numeric: tabular-nums;
+  }
+  .wf-victory__boons {
+    margin: 0 0 18px;
+    padding: 8px 11px;
+    font-size: 11px;
+    line-height: 1.5;
+    color: #d8c89e;
+    background: rgba(12, 10, 7, 0.72);
+    border: 1px solid rgba(216, 194, 138, 0.28);
+    text-align: center;
   }
   .wf-victory__actions {
     display: flex;
@@ -101,10 +148,20 @@ const CSS = `
 
 let styleInjected = false;
 
-/** Clean victory / end-of-demo banner shown after completing Act V (The Sunlit Citadel). */
+function formatRunTime(totalSeconds: number): string {
+  const clamped = Math.max(0, Math.floor(totalSeconds));
+  const mins = Math.floor(clamped / 60);
+  const secs = clamped % 60;
+  return `${mins < 10 ? '0' : ''}${mins}:${secs < 10 ? '0' : ''}${secs}`;
+}
+
+/** Atmospheric End-of-Run / Sun Restored overlay shown after defeating The Pale Sovereign (Act V). */
 export class VictoryScreen {
   public readonly element: HTMLDivElement;
   private readonly callbacks: VictoryScreenCallbacks;
+  private readonly timeEl: HTMLDivElement;
+  private readonly boonCountEl: HTMLDivElement;
+  private readonly boonListEl: HTMLDivElement;
 
   constructor(container: HTMLElement, callbacks: VictoryScreenCallbacks) {
     this.callbacks = callbacks;
@@ -121,17 +178,32 @@ export class VictoryScreen {
     this.element.hidden = true;
     this.element.innerHTML = `
       <div class="wf-victory__frame">
-        <div class="wf-victory__eyebrow">END OF DEMO — ALL FIVE SEALS BROKEN</div>
-        <h1 class="wf-victory__title">HIGH NOON</h1>
+        <div class="wf-victory__eyebrow">END OF RUN — ALL FIVE SEALS BROKEN</div>
+        <h1 class="wf-victory__title">SUN RESTORED</h1>
         <div class="wf-victory__rule"></div>
-        <p class="wf-victory__quote">From the pitch-black hollow to the blinding citadel, every shadow in the valley has been answered.</p>
+        <p class="wf-victory__quote">"From the pitch-black hollow to the blinding citadel, every shadow in the valley has been answered."</p>
+        <div class="wf-victory__stats">
+          <div class="wf-victory__stat">
+            <div class="wf-victory__stat-label">RUN TIME</div>
+            <div class="wf-victory__stat-val wf-victory__time">00:00</div>
+          </div>
+          <div class="wf-victory__stat">
+            <div class="wf-victory__stat-label">BOONS CLAIMED</div>
+            <div class="wf-victory__stat-val wf-victory__boon-count">0 / 5</div>
+          </div>
+        </div>
+        <div class="wf-victory__boons"></div>
         <div class="wf-victory__actions">
-          <button class="wf-victory__action wf-victory__action--primary" data-action="again" type="button">[ Begin Again — I. The Hollow Crossing ]</button>
+          <button class="wf-victory__action wf-victory__action--primary" data-action="again" type="button">[ Play Again — I. The Hollow Crossing ]</button>
           <button class="wf-victory__action" data-action="menu" type="button">[ Return to Title Screen ]</button>
         </div>
       </div>
     `;
     container.appendChild(this.element);
+
+    this.timeEl = this.element.querySelector('.wf-victory__time') as HTMLDivElement;
+    this.boonCountEl = this.element.querySelector('.wf-victory__boon-count') as HTMLDivElement;
+    this.boonListEl = this.element.querySelector('.wf-victory__boons') as HTMLDivElement;
 
     this.element.addEventListener('click', (event) => {
       const target = event.target as HTMLElement;
@@ -141,7 +213,14 @@ export class VictoryScreen {
     });
   }
 
-  public show(): void {
+  public show(summary?: VictoryRunSummary): void {
+    const elapsed = summary ? summary.elapsedSeconds : 0;
+    const names = summary ? summary.boonNames : [];
+    const total = summary ? summary.totalBoons : 5;
+    this.timeEl.textContent = formatRunTime(elapsed);
+    this.boonCountEl.textContent = `${names.length} / ${total}`;
+    this.boonListEl.textContent =
+      names.length > 0 ? `Relics Borne: ${names.join(' · ')}` : 'Pure Blade Run — No Crypt Boons Claimed';
     this.element.hidden = false;
   }
 

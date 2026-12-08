@@ -341,7 +341,7 @@ export function applyV2SurfacePatch(
 
   const isCharU = { value: isCharacter ? 1.0 : 0.0 };
   const isCanopyU = { value: isTreeCanopy ? 1.0 : 0.0 };
-  const cacheTag = `v22-${mat.type}-${isCharacter ? 'char' : isTreeCanopy ? 'canopy' : 'world'}-${normalKind ?? 'none'}`;
+  const cacheTag = `v22-proxnorm-${mat.type}-${isCharacter ? 'char' : isTreeCanopy ? 'canopy' : 'world'}-${normalKind ?? 'none'}`;
 
   mat.customProgramCacheKey = () => cacheTag;
   mat.onBeforeCompile = (shader) => {
@@ -393,6 +393,25 @@ export function applyV2SurfacePatch(
       uniform float uIsTreeCanopy;`,
     );
 
+    // Modulate tangent-space normal-map brick/stone relief near the player via proxReveal
+    // (0.45 far -> 1.35 near) without darkening distant world albedo or screen edges.
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <normal_fragment_maps>',
+      `float v22DistToPlayer = length((uPlayerPos + vec3(0.0, 1.0, 0.0)) - vV22WorldPos);
+      float v22ProxReveal = exp(-v22DistToPlayer * max(0.01, uProximityDecay));
+      #ifdef USE_NORMALMAP_TANGENTSPACE
+        vec3 mapN = texture2D( normalMap, vNormalMapUv ).xyz * 2.0 - 1.0;
+        #if defined( USE_PACKED_NORMALMAP )
+          mapN = vec3( mapN.xy, sqrt( saturate( 1.0 - dot( mapN.xy, mapN.xy ) ) ) );
+        #endif
+        float v22NormalBoost = (uIsCharacter < 0.5) ? mix(0.45, 1.35, v22ProxReveal) : 1.0;
+        mapN.xy *= normalScale * v22NormalBoost;
+        normal = normalize( tbn * mapN );
+      #else
+        #include <normal_fragment_maps>
+      #endif`,
+    );
+
     shader.fragmentShader = shader.fragmentShader.replace(
       '#include <opaque_fragment>',
       `vec3 v22View = geometryViewDir;
@@ -418,28 +437,21 @@ export function applyV2SurfacePatch(
           * (uAmbientTintColor * 0.62 + vec3(0.055, 0.072, 0.095))
           * (0.48 + 0.52 * normalUp);
 
-        // Exponential Player-Proximity Masonry/Detail Reveal relative to uPlayerPos:
-        // Lower uProximityDecay lets brick & ruin relief stay visible further across the screen;
-        // higher values tighten the lantern-like detail reveal right around the player.
-        vec3 toPlayerW = (uPlayerPos + vec3(0.0, 1.0, 0.0)) - vV22WorldPos;
-        float distToPlayer = length(toPlayerW);
-        float proxReveal = exp(-distToPlayer * max(0.01, uProximityDecay));
-
+        // Keep base moonlight shading consistent across the entire viewport; use v22ProxReveal
+        // strictly for local normal-map masonry contrast (above) and a subtle +0.18 lantern rim lift.
         vec3 pDiffV = uPlayerViewPos + vViewPosition;
         vec3 pDirView = pDiffV / max(length(pDiffV), 0.0001);
         float pNdotL = max(dot(normalize(normal), pDirView), 0.0);
         vec3 hSum = pDirView + v22View;
         vec3 halfVec = hSum / max(length(hSum), 0.0001);
         float pSpec = pow(max(dot(normalize(normal), halfVec), 0.0), 18.0);
+        float pRim = pow(1.0 - v22GeoNdotV, 2.0);
 
         vec3 auraTint = mix(vec3(1.0), uOverallLightColor, 0.65);
-        vec3 localLight = diffuseColor.rgb * auraTint * (pNdotL * uPlayerAuraIntensity * 0.58 + uLocalShadowLift * 0.24) * proxReveal;
-        localLight += auraTint * pSpec * uPlayerAuraIntensity * 0.28 * proxReveal;
+        vec3 localLight = diffuseColor.rgb * auraTint * (pNdotL * uPlayerAuraIntensity * 0.24 + uLocalShadowLift * 0.16) * v22ProxReveal;
+        localLight += auraTint * (pSpec * uPlayerAuraIntensity * 0.22 + pRim * 0.18) * v22ProxReveal;
 
-        // Modulate distant normal-mapped relief contrast smoothly with proxReveal so brick detail
-        // emerges crisply in the exponential lantern falloff without flattening close surfaces.
-        float detailContrast = mix(0.74, 1.12, proxReveal);
-        outgoingLight = (outgoingLight * detailContrast + backBounce + localLight) * edgeMask;
+        outgoingLight = (outgoingLight + backBounce + localLight) * edgeMask;
 
         // Typographic silver-moonlight contour rim for pine & oak canopies.
         if (uIsTreeCanopy > 0.5) {

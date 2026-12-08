@@ -1,4 +1,5 @@
 import type { PaletteConfig, WeatherMode } from '../core/LevelTheme';
+import type { BossRosterId } from '../enemies/BossRoster';
 import type { V2RenderConfig } from '../rendering/V2RenderConfig';
 
 export type LevelId =
@@ -86,15 +87,24 @@ export interface LevelFloraRules {
 
 export interface LevelBossDefinition {
   id: string;
-  assetId: 'castle_warden' | 'the_ronin' | 'blight_sentinel';
+  /** Key into `BOSS_ROSTER` driving `BossController`. */
+  bossId: BossRosterId;
+  assetId:
+    | 'hollow_sentinel'
+    | 'blind_gardener'
+    | 'the_ronin'
+    | 'spire_vanguard'
+    | 'pale_sovereign'
+    | 'castle_warden'
+    | 'blight_sentinel';
   name: string;
   barTitle: string;
   barSubtitle: string;
   maxHp: number;
   scale: number;
-  /** Optional albedo multiplier tint for placeholder bosses (undefined preserves original). */
+  /** Optional albedo multiplier tint (undefined preserves bespoke rig palette). */
   tintHex?: number;
-  /** Optional subtle emissive accent color for placeholder bosses. */
+  /** Optional subtle emissive accent color. */
   emissiveHex?: number;
   damage?: number;
   speed?: number;
@@ -244,16 +254,15 @@ export const LEVEL_DEFINITIONS: readonly LevelDefinition[] = [
     },
     boss: {
       id: 'boss_hollow_sentinel',
-      assetId: 'castle_warden',
+      bossId: 'hollow_sentinel',
+      assetId: 'hollow_sentinel',
       name: 'The Hollow Sentinel',
       barTitle: 'THE HOLLOW SENTINEL',
       barSubtitle: '— Warden of the Crossing',
-      maxHp: 260,
-      scale: 1.38,
-      tintHex: 0x8fa6c2,
-      emissiveHex: 0x44ff77,
-      damage: 22,
-      speed: 2.9,
+      maxHp: 280,
+      scale: 1.32,
+      damage: 20,
+      speed: 3.1,
     },
     dungeon: {
       name: 'The Drowned Cellar',
@@ -358,16 +367,15 @@ export const LEVEL_DEFINITIONS: readonly LevelDefinition[] = [
     },
     boss: {
       id: 'boss_blind_gardener',
-      assetId: 'castle_warden',
+      bossId: 'blind_gardener',
+      assetId: 'blind_gardener',
       name: 'The Blind Gardener',
       barTitle: 'THE BLIND GARDENER',
       barSubtitle: '— Keeper of Charred Boughs',
-      maxHp: 300,
-      scale: 1.46,
-      tintHex: 0x768d83,
-      emissiveHex: 0xaa66ff,
-      damage: 24,
-      speed: 3.05,
+      maxHp: 310,
+      scale: 1.24,
+      damage: 18,
+      speed: 3.8,
     },
     dungeon: {
       name: 'The Rooted Reliquary',
@@ -470,12 +478,15 @@ export const LEVEL_DEFINITIONS: readonly LevelDefinition[] = [
     },
     boss: {
       id: 'the_ronin',
+      bossId: 'ronin',
       assetId: 'the_ronin',
       name: 'The Ronin',
       barTitle: 'THE RONIN',
       barSubtitle: '— Wandering Blade',
-      maxHp: 320,
+      maxHp: 340,
       scale: 1.0,
+      damage: 22,
+      speed: 3.4,
     },
     dungeon: {
       name: 'The Buried Shrine',
@@ -582,16 +593,15 @@ export const LEVEL_DEFINITIONS: readonly LevelDefinition[] = [
     },
     boss: {
       id: 'boss_spire_vanguard',
-      assetId: 'castle_warden',
+      bossId: 'spire_vanguard',
+      assetId: 'spire_vanguard',
       name: 'The Spire Vanguard',
       barTitle: 'THE SPIRE VANGUARD',
       barSubtitle: '— Bulwark of the Viaduct',
-      maxHp: 360,
-      scale: 1.52,
-      tintHex: 0xdcc596,
-      emissiveHex: 0xffcc55,
-      damage: 27,
-      speed: 3.15,
+      maxHp: 380,
+      scale: 1.28,
+      damage: 22,
+      speed: 3.5,
     },
     dungeon: {
       name: 'The Sunken Vault',
@@ -698,16 +708,15 @@ export const LEVEL_DEFINITIONS: readonly LevelDefinition[] = [
     },
     boss: {
       id: 'boss_pale_sovereign',
-      assetId: 'castle_warden',
+      bossId: 'pale_sovereign',
+      assetId: 'pale_sovereign',
       name: 'The Pale Sovereign',
       barTitle: 'THE PALE SOVEREIGN',
-      barSubtitle: '— Crown of High Noon',
-      maxHp: 440,
-      scale: 1.62,
-      tintHex: 0xf4efe2,
-      emissiveHex: 0xfff0b8,
-      damage: 30,
-      speed: 3.3,
+      barSubtitle: '— The Frozen Monarch',
+      maxHp: 460,
+      scale: 1.36,
+      damage: 26,
+      speed: 3.7,
     },
     dungeon: {
       name: 'Chamber of the First Seed',

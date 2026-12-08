@@ -31,7 +31,9 @@ export interface PlacedEntity {
   group?: string;
   /** Y-axis rotation in radians (used by the F2 editor for custom PNG assets). */
   rotation?: number;
-  /** Optional boss encounter overrides (placeholder bosses on Levels 1, 2, 4, 5). */
+  /** Optional boss encounter config (wired to BOSS_ROSTER[bossId] via BossController). */
+  bossId?: string;
+  bossArenaRadius?: number;
   bossName?: string;
   bossSubtitle?: string;
   bossMaxHp?: number;

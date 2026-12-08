@@ -11,12 +11,15 @@ import {
 } from '../core/EnemyManager';
 import type { Enemy, EnemyManager } from '../core/EnemyManager';
 import { ENEMY_MODEL_FACTORIES, type EnemyAssetId } from './Enemies';
+import type { ArticulatedRig, RigAnimationParams, RigAnimationState } from './ArticulatedRig';
 import type { RoninRig } from './Lvl2';
 import { disposeModelTree, setCastShadow } from './modelUtils';
 import { applyV2SurfacePatch, type ProceduralNormalKind } from './ProceduralNormals';
 
 /** Silver-amber (#ffe6a8) parry cue & spark color (clamped <= 1.1 luminance, zero bloom fireflies). */
 const GLINT_AMBER_HEX = 0xffe6a8;
+/** Crimson (#ff3b2f) unparryable bullet-hell / ring / graze telegraph cue. */
+const TELEGRAPH_CRIMSON_HEX = 0xff3b2f;
 const HIT_FLASH_ALBEDO = new THREE.Color(0xe8f2ff);
 
 /** Build a sharp 4-point crossed star geometry readable at 2x ASCII character density. */
@@ -70,8 +73,29 @@ function createWindupGlintStarGeometry(): THREE.BufferGeometry {
 /** Per-archetype local weapon/shoulder anchor offset for the windup glint star. */
 function setWeaponGlintOffset(assetId: string, out: THREE.Vector3): void {
   switch (assetId) {
+    case 'hollow_husk':
+      out.set(0.42, 1.38, 0.42);
+      break;
     case 'blight_stalker':
-      out.set(0.14, 0.84, 0.54);
+      out.set(0.32, 1.32, 0.46);
+      break;
+    case 'ash_caster':
+      out.set(0.36, 1.62, 0.42);
+      break;
+    case 'colonnade_lancer':
+      out.set(0.38, 1.56, 0.52);
+      break;
+    case 'hollow_sentinel':
+      out.set(0.54, 1.58, 0.50);
+      break;
+    case 'blind_gardener':
+      out.set(0.38, 1.46, 0.52);
+      break;
+    case 'spire_vanguard':
+      out.set(0.44, 1.62, 0.56);
+      break;
+    case 'pale_sovereign':
+      out.set(0.50, 1.66, 0.54);
       break;
     case 'castle_warden':
       out.set(0.62, 1.54, 0.44);
@@ -103,6 +127,8 @@ interface EnemyModelEntry {
   id: string;
   assetId: string;
   model: THREE.Group;
+  rig?: ArticulatedRig;
+  prevYaw: number;
   materials: EnemyMaterialRef[];
   glintRing: THREE.Mesh;
   glintStar: THREE.Mesh;
@@ -147,6 +173,17 @@ export class EnemyLayer implements IRenderLayer {
   private readonly sparkScaleScratch = new THREE.Vector3();
   private readonly sparkDirScratch = new THREE.Vector3();
   private readonly sparkAxisZ = new THREE.Vector3(0, 0, 1);
+  private readonly rigAnimScratch: RigAnimationParams = {
+    dt: 1 / 60,
+    speedRatio: 0,
+    turnRate: 0,
+    state: 'idle',
+    stateProgress: 0,
+  };
+  private readonly bossRigStateScratch: { state: RigAnimationState; progress: number } = {
+    state: 'idle',
+    progress: 0,
+  };
 
   constructor(manager: EnemyManager) {
     this.manager = manager;
@@ -284,32 +321,41 @@ export class EnemyLayer implements IRenderLayer {
     const fwdY = fy / fLen;
     model.rotation.y = Math.atan2(fx, -fy);
 
-    // Telegraph wind-up coiled pull-back + unmistakable #ffe6a8 glint in the final 0.26s.
+    // Telegraph wind-up: 0.26s silver-amber (#ffe6a8) parry glint on parryable moves,
+    // or distinct crimson (#ff3b2f) telegraph pulse on unparryable bullet-hell / ring moves.
     const telegraph = enemy.state === 'telegraph';
     const attacking = enemy.state === 'attack';
+    const phaseTransition = enemy.state === 'phase_transition';
+    const isParryableMove = enemy.bossController ? enemy.bossController.isCurrentMoveParryable : true;
     const telegraphPulse = 0.5 + 0.5 * Math.sin(ctx.elapsed * 24);
-    const glint = telegraph && enemy.stateTimer <= MELEE_TELEGRAPH_GLINT_WINDOW;
-    const glintNorm = glint ? Math.max(0, Math.min(1, 1 - enemy.stateTimer / MELEE_TELEGRAPH_GLINT_WINDOW)) : 0;
-    const coilNorm = telegraph ? Math.max(0, Math.min(1, 1 - enemy.stateTimer / 0.48)) : 0;
+    const glint = telegraph && isParryableMove && enemy.stateTimer <= MELEE_TELEGRAPH_GLINT_WINDOW;
+    const unparryableTelegraph = telegraph && !isParryableMove;
+    const glintNorm = glint
+      ? Math.max(0, Math.min(1, 1 - enemy.stateTimer / MELEE_TELEGRAPH_GLINT_WINDOW))
+      : 0;
+    const coilDur = Math.max(0.18, enemy.telegraphDuration ?? 0.48);
+    const coilNorm = telegraph ? Math.max(0, Math.min(1, 1 - enemy.stateTimer / coilDur)) : 0;
 
     // Slight coiled pull-back pose along -facing during windup, then forward lunge pitch on attack.
     const isRonin = enemy.assetId === 'the_ronin';
-    const pullBack = telegraph ? coilNorm * (isRonin ? 0.08 : 0.16) : 0;
+    const hasRig = entry.rig !== undefined;
+    const pullBack = telegraph ? coilNorm * (isRonin || hasRig ? 0.08 : 0.16) : 0;
     model.position.set(enemy.x - fwdX * pullBack, groundY, -(enemy.y - fwdY * pullBack));
-    model.rotation.x = telegraph
-      ? -(isRonin ? 0.08 : 0.22) * coilNorm
-      : attacking
-        ? isRonin
-          ? 0.08
-          : 0.24
-        : 0;
+    model.rotation.x = hasRig
+      ? 0
+      : telegraph
+        ? -(isRonin ? 0.08 : 0.22) * coilNorm
+        : attacking
+          ? isRonin
+            ? 0.08
+            : 0.24
+          : 0;
 
     let baseScale = enemy.scaleOverride ?? 1.0;
     if (enemy.scaleOverride === undefined) {
-      if (enemy.assetId === 'blight_stalker') baseScale = 1.7;
-      else if (enemy.assetId === 'castle_warden') baseScale = 1.35;
+      if (enemy.assetId === 'castle_warden') baseScale = 1.35;
     }
-    if (telegraph) {
+    if (telegraph && !hasRig) {
       // Subtle athletic crouch-coil compression before springing forward.
       const squashY = 1.0 - 0.08 * coilNorm;
       const expandXZ = 1.0 + 0.06 * coilNorm;
@@ -337,8 +383,17 @@ export class EnemyLayer implements IRenderLayer {
         mat.emissiveIntensity = Math.min(1.1, ref.baseIntensity + flash * 1.02);
       } else {
         mat.color.copy(ref.baseColor);
-        if (telegraph) {
-          if (glint) {
+        if (phaseTransition) {
+          // Invulnerable 0.85s phase-shift eruption aura (clamped <= 1.05 luminance).
+          const pulse = 0.55 + 0.45 * Math.sin(ctx.elapsed * 26);
+          mat.emissive.setRGB(1.0, 0.90, 0.62);
+          mat.emissiveIntensity = Math.min(1.02, ref.baseIntensity + 0.45 + 0.48 * pulse);
+        } else if (telegraph) {
+          if (unparryableTelegraph) {
+            // Distinct crimson (#ff3b2f) telegraph pulse on unparryable bullet-hell / slam / graze moves.
+            mat.emissive.setRGB(1.0, 0.231, 0.184);
+            mat.emissiveIntensity = Math.min(1.02, ref.baseIntensity + 0.36 + telegraphPulse * 0.58);
+          } else if (glint) {
             // Silver-amber #ffe6a8 windup cue, clamped <= 1.05 luminance (no bloom fireflies).
             const peak = Math.sin(glintNorm * Math.PI);
             mat.emissive.setRGB(1.0, 0.902, 0.659);
@@ -360,38 +415,55 @@ export class EnemyLayer implements IRenderLayer {
           if (ref.isBlade && enemy.assetId === 'the_ronin') {
             const glow = enemy.roninGlow ?? 0;
             mat.emissive.setRGB(0.85, 0.92, 1.0);
-            mat.emissiveIntensity = 0.35 + glow * 1.4;
+            mat.emissiveIntensity = 0.35 + glow * 0.68;
           }
         }
       }
     }
 
-    // Articulated Ronin pose animation (idle / draw-coil / swing / stagger).
-    if (enemy.assetId === 'the_ronin') {
+    // Articulated pose animation for ArticulatedRig-backed enemies/bosses (and legacy Ronin fallback).
+    if (entry.rig) {
+      this.applyArticulatedEnemyRig(entry, enemy, ctx);
+    } else if (enemy.assetId === 'the_ronin') {
       this.applyRoninRig(entry, enemy, ctx);
     }
 
-    // Weapon/shoulder #ffe6a8 windup glint star (unmistakable parry cue at 2x ASCII density).
+    // Weapon/shoulder windup glint star: #ffe6a8 parry glint vs #ff3b2f crimson unparryable cue.
     const star = entry.glintStar;
     const starMat = star.material as THREE.MeshBasicMaterial;
     if (glint) {
       const pop = Math.pow(Math.max(0.01, Math.sin(glintNorm * Math.PI)), 0.55);
+      starMat.color.setHex(GLINT_AMBER_HEX);
       star.visible = true;
       star.scale.setScalar((0.36 + pop * 0.72) / baseScale);
       star.rotation.z = glintNorm * Math.PI * 0.75;
       starMat.opacity = 0.45 + 0.55 * pop;
+    } else if (unparryableTelegraph) {
+      const pulse = 0.5 + 0.5 * Math.sin(ctx.elapsed * 28);
+      starMat.color.setHex(TELEGRAPH_CRIMSON_HEX);
+      star.visible = true;
+      star.scale.setScalar((0.32 + pulse * 0.48) / baseScale);
+      star.rotation.z = ctx.elapsed * 3.8;
+      starMat.opacity = 0.42 + 0.46 * pulse;
     } else {
       star.visible = false;
     }
 
-    // Subtle ground glint ring during the final 0.26s windup window.
+    // Ground telegraph ring: silver-amber during final 0.26s parry cue, crimson pulse for unparryable moves.
     const ring = entry.glintRing;
     const ringMat = ring.material as THREE.MeshBasicMaterial;
     if (glint) {
+      ringMat.color.setHex(GLINT_AMBER_HEX);
       ring.visible = true;
       ring.position.set(enemy.x, groundY + 0.15, -enemy.y);
       ring.scale.setScalar(0.55 + glintNorm * 1.15);
       ringMat.opacity = Math.sin(glintNorm * Math.PI) * 0.72;
+    } else if (unparryableTelegraph) {
+      ringMat.color.setHex(TELEGRAPH_CRIMSON_HEX);
+      ring.visible = true;
+      ring.position.set(enemy.x, groundY + 0.15, -enemy.y);
+      ring.scale.setScalar(0.85 + coilNorm * 1.35);
+      ringMat.opacity = (0.35 + 0.42 * telegraphPulse);
     } else {
       ring.visible = false;
     }
@@ -567,6 +639,55 @@ export class EnemyLayer implements IRenderLayer {
 
   // --- Helpers ---------------------------------------------------------------
 
+  /** Drive shared ArticulatedRig animation for regular archetypes & BossController bosses (zero allocs). */
+  private applyArticulatedEnemyRig(entry: EnemyModelEntry, enemy: Enemy, ctx: FrameContext): void {
+    const rig = entry.rig;
+    if (!rig) return;
+
+    const dt = ctx.dt > 0 ? Math.min(ctx.dt, 0.05) : 1 / 60;
+    const yaw = entry.model.rotation.y;
+    let dYaw = yaw - entry.prevYaw;
+    while (dYaw > Math.PI) dYaw -= Math.PI * 2;
+    while (dYaw < -Math.PI) dYaw += Math.PI * 2;
+    entry.prevYaw = yaw;
+
+    const speed = Math.hypot(enemy.vx, enemy.vy);
+    const anim = this.rigAnimScratch;
+    anim.dt = dt;
+    anim.turnRate = dt > 0 ? dYaw / dt : 0;
+    anim.speedRatio = Math.min(1.5, speed / 4.8);
+
+    if (enemy.bossController) {
+      enemy.bossController.fillRigAnimState(this.bossRigStateScratch);
+      anim.state = this.bossRigStateScratch.state;
+      anim.stateProgress = this.bossRigStateScratch.progress;
+    } else if (enemy.staggerTimer > 0 || enemy.stunTimer > 0) {
+      anim.state = 'stagger';
+      anim.stateProgress = 0.5;
+    } else if (enemy.state === 'backstep') {
+      anim.state = 'dash';
+      anim.stateProgress = Math.max(0, Math.min(1, 1 - enemy.stateTimer / 0.2));
+    } else if (enemy.state === 'telegraph') {
+      anim.state = 'slash';
+      const dur = Math.max(0.15, enemy.telegraphDuration ?? 0.48);
+      const u = Math.max(0, Math.min(1, 1 - enemy.stateTimer / dur));
+      anim.stateProgress = u * 0.22;
+    } else if (enemy.state === 'attack') {
+      anim.state = 'slash';
+      const dur = Math.max(0.12, enemy.attackDuration ?? 0.2);
+      const u = Math.max(0, Math.min(1, 1 - enemy.stateTimer / dur));
+      anim.stateProgress = 0.23 + u * 0.40;
+    } else if (speed > 0.35) {
+      anim.state = 'run';
+      anim.stateProgress = 0;
+    } else {
+      anim.state = 'idle';
+      anim.stateProgress = 0;
+    }
+
+    rig.updateAnimation(anim);
+  }
+
   /** Procedurally pose the Ronin's articulated rig from its current state. */
   private applyRoninRig(entry: EnemyModelEntry, enemy: Enemy, ctx: FrameContext): void {
     const rig = entry.model.userData.roninRig as RoninRig | undefined;
@@ -689,11 +810,13 @@ export class EnemyLayer implements IRenderLayer {
           if (tintColor) {
             mat.color.lerp(tintColor, 0.52);
           }
-          applyV2SurfacePatch(mat, {
-            normalKind: isBlade ? null : normalKind,
-            normalScale,
-            isCharacter: true,
-          });
+          if (mat.userData.v2Patched !== true) {
+            applyV2SurfacePatch(mat, {
+              normalKind: isBlade ? null : normalKind,
+              normalScale,
+              isCharacter: true,
+            });
+          }
         }
 
         materials.push({
@@ -723,7 +846,8 @@ export class EnemyLayer implements IRenderLayer {
     glintStar.visible = false;
     model.add(glintStar);
 
-    return { id, assetId, model, materials, glintRing, glintStar };
+    const rig = model.userData.articulatedRig as ArticulatedRig | undefined;
+    return { id, assetId, model, rig, prevYaw: 0, materials, glintRing, glintStar };
   }
 
   private createRingMesh(colorHex = 0xffffff): THREE.Mesh {

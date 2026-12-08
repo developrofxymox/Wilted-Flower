@@ -31,6 +31,10 @@ export interface HudState {
   bossSubtitle: string;
   /** 0..1 */
   bossHpFraction: number;
+  /** 0..1 posture fill (or remaining stagger window while broken). */
+  bossPostureFraction: number;
+  /** True during 1.6s Posture Break stagger (pulses white). */
+  bossStaggered: boolean;
 }
 
 const PORTRAIT_SIZE = 64;
@@ -102,6 +106,9 @@ export class Hud {
   private readonly loreEl: HTMLDivElement;
   private readonly loreTitleEl: HTMLDivElement;
   private readonly loreTextEl: HTMLDivElement;
+  private readonly bossCaptionEl: HTMLDivElement;
+  private readonly bossCaptionSpeakerEl: HTMLDivElement;
+  private readonly bossCaptionLineEl: HTMLDivElement;
   private readonly fadeEl: HTMLDivElement;
   private readonly interactEl: HTMLDivElement;
 
@@ -125,11 +132,13 @@ export class Hud {
   private readonly bossName: HTMLSpanElement;
   private readonly bossSub: HTMLSpanElement;
   private readonly bossFill: HTMLDivElement;
+  private readonly bossPostureFill: HTMLDivElement;
 
   private readonly inventoryButton: HTMLButtonElement;
 
   private toastTimer: number | null = null;
   private whisperTimer: number | null = null;
+  private bossDialogueTimer: number | null = null;
   private flashTimer: number | null = null;
   private inventoryHandler: (() => void) | null = null;
 
@@ -158,27 +167,36 @@ export class Hud {
   private lastBossVisible: boolean | null = null;
   private lastBossName = '';
   private lastBossSub = '';
+  private lastBossPosturePct = -1;
+  private lastBossStaggered: boolean | null = null;
   private lastInteractText: string | null = null;
   private lastLoreVisible = false;
   private lastLoreTitle = '';
   private lastLoreText = '';
+  private lastBossCaptionVisible = false;
+  private lastBossCaptionSpeaker = '';
+  private lastBossCaptionLine = '';
   private lastFadeStep = 0;
 
   constructor(container: HTMLElement) {
     this.element = document.createElement('div');
     this.element.className = 'hud';
     this.element.innerHTML = `
-      <div class="hud-fade"></div>
       <div class="hud-toast"></div>
       <div class="hud-whisper"></div>
       <div class="hud-lore" hidden>
         <div class="hud-lore__title"></div>
         <div class="hud-lore__text"></div>
       </div>
+      <div class="hud-boss-caption" hidden>
+        <div class="hud-boss-caption__speaker"></div>
+        <div class="hud-boss-caption__line"></div>
+      </div>
       <div class="hud-interact" hidden></div>
       <div class="hud-bossbar" hidden>
         <div class="hud-bossbar__title"><span class="hud-bossbar__name"></span><span class="hud-bossbar__sub"></span></div>
         <div class="hud-bossbar__meter"><div class="hud-bossbar__fill"></div></div>
+        <div class="hud-bossbar__posture-meter"><div class="hud-bossbar__posture-fill"></div></div>
       </div>
       <div class="hud-panel">
         ${FRAME_SVG}
@@ -299,7 +317,14 @@ export class Hud {
     this.loreEl = this.element.querySelector('.hud-lore') as HTMLDivElement;
     this.loreTitleEl = this.element.querySelector('.hud-lore__title') as HTMLDivElement;
     this.loreTextEl = this.element.querySelector('.hud-lore__text') as HTMLDivElement;
-    this.fadeEl = this.element.querySelector('.hud-fade') as HTMLDivElement;
+    this.bossCaptionEl = this.element.querySelector('.hud-boss-caption') as HTMLDivElement;
+    this.bossCaptionSpeakerEl = this.element.querySelector('.hud-boss-caption__speaker') as HTMLDivElement;
+    this.bossCaptionLineEl = this.element.querySelector('.hud-boss-caption__line') as HTMLDivElement;
+    // Mount the fullscreen fade-to-black curtain directly on the root container so it remains
+    // visible above Start/Death/Victory/Inventory overlays even when the HUD is hidden.
+    this.fadeEl = document.createElement('div');
+    this.fadeEl.className = 'hud-fade';
+    container.appendChild(this.fadeEl);
     this.interactEl = this.element.querySelector('.hud-interact') as HTMLDivElement;
 
     this.dashBadge = this.element.querySelector('.hud-ability--dash') as HTMLDivElement;
@@ -322,6 +347,7 @@ export class Hud {
     this.bossName = this.element.querySelector('.hud-bossbar__name') as HTMLSpanElement;
     this.bossSub = this.element.querySelector('.hud-bossbar__sub') as HTMLSpanElement;
     this.bossFill = this.element.querySelector('.hud-bossbar__fill') as HTMLDivElement;
+    this.bossPostureFill = this.element.querySelector('.hud-bossbar__posture-fill') as HTMLDivElement;
 
     this.inventoryButton = this.element.querySelector('.hud-inventory-button') as HTMLButtonElement;
     this.inventoryButton.addEventListener('click', () => this.inventoryHandler?.());
@@ -495,6 +521,15 @@ export class Hud {
         this.lastBossStep = bStep;
         this.bossFill.style.width = `${(bStep / BAR_SEGMENTS) * 100}%`;
       }
+      const posturePct = Math.round(Math.max(0, Math.min(1, state.bossPostureFraction)) * 100);
+      if (posturePct !== this.lastBossPosturePct) {
+        this.lastBossPosturePct = posturePct;
+        this.bossPostureFill.style.width = `${posturePct}%`;
+      }
+      if (state.bossStaggered !== this.lastBossStaggered) {
+        this.lastBossStaggered = state.bossStaggered;
+        this.bossPostureFill.classList.toggle('is-staggered', state.bossStaggered);
+      }
     }
   }
 
@@ -557,6 +592,43 @@ export class Hud {
     }
   }
 
+  /** Show a non-blocking Boss Voice Caption (opening standoff or phase transition, 3.8s, dirty-checked). */
+  public showBossDialogue(speaker: string, line: string, durationMs = 3800): void {
+    if (this.bossDialogueTimer !== null) {
+      window.clearTimeout(this.bossDialogueTimer);
+      this.bossDialogueTimer = null;
+    }
+    if (speaker !== this.lastBossCaptionSpeaker) {
+      this.lastBossCaptionSpeaker = speaker;
+      this.bossCaptionSpeakerEl.textContent = speaker;
+    }
+    if (line !== this.lastBossCaptionLine) {
+      this.lastBossCaptionLine = line;
+      this.bossCaptionLineEl.textContent = line;
+    }
+    if (!this.lastBossCaptionVisible) {
+      this.lastBossCaptionVisible = true;
+      this.bossCaptionEl.hidden = false;
+      this.bossCaptionEl.classList.add('is-visible');
+    }
+    this.bossDialogueTimer = window.setTimeout(() => {
+      this.bossDialogueTimer = null;
+      this.hideBossDialogue();
+    }, durationMs);
+  }
+
+  /** Hide the non-blocking Boss Voice Caption slot (dirty-checked). */
+  public hideBossDialogue(): void {
+    if (this.bossDialogueTimer !== null) {
+      window.clearTimeout(this.bossDialogueTimer);
+      this.bossDialogueTimer = null;
+    }
+    if (!this.lastBossCaptionVisible) return;
+    this.lastBossCaptionVisible = false;
+    this.bossCaptionEl.classList.remove('is-visible');
+    this.bossCaptionEl.hidden = true;
+  }
+
   /** Hide the dungeon Lore Echo caption box (dirty-checked). */
   public hideLoreEcho(): void {
     if (!this.lastLoreVisible) return;
@@ -602,7 +674,9 @@ export class Hud {
   public dispose(): void {
     if (this.toastTimer !== null) window.clearTimeout(this.toastTimer);
     if (this.whisperTimer !== null) window.clearTimeout(this.whisperTimer);
+    if (this.bossDialogueTimer !== null) window.clearTimeout(this.bossDialogueTimer);
     if (this.flashTimer !== null) window.clearTimeout(this.flashTimer);
+    this.fadeEl.remove();
     this.element.remove();
   }
 

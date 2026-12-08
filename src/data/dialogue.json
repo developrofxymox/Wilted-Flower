@@ -118,10 +118,7 @@
   "npc_ronin": {
     "speaker": "The Ronin",
     "default": [
-      "The wheat bows gold and the sun bleeds low over this field. I have waited a long while for a blade worth drawing.",
-      "This world is wilting, traveler — petal by petal. And still, the field remembers how to blaze.",
-      "They say the dying land calls to the dying. Perhaps that is why you are here.",
-      "Show me your steel. If it is honest, I will meet it with mine."
+      "The dawn never breaks here. Draw, if you mean to change it."
     ],
     "quest_active": [],
     "quest_cleared_light": [],
@@ -132,9 +129,7 @@
   "npc_ronin_shrine": {
     "speaker": "The Ronin",
     "default": [
-      "You stepped off the road and found the Buried Shrine… Few care to read an oath after the light freezes over it.",
-      "Then you already know why I have kept this blade sheathed beneath the wheat.",
-      "Draw, traveler. Let us see if your steel is steady enough to break a vow."
+      "You read the stone in the wheat... then you already know why I stayed."
     ],
     "quest_active": [],
     "quest_cleared_light": [],
@@ -145,8 +140,7 @@
   "npc_ronin_phase2": {
     "speaker": "The Ronin",
     "default": [
-      "Enough testing. Your steel remembers the old weight...",
-      "Then step across the wind and show me what survives."
+      "Good. Let the amber burn."
     ],
     "quest_active": [],
     "quest_cleared_light": [],
