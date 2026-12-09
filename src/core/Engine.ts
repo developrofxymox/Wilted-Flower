@@ -488,6 +488,7 @@ export class Engine {
       getCustomLevels: () => this.getCustomLevels(),
       playCustomLevel: (id) => this.loadLevel(id),
       returnToTitle: () => this.returnToTitle(),
+      onClose: () => this.closeInventory(),
     };
 
     this.inventoryModal = new InventoryModal(
