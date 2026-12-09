@@ -12,7 +12,11 @@ export type BossAttackKind =
   | 'spiral_barrage'
   | 'double_spiral'
   | 'sweeping_wall'
+  | 'lotus_curtain'
+  | 'curving_ribbons'
+  | 'bloom_cage'
   | 'multi_beam'
+  | 'blade_flurry'
   | 'lane_web'
   | 'meteor_shower'
   | 'leap_slam'
@@ -129,8 +133,40 @@ export interface BossMoveDef {
   plungeTelegraph?: boolean;
   /** Optional non-damaging close-range pushback impulse (e.g. Ronin Pommel Shove). */
   shoveImpulse?: number;
+  /** Optional directional steel knockback impulse applied to the player on hit (resolved via CollisionSystem). */
+  knockbackImpulse?: number;
+  /** If true, clamps forward lunges/dash-cuts so the boss stops at melee spacing (>= 1.65u) instead of phasing through the player. */
+  preventPassThrough?: boolean;
   /** True for the Ronin's Sekiro-style Deflect Counter-Riposte (fixed crisp windup + heavy stagger/punish on parry). */
   isCounterRiposte?: boolean;
+  /** Phase 1 slash-line count for `'blade_flurry'` (default 5). */
+  flurryCountP1?: number;
+  /** Phase 2 slash-line count for `'blade_flurry'` (default 7). */
+  flurryCountP2?: number;
+  /** Delay in seconds between stamped razor-thin blade-flurry lines (default 0.11s). */
+  flurryInterval?: number;
+  /** Optional custom emission step interval in seconds for `'double_spiral'` / `'curving_ribbons'`. */
+  spiralStepInterval?: number;
+  /** Optional custom angular step per emission in radians for `'double_spiral'` / `'curving_ribbons'`. */
+  spiralRadPerStep?: number;
+  /** Number of staggered Lotus Ring waves for `'lotus_curtain'` (1 in P1, 3 in P2). */
+  lotusWaveCount?: number;
+  /** Delay in seconds between Lotus Ring waves (default 0.55s). */
+  lotusWaveInterval?: number;
+  /** Sinusoidal petal count modulating Lotus Ring speeds (default 5). */
+  lotusPetals?: number;
+  /** Base curve rate (rad/s) for Touhou `'lotus_curtain'` and `'curving_ribbons'`. */
+  curveRate?: number;
+  /** Number of simultaneous curving arms for `'curving_ribbons'` (4 or 6). */
+  ribbonArms?: number;
+  /** Interval in seconds between aimed 3-orb crimson/cyan bursts during `'curving_ribbons'` (default 0.85s). */
+  aimedBurstInterval?: number;
+  /** Number of concentric Delayed Bloom rings for `'bloom_cage'` (default 2). */
+  bloomRingCount?: number;
+  /** Delay in seconds between Delayed Bloom rings (default 0.34s). */
+  bloomRingInterval?: number;
+  /** Outward snap speed after the 0.45s suspended hang during `'bloom_cage'` (default 11.4). */
+  bloomBurstSpeed?: number;
   /** Phase 1 clone count for `'clone_ambush'` (default 2). */
   cloneCountP1?: number;
   /** Phase 2 clone count for `'clone_ambush'` (default 3). */
@@ -139,6 +175,12 @@ export interface BossMoveDef {
   joustPassesP1?: number;
   /** Phase 2 aerial streak pass count for `'sky_joust'` (default 3). */
   joustPassesP2?: number;
+  /** Phase 3 aerial streak pass count for `'sky_joust'` (Pale Sovereign, default 4). */
+  joustPassesP3?: number;
+  /** Staggered Noon Meteors dropped per aerial Sky-Joust pass in Phase 2 (Pale Sovereign). */
+  joustMeteorsP2?: number;
+  /** Staggered Noon Meteors dropped per aerial Sky-Joust pass in Phase 3 (Pale Sovereign). */
+  joustMeteorsP3?: number;
   zoneColorHex?: number;
 }
 
@@ -204,8 +246,24 @@ export interface BossCombatContext {
     baseAngle: number,
   ) => void;
   onShatterBlightClones?: (spawnPools: boolean) => void;
-  onPlantSunBanner?: (x: number, z: number, beamCount: number, arenaRadius: number) => void;
-  onUpdateSunBannerBeams?: (beamCount: number, arenaRadius: number) => void;
+  hasActiveBlightClones?: () => boolean;
+  onPlantSunBanner?: (
+    x: number,
+    z: number,
+    beamCount: number,
+    arenaRadius: number,
+    maxHits?: number,
+    angularSpeed?: number,
+    damage?: number,
+    colorHex?: number,
+  ) => void;
+  onUpdateSunBannerBeams?: (
+    beamCount: number,
+    arenaRadius: number,
+    angularSpeed?: number,
+    damage?: number,
+    colorHex?: number,
+  ) => void;
   onShatterSunBanner?: (dealBossPosture: boolean) => void;
   isSunBannerActive?: () => boolean;
   onSkyJoustPass?: (x: number, z: number) => void;
@@ -291,8 +349,10 @@ const BOSS_RONIN_COUNTER_RIPOSTE_MOVE: BossMoveDef = {
   lungeSpeed: 21.5,
   attackKind: 'arc',
   parryable: true,
+  preventPassThrough: true,
+  knockbackImpulse: 35.0,
   isCounterRiposte: true,
-  damage: 25,
+  damage: 28,
   hitRadius: 2.8,
 };
 
@@ -362,7 +422,7 @@ export class BossController {
   private arenaConstricted = false;
   private rngState: number;
 
-  // Boss 4 (Spire Vanguard) Sky-Joust & Phase 2 Sun-Clock Banner state (zero allocations).
+  // Boss 4 (Spire Vanguard) & Boss 5 (Pale Sovereign) Sky-Joust & Sun-Clock Banner state (zero allocations).
   private airHeight = 0;
   private skyJoustStage: 0 | 1 | 2 | 3 = 0;
   private skyJoustStageTimer = 0;
@@ -374,11 +434,25 @@ export class BossController {
   private skyJoustStartZ = 0;
   private skyJoustEndX = 0;
   private skyJoustEndZ = 0;
+  private skyJoustMeteorsToDrop = 0;
+  private skyJoustMeteorsDropped = 0;
   private sunBannerCooldown = 0;
   private pendingSunClock = false;
   private sunBannerEscalated3 = false;
   private sunClockStartX = 0;
   private sunClockStartZ = 0;
+  private hasActiveClones = false;
+
+  // Boss 3 (The Ronin) flowing swordplay & Touhou spell-card wave trackers (zero allocations).
+  private swingDir: 1 | -1 = 1;
+  private comboChainIndex = 0;
+  private isChainedTransition = false;
+  private lastMoveWasRoninFlow = false;
+  private danmakuWaveRemaining = 0;
+  private danmakuWaveAccum = 0;
+  private danmakuWaveIndex = 0;
+  private danmakuAimedAccum = 0;
+  private danmakuBaseAngle = 0;
 
   constructor(def: BossArchetypeDef, seed = 1337) {
     this.def = def;
@@ -493,6 +567,38 @@ export class BossController {
   /** Non-damaging close-range shove impulse on the active move (e.g. Ronin Pommel Shove). */
   public get activeMoveShoveImpulse(): number {
     return this.activeMove?.shoveImpulse ?? 0;
+  }
+
+  /** Optional directional steel knockback impulse on the active move (e.g. Ronin swordplay driving player back). */
+  public get activeMoveKnockbackImpulse(): number {
+    return this.activeMove?.knockbackImpulse ?? 0;
+  }
+
+  /** Alternating swing direction (+1 forehand right-to-left, -1 backhand left-to-right) for Ronin flow combos. */
+  public get currentSwingDir(): 1 | -1 {
+    return this.swingDir;
+  }
+
+  /** Zero-based index inside the active chained combo (0 = forehand, 1 = backhand, 2+ = reverse-grip draw-cut). */
+  public get currentComboChainIndex(): number {
+    return this.comboChainIndex;
+  }
+
+  /** True when winding up directly from a prior chained strike's follow-through (zero-snap blend). */
+  public get isChainedComboWindup(): boolean {
+    return this.state === 'windup' && this.isChainedTransition;
+  }
+
+  /** True when active forward lunges/dash-cuts must clamp at melee spacing (>= 1.65u) rather than passing through the player. */
+  public get shouldPreventPassThrough(): boolean {
+    if (this.state !== 'active' || !this.activeMove) return false;
+    if (this.activeMove.preventPassThrough === true) return true;
+    return (
+      this.def.id === 'ronin' &&
+      (this.activeMove.attackKind === 'arc' ||
+        this.activeMove.attackKind === 'thrust' ||
+        this.activeMove.attackKind === 'dash_slash')
+    );
   }
 
   public get isStaggered(): boolean {
@@ -681,6 +787,9 @@ export class BossController {
     this.moveHitConsumed = true;
     this.multiBeamRemaining = 0;
     this.meteorRemaining = 0;
+    this.danmakuWaveRemaining = 0;
+    this.lastMoveWasRoninFlow = false;
+    this.isChainedTransition = false;
     this.airHeight = 0;
     enemy.state = 'recover';
     enemy.stateTimer = safeDur;
@@ -788,11 +897,23 @@ export class BossController {
     this.skyJoustStartZ = 0;
     this.skyJoustEndX = 0;
     this.skyJoustEndZ = 0;
+    this.skyJoustMeteorsToDrop = 0;
+    this.skyJoustMeteorsDropped = 0;
     this.sunBannerCooldown = 0;
     this.pendingSunClock = false;
     this.sunBannerEscalated3 = false;
     this.sunClockStartX = 0;
     this.sunClockStartZ = 0;
+    this.hasActiveClones = false;
+    this.swingDir = 1;
+    this.comboChainIndex = 0;
+    this.isChainedTransition = false;
+    this.lastMoveWasRoninFlow = false;
+    this.danmakuWaveRemaining = 0;
+    this.danmakuWaveAccum = 0;
+    this.danmakuWaveIndex = 0;
+    this.danmakuAimedAccum = 0;
+    this.danmakuBaseAngle = 0;
   }
 
   /**
@@ -871,6 +992,9 @@ export class BossController {
       this.inPunishWindow = false;
       this.multiBeamRemaining = 0;
       this.meteorRemaining = 0;
+      this.danmakuWaveRemaining = 0;
+      this.lastMoveWasRoninFlow = false;
+      this.isChainedTransition = false;
       this.airHeight = 0;
 
       enemy.staggerTimer = Math.max(enemy.staggerTimer, STAGGER_DURATION);
@@ -921,8 +1045,13 @@ export class BossController {
     }
 
     const kind = this.activeMove?.attackKind;
+    const isRoninFlowKind =
+      this.def.id === 'ronin' && (kind === 'arc' || kind === 'dash_slash');
     if (this.state === 'windup') {
-      if (kind === 'pushback_pulse') {
+      if (isRoninFlowKind) {
+        out.state = 'ronin_flow';
+        out.progress = u * 0.25;
+      } else if (kind === 'pushback_pulse') {
         out.state = 'phase_shift';
         out.progress = u * 0.35;
       } else if (kind === 'backstep_dash') {
@@ -940,12 +1069,18 @@ export class BossController {
       } else if (kind === 'thrust') {
         out.state = 'thrust';
         out.progress = u * 0.30;
+      } else if (kind === 'blade_flurry') {
+        out.state = 'ronin_flow';
+        out.progress = u * 0.25;
       } else if (
         kind === 'radial_burst' ||
         kind === 'fan_volley' ||
         kind === 'spiral_barrage' ||
         kind === 'double_spiral' ||
         kind === 'sweeping_wall' ||
+        kind === 'lotus_curtain' ||
+        kind === 'curving_ribbons' ||
+        kind === 'bloom_cage' ||
         kind === 'multi_beam' ||
         kind === 'lane_web' ||
         kind === 'meteor_shower'
@@ -961,7 +1096,11 @@ export class BossController {
     }
 
     if (this.state === 'active') {
-      if (kind === 'pushback_pulse') {
+      if (isRoninFlowKind) {
+        // Sweeps smoothly across 0.25..0.70 with torso 15% phase lead so u = 0.50 is exact zenith!
+        out.state = 'ronin_flow';
+        out.progress = 0.25 + u * 0.45;
+      } else if (kind === 'pushback_pulse') {
         out.state = 'phase_shift';
         out.progress = 0.35 + u * 0.65;
       } else if (kind === 'backstep_dash') {
@@ -997,12 +1136,19 @@ export class BossController {
       } else if (kind === 'thrust') {
         out.state = 'thrust';
         out.progress = 0.30 + u * 0.38;
+      } else if (kind === 'blade_flurry') {
+        // Rapid anime/Sekiro iaido flurry cuts oscillating cleanly across the flowing slash arc.
+        out.state = 'ronin_flow';
+        out.progress = 0.25 + ((u * 5.0) % 1.0) * 0.45;
       } else if (
         kind === 'radial_burst' ||
         kind === 'fan_volley' ||
         kind === 'spiral_barrage' ||
         kind === 'double_spiral' ||
         kind === 'sweeping_wall' ||
+        kind === 'lotus_curtain' ||
+        kind === 'curving_ribbons' ||
+        kind === 'bloom_cage' ||
         kind === 'multi_beam' ||
         kind === 'lane_web' ||
         kind === 'meteor_shower'
@@ -1018,8 +1164,17 @@ export class BossController {
     }
 
     if (this.state === 'recovery') {
-      out.state = this.inPunishWindow ? 'punish_recover' : 'idle';
-      out.progress = u;
+      if (this.inPunishWindow) {
+        out.state = 'punish_recover';
+        out.progress = u;
+      } else if (this.lastMoveWasRoninFlow) {
+        // Smooth follow-through deceleration (0.70..1.00) back into composed guard instead of snapping!
+        out.state = 'ronin_flow';
+        out.progress = 0.70 + u * 0.30;
+      } else {
+        out.state = 'idle';
+        out.progress = u;
+      }
       return;
     }
 
@@ -1069,6 +1224,7 @@ export class BossController {
     if (this.sunBannerCooldown > 0) {
       this.sunBannerCooldown = Math.max(0, this.sunBannerCooldown - dt);
     }
+    this.hasActiveClones = ctx.hasActiveBlightClones?.() === true;
 
     // Boss 4 (Spire Vanguard) Phase 2 Sun-Banner escalation: 2 opposing beams -> 3 beams below 25% HP.
     if (
@@ -1080,7 +1236,7 @@ export class BossController {
       enemy.hp / enemy.maxHp <= 0.25
     ) {
       this.sunBannerEscalated3 = true;
-      ctx.onUpdateSunBannerBeams?.(3, this.arenaRadius);
+      ctx.onUpdateSunBannerBeams?.(3, this.arenaRadius, 0.42, 20, 0xffd45c);
     }
 
     // Guard against non-finite positions or timers so the boss state machine can never lock or poison NaN.
@@ -1244,14 +1400,16 @@ export class BossController {
           this.pendingFlaskPunish = false;
           break;
         }
-        // Boss 4 (Spire Vanguard): immediately plant Sun-Clock Banner at Phase 2 start (and periodically after 14s cooldown).
+        // Boss 4 (Spire Vanguard) & Boss 5 (Pale Sovereign): plant Sun-Clock / Crown-Banner at Phase 2+ start (and periodically after cooldown).
         if (
-          this.def.id === 'spire_vanguard' &&
+          (this.def.id === 'spire_vanguard' || this.def.id === 'pale_sovereign') &&
           this.phaseIndex >= 1 &&
           !ctx.isSunBannerActive?.() &&
           (this.pendingSunClock || this.sunBannerCooldown <= 0)
         ) {
-          const sunClockMove = this.findMoveById('sv_sun_clock');
+          const sunClockMove = this.findMoveById(
+            this.def.id === 'pale_sovereign' ? 'ps_sun_clock' : 'sv_sun_clock',
+          );
           if (sunClockMove) {
             this.pendingSunClock = false;
             this.startMoveWindup(sunClockMove, enemy, nx, nz, rateMult, ctx, false);
@@ -1386,8 +1544,16 @@ export class BossController {
             this.tickSpiralBarrage(dt, move, enemy, ctx);
           } else if (move.attackKind === 'double_spiral') {
             this.tickDoubleSpiral(dt, move, enemy, ctx);
+          } else if (move.attackKind === 'lotus_curtain') {
+            this.tickLotusCurtain(dt, move, enemy, ctx);
+          } else if (move.attackKind === 'curving_ribbons') {
+            this.tickCurvingRibbons(dt, move, enemy, ctx);
+          } else if (move.attackKind === 'bloom_cage') {
+            this.tickBloomCage(dt, move, enemy, ctx);
           } else if (move.attackKind === 'multi_beam') {
             this.tickMultiBeam(dt, move, enemy, ctx);
+          } else if (move.attackKind === 'blade_flurry') {
+            this.tickBladeFlurry(dt, move, enemy, ctx);
           } else if (move.attackKind === 'meteor_shower') {
             this.tickMeteorShower(dt, move, enemy, ctx);
           }
@@ -1464,6 +1630,7 @@ export class BossController {
           this.moveHitConsumed = true;
           this.multiBeamRemaining = 0;
           this.meteorRemaining = 0;
+          this.danmakuWaveRemaining = 0;
           enemy.state = 'recover';
           enemy.stateTimer = rec;
           enemy.attackHitRadius = 0;
@@ -1522,6 +1689,9 @@ export class BossController {
     this.inPunishWindow = false;
     this.multiBeamRemaining = 0;
     this.meteorRemaining = 0;
+    this.danmakuWaveRemaining = 0;
+    this.lastMoveWasRoninFlow = false;
+    this.isChainedTransition = false;
     this.posture = 0;
     this.kitingTimer = 0;
     this.closeRangeTimer = 0;
@@ -1530,12 +1700,24 @@ export class BossController {
     this.pendingFlaskPunish = false;
     this.airHeight = 0;
 
-    // Clear active clones on Blind Gardener phase shift; queue immediate Sun-Clock Banner on Spire Vanguard Phase 2!
+    // Clear active clones on Blind Gardener phase shift; queue / upgrade Sun-Clock Banner on Spire Vanguard & Pale Sovereign!
     ctx.onShatterBlightClones?.(false);
     if (this.def.id === 'spire_vanguard' && newPhaseIndex >= 1) {
       this.pendingSunClock = true;
       this.sunBannerCooldown = 0;
       this.sunBannerEscalated3 = false;
+    } else if (this.def.id === 'pale_sovereign' && newPhaseIndex === 1) {
+      // Phase 2 (Breaking the Seal): plant Crown-Banner with 3 rotating golden Sun-Clock beams.
+      this.pendingSunClock = true;
+      this.sunBannerCooldown = 0;
+    } else if (this.def.id === 'pale_sovereign' && newPhaseIndex >= 2) {
+      // Phase 3 (Noon Unbound): immediately overcharge existing Crown-Banner to 4 beams, or queue planting it!
+      if (ctx.isSunBannerActive?.()) {
+        ctx.onUpdateSunBannerBeams?.(4, this.arenaRadius, 0.60, 24, 0xfff0b0);
+      } else {
+        this.pendingSunClock = true;
+        this.sunBannerCooldown = 0;
+      }
     }
 
     enemy.state = 'phase_transition';
@@ -1560,7 +1742,7 @@ export class BossController {
         this.arenaZ,
         safeRadius,
         this.arenaRadius,
-        14,
+        15,
         0xffe494,
       );
     }
@@ -1588,11 +1770,32 @@ export class BossController {
     this.inPunishWindow = false;
     this.multiBeamRemaining = 0;
     this.meteorRemaining = 0;
+    this.danmakuWaveRemaining = 0;
     this.state = 'windup';
     this.stateDuration = windup;
     this.stateTimer = windup;
     this.aimDirX = nx;
     this.aimDirZ = nz;
+
+    // Track Ronin continuous chained swordplay direction & zero-snap transition continuity.
+    const isMeleeSwing =
+      move.attackKind === 'arc' || move.attackKind === 'dash_slash' || move.attackKind === 'thrust';
+    if (this.def.id === 'ronin' && isMeleeSwing) {
+      if (isChained && this.lastMoveWasRoninFlow) {
+        this.swingDir = this.swingDir === 1 ? -1 : 1;
+        this.comboChainIndex += 1;
+        this.isChainedTransition = true;
+      } else {
+        this.swingDir = 1;
+        this.comboChainIndex = 0;
+        this.isChainedTransition = false;
+      }
+    } else {
+      this.swingDir = 1;
+      this.comboChainIndex = 0;
+      this.isChainedTransition = false;
+      this.lastMoveWasRoninFlow = false;
+    }
 
     // Track consecutive neutral close-range melee exchanges for spacing pushbacks / dash variety.
     if (!isChained) {
@@ -1635,7 +1838,7 @@ export class BossController {
         move.brambleRadius ?? 2.8,
         windup,
         0.35,
-        move.damage ?? 22,
+        move.damage ?? 24,
         move.zoneColorHex ?? 0xffd268,
       );
     }
@@ -1654,6 +1857,26 @@ export class BossController {
       const count = Math.max(1, move.beamCount ?? 4);
       const interval = Math.max(0.12, move.beamInterval ?? 0.26);
       activeDur = Math.max(move.active, (count - 1) * interval + 0.14);
+    } else if (move.attackKind === 'blade_flurry') {
+      const count = Math.max(
+        1,
+        this.phaseIndex >= 1
+          ? (move.flurryCountP2 ?? move.beamCount ?? 7)
+          : (move.flurryCountP1 ?? move.beamCount ?? 5),
+      );
+      const interval = Math.max(0.08, move.flurryInterval ?? move.beamInterval ?? 0.11);
+      activeDur = Math.max(move.active, (count - 1) * interval + 0.14);
+    } else if (move.attackKind === 'double_spiral' || move.attackKind === 'curving_ribbons') {
+      // Preserve full authored spiral / curving ribbon barrage duration (e.g. 2.6s Dawn Ribbon Vortex).
+      activeDur = Math.max(0.6, move.active);
+    } else if (move.attackKind === 'lotus_curtain') {
+      const waves = Math.max(1, move.lotusWaveCount ?? 1);
+      const interval = Math.max(0.18, move.lotusWaveInterval ?? 0.55);
+      activeDur = Math.max(move.active, (waves - 1) * interval + 0.18);
+    } else if (move.attackKind === 'bloom_cage') {
+      const rings = Math.max(1, move.bloomRingCount ?? 2);
+      const interval = Math.max(0.16, move.bloomRingInterval ?? 0.34);
+      activeDur = Math.max(move.active, (rings - 1) * interval + 0.16);
     } else if (move.attackKind === 'meteor_shower') {
       const count = Math.max(1, move.meteorCount ?? 10);
       const interval = Math.max(0.08, move.meteorInterval ?? 0.14);
@@ -1684,7 +1907,7 @@ export class BossController {
     this.aimDirZ = moveZ;
 
     const aimAngle = Math.atan2(nz, nx);
-    const dmg = move.damage ?? enemy.damageOverride ?? 20;
+    const dmg = move.damage ?? enemy.damageOverride ?? 22;
 
     if (move.attackKind === 'clone_ambush') {
       enemy.vx = 0;
@@ -1716,15 +1939,21 @@ export class BossController {
       enemy.vy = 0;
       enemy.kbx = 0;
       enemy.kby = 0;
-      this.stateDuration = 10.0;
-      this.stateTimer = 10.0;
+      this.stateDuration = 12.0;
+      this.stateTimer = 12.0;
       this.skyJoustStage = 0;
       this.skyJoustStageDur = SKY_JOUST_ASCENT_TIME;
       this.skyJoustStageTimer = SKY_JOUST_ASCENT_TIME;
       this.skyJoustPassesLeft =
-        this.phaseIndex >= 1 ? (move.joustPassesP2 ?? 3) : (move.joustPassesP1 ?? 2);
+        this.phaseIndex >= 2
+          ? (move.joustPassesP3 ?? move.joustPassesP2 ?? 4)
+          : this.phaseIndex >= 1
+            ? (move.joustPassesP2 ?? 3)
+            : (move.joustPassesP1 ?? 2);
       this.skyJoustPassIndex = 0;
       this.skyJoustPassAngle = aimAngle + (this.nextRand() - 0.5) * 0.6;
+      this.skyJoustMeteorsToDrop = 0;
+      this.skyJoustMeteorsDropped = 0;
       this.airHeight = 0;
       ctx.onSkyJoustPass?.(enemy.x, enemy.y);
       return;
@@ -1740,11 +1969,39 @@ export class BossController {
       this.airHeight = 0;
       if (!this.moveFired) {
         this.moveFired = true;
-        const hpRatio = enemy.maxHp > 0 ? enemy.hp / enemy.maxHp : 1;
-        const beamCount = hpRatio <= 0.25 ? 3 : 2;
-        this.sunBannerEscalated3 = beamCount >= 3;
-        ctx.onPlantSunBanner?.(this.arenaX, this.arenaZ, beamCount, this.arenaRadius);
-        ctx.hazardPool.spawnShockwaveRing(this.arenaX, this.arenaZ, 9.0, 14.0, 0.75, 0, 0xffd45c);
+        if (this.def.id === 'pale_sovereign') {
+          const isP3 = this.phaseIndex >= 2;
+          const beamCount = isP3 ? 4 : 3;
+          const angSpeed = isP3 ? 0.60 : 0.54;
+          const beamDmg = isP3 ? 24 : 22;
+          const beamColor = isP3 ? 0xfff0b0 : 0xffe494;
+          ctx.onPlantSunBanner?.(
+            this.arenaX,
+            this.arenaZ,
+            beamCount,
+            this.arenaRadius,
+            5,
+            angSpeed,
+            beamDmg,
+            beamColor,
+          );
+          ctx.hazardPool.spawnShockwaveRing(this.arenaX, this.arenaZ, 10.5, 14.5, 0.80, 0, beamColor);
+        } else {
+          const hpRatio = enemy.maxHp > 0 ? enemy.hp / enemy.maxHp : 1;
+          const beamCount = hpRatio <= 0.25 ? 3 : 2;
+          this.sunBannerEscalated3 = beamCount >= 3;
+          ctx.onPlantSunBanner?.(
+            this.arenaX,
+            this.arenaZ,
+            beamCount,
+            this.arenaRadius,
+            4,
+            0.42,
+            20,
+            0xffd45c,
+          );
+          ctx.hazardPool.spawnShockwaveRing(this.arenaX, this.arenaZ, 9.0, 14.0, 0.75, 0, 0xffd45c);
+        }
       }
       return;
     }
@@ -1804,9 +2061,14 @@ export class BossController {
     }
 
     if (move.attackKind === 'arc' || move.attackKind === 'thrust' || move.attackKind === 'dash_slash') {
-      this.activeMoveHitRadius =
+      const baseHitR =
         move.hitRadius ??
         (move.attackKind === 'arc' ? 2.5 : move.attackKind === 'dash_slash' ? 2.3 : 1.85);
+      // Boss 3 (The Ronin) Phase 2: scale melee strike reach by 1.45x alongside his extended 1.48x odachi!
+      const roninP2ReachMult = this.def.id === 'ronin' && this.phaseIndex >= 1 ? 1.45 : 1.0;
+      this.activeMoveHitRadius = baseHitR * roninP2ReachMult;
+      this.lastMoveWasRoninFlow =
+        this.def.id === 'ronin' && (move.attackKind === 'arc' || move.attackKind === 'dash_slash');
       enemy.vx = moveX * move.lungeSpeed;
       enemy.vy = moveZ * move.lungeSpeed;
 
@@ -1942,11 +2204,51 @@ export class BossController {
     } else if (move.attackKind === 'double_spiral') {
       this.spiralAngle = aimAngle;
       this.spiralAngleCCW = aimAngle + Math.PI * 0.5;
-      this.spiralAccum = DOUBLE_SPIRAL_STEP_INTERVAL;
+      this.spiralAccum = Math.max(0.06, move.spiralStepInterval ?? DOUBLE_SPIRAL_STEP_INTERVAL);
       this.spiralStepCount = 0;
+    } else if (move.attackKind === 'lotus_curtain') {
+      const waves = Math.max(1, move.lotusWaveCount ?? 1);
+      const interval = Math.max(0.18, move.lotusWaveInterval ?? 0.55);
+      this.danmakuWaveRemaining = waves;
+      this.danmakuWaveIndex = 0;
+      this.danmakuWaveAccum = interval;
+      this.danmakuBaseAngle = aimAngle;
+      enemy.vx = 0;
+      enemy.vy = 0;
+    } else if (move.attackKind === 'curving_ribbons') {
+      const stepInt = Math.max(0.08, move.spiralStepInterval ?? 0.16);
+      this.spiralAngle = aimAngle;
+      this.spiralAccum = stepInt;
+      this.spiralStepCount = 0;
+      this.danmakuAimedAccum = Math.max(0.25, (move.aimedBurstInterval ?? 0.85) * 0.55);
+      enemy.vx = 0;
+      enemy.vy = 0;
+    } else if (move.attackKind === 'bloom_cage') {
+      const rings = Math.max(1, move.bloomRingCount ?? 2);
+      const interval = Math.max(0.16, move.bloomRingInterval ?? 0.34);
+      this.danmakuWaveRemaining = rings;
+      this.danmakuWaveIndex = 0;
+      this.danmakuWaveAccum = interval;
+      this.danmakuBaseAngle = aimAngle;
+      enemy.vx = 0;
+      enemy.vy = 0;
     } else if (move.attackKind === 'multi_beam') {
       const count = Math.max(1, move.beamCount ?? 4);
       const interval = Math.max(0.12, move.beamInterval ?? 0.26);
+      this.multiBeamRemaining = count;
+      this.multiBeamStamped = 0;
+      this.multiBeamAccum = interval;
+      this.multiBeamBaseAngle = aimAngle;
+      enemy.vx = 0;
+      enemy.vy = 0;
+    } else if (move.attackKind === 'blade_flurry') {
+      const count = Math.max(
+        1,
+        this.phaseIndex >= 1
+          ? (move.flurryCountP2 ?? move.beamCount ?? 7)
+          : (move.flurryCountP1 ?? move.beamCount ?? 5),
+      );
+      const interval = Math.max(0.08, move.flurryInterval ?? move.beamInterval ?? 0.11);
       this.multiBeamRemaining = count;
       this.multiBeamStamped = 0;
       this.multiBeamAccum = interval;
@@ -2007,7 +2309,7 @@ export class BossController {
   ): void {
     this.spiralAccum += dt;
     const parryEvery = move.parryEveryN ?? 5;
-    const dmg = move.damage ?? 12;
+    const dmg = move.damage ?? 13;
     const speed = move.bulletSpeed ?? 8.0;
     while (this.spiralAccum >= SPIRAL_STEP_INTERVAL) {
       this.spiralAccum -= SPIRAL_STEP_INTERVAL;
@@ -2035,10 +2337,12 @@ export class BossController {
   ): void {
     this.spiralAccum += dt;
     const parryEvery = move.parryEveryN ?? 4;
-    const dmg = move.damage ?? 13;
+    const dmg = move.damage ?? 14;
     const speed = move.bulletSpeed ?? 7.8;
-    while (this.spiralAccum >= DOUBLE_SPIRAL_STEP_INTERVAL) {
-      this.spiralAccum -= DOUBLE_SPIRAL_STEP_INTERVAL;
+    const stepInterval = Math.max(0.06, move.spiralStepInterval ?? DOUBLE_SPIRAL_STEP_INTERVAL);
+    const radStep = move.spiralRadPerStep ?? DOUBLE_SPIRAL_RAD_PER_STEP;
+    while (this.spiralAccum >= stepInterval) {
+      this.spiralAccum -= stepInterval;
       const isParryable = parryEvery > 0 && this.spiralStepCount % parryEvery === 0;
       ctx.hazardPool.spawnDoubleSpiralStep(
         enemy.x,
@@ -2051,9 +2355,162 @@ export class BossController {
         enemy.id,
         move.postureOnDeflect ?? this.deflectPostureDamage,
       );
-      this.spiralAngle += DOUBLE_SPIRAL_RAD_PER_STEP;
-      this.spiralAngleCCW -= DOUBLE_SPIRAL_RAD_PER_STEP;
+      this.spiralAngle += radStep;
+      this.spiralAngleCCW -= radStep;
       this.spiralStepCount += 1;
+    }
+  }
+
+  /**
+   * Touhou Spell — Lotus Curtain (zero allocations):
+   * Emits `1` lighter 14-orb slow flower ring in Phase 1, or `3` staggered counter-rotating
+   * 20-orb Lotus Rings (`0.55s` apart, alternating CW/CCW curve) in Phase 2.
+   */
+  private tickLotusCurtain(
+    dt: number,
+    move: BossMoveDef,
+    enemy: Enemy,
+    ctx: BossCombatContext,
+  ): void {
+    if (this.danmakuWaveRemaining <= 0) return;
+    const interval = Math.max(0.18, move.lotusWaveInterval ?? 0.55);
+    const count = move.bulletCount ?? (this.phaseIndex >= 1 ? 20 : 14);
+    const baseSpeed = move.bulletSpeed ?? (this.phaseIndex >= 1 ? 7.4 : 6.2);
+    const baseCurve = move.curveRate ?? (this.phaseIndex >= 1 ? 0.42 : 0.34);
+    const parryEvery = move.parryEveryN ?? (this.phaseIndex >= 1 ? 5 : 7);
+    const petals = move.lotusPetals ?? 5;
+    const dmg = move.damage ?? 18;
+    const posture = move.postureOnDeflect ?? this.deflectPostureDamage;
+
+    this.danmakuWaveAccum += dt;
+    while (this.danmakuWaveAccum >= interval && this.danmakuWaveRemaining > 0) {
+      this.danmakuWaveAccum -= interval;
+      const wIdx = this.danmakuWaveIndex;
+      this.danmakuWaveIndex += 1;
+      this.danmakuWaveRemaining -= 1;
+
+      const sign = wIdx % 2 === 0 ? 1 : -1;
+      const phaseOffset = this.danmakuBaseAngle + wIdx * 0.31;
+      ctx.hazardPool.spawnLotusRing(
+        enemy.x,
+        enemy.y,
+        count,
+        baseSpeed,
+        phaseOffset,
+        baseCurve * sign,
+        parryEvery,
+        dmg,
+        enemy.id,
+        posture,
+        petals,
+      );
+    }
+  }
+
+  /**
+   * Touhou Spell — Dawn Ribbon Vortex (zero allocations):
+   * Sustained 6-arm curving Touhou spiral alternating bend direction while firing a slow
+   * aimed 3-orb crimson/cyan burst at the player every `0.85s`.
+   */
+  private tickCurvingRibbons(
+    dt: number,
+    move: BossMoveDef,
+    enemy: Enemy,
+    ctx: BossCombatContext,
+  ): void {
+    const stepInterval = Math.max(0.08, move.spiralStepInterval ?? 0.16);
+    const radStep = move.spiralRadPerStep ?? 0.24;
+    const arms = move.ribbonArms ?? 6;
+    const speed = move.bulletSpeed ?? 8.6;
+    const baseCurve = move.curveRate ?? 0.52;
+    const dmg = move.damage ?? 17;
+    const posture = move.postureOnDeflect ?? this.deflectPostureDamage;
+
+    this.spiralAccum += dt;
+    while (this.spiralAccum >= stepInterval) {
+      this.spiralAccum -= stepInterval;
+      // Flip ribbon curve direction every 4 steps (~0.64s) to weave overlapping Touhou braids!
+      const bendSign = ((this.spiralStepCount >> 2) & 1) === 0 ? 1 : -1;
+      const parryArm = this.spiralStepCount % 3 === 0 ? this.spiralStepCount % arms : -1;
+      ctx.hazardPool.spawnCurvingStream(
+        enemy.x,
+        enemy.y,
+        this.spiralAngle,
+        arms,
+        speed,
+        baseCurve * bendSign,
+        parryArm,
+        dmg,
+        enemy.id,
+        posture,
+      );
+      this.spiralAngle += radStep * bendSign;
+      this.spiralStepCount += 1;
+    }
+
+    // Periodic slow aimed 3-orb crimson/cyan burst directly at the player every 0.85s.
+    const aimedInterval = Math.max(0.45, move.aimedBurstInterval ?? 0.85);
+    this.danmakuAimedAccum += dt;
+    if (this.danmakuAimedAccum >= aimedInterval) {
+      this.danmakuAimedAccum -= aimedInterval;
+      const aimAng = Math.atan2(ctx.playerZ - enemy.y, ctx.playerX - enemy.x);
+      ctx.hazardPool.spawnFanVolley(
+        enemy.x,
+        enemy.y,
+        aimAng,
+        0.52,
+        3,
+        7.0,
+        'center',
+        dmg,
+        enemy.id,
+        posture,
+      );
+    }
+  }
+
+  /**
+   * Touhou Spell — Frozen Amber Bloom (zero allocations):
+   * Releases `2` concentric `18`-orb Delayed Bloom rings that decelerate to a near-halt `~3.5`u
+   * out, hang suspended for `0.45s`, and snap outward along opposing shifted angles.
+   */
+  private tickBloomCage(
+    dt: number,
+    move: BossMoveDef,
+    enemy: Enemy,
+    ctx: BossCombatContext,
+  ): void {
+    if (this.danmakuWaveRemaining <= 0) return;
+    const interval = Math.max(0.16, move.bloomRingInterval ?? 0.34);
+    const count = move.bulletCount ?? 18;
+    const initSpeed = move.bulletSpeed ?? 10.8;
+    const burstSpeed = move.bloomBurstSpeed ?? 11.4;
+    const parryEvery = move.parryEveryN ?? 6;
+    const dmg = move.damage ?? 18;
+    const posture = move.postureOnDeflect ?? this.deflectPostureDamage;
+
+    this.danmakuWaveAccum += dt;
+    while (this.danmakuWaveAccum >= interval && this.danmakuWaveRemaining > 0) {
+      this.danmakuWaveAccum -= interval;
+      const rIdx = this.danmakuWaveIndex;
+      this.danmakuWaveIndex += 1;
+      this.danmakuWaveRemaining -= 1;
+
+      const shiftSign = rIdx % 2 === 0 ? 1 : -1;
+      const startAngle = this.danmakuBaseAngle + rIdx * (Math.PI / count);
+      ctx.hazardPool.spawnDelayedBloom(
+        enemy.x,
+        enemy.y,
+        count,
+        initSpeed,
+        burstSpeed,
+        startAngle,
+        parryEvery,
+        dmg,
+        enemy.id,
+        posture,
+        0.30 * shiftSign,
+      );
     }
   }
 
@@ -2073,7 +2530,7 @@ export class BossController {
     const telegraph = move.beamTelegraphTime ?? 1.58;
     const width = move.beamWidth ?? 1.75;
     const length = move.beamLength ?? 18.0;
-    const dmg = move.damage ?? enemy.damageOverride ?? 20;
+    const dmg = move.damage ?? enemy.damageOverride ?? 22;
     const colorHex = move.zoneColorHex ?? this.def.weaponColor;
 
     this.multiBeamAccum += dt;
@@ -2139,6 +2596,115 @@ export class BossController {
   }
 
   /**
+   * Boss 3 (The Ronin) razor-thin fast iaido Blade Flurry: rapidly stamps `5` (`8–10` in Phase 2)
+   * overlapping angled slash-lines across the player's position and flanking escape vectors at
+   * `0.11s` intervals. In Phase 2, cuts scale longer (`24.5`u), wider-spanning, and burn with
+   * slightly wider glowing `#ff8a6b` cores while remaining razor-sharp (zero allocs).
+   */
+  private tickBladeFlurry(
+    dt: number,
+    move: BossMoveDef,
+    enemy: Enemy,
+    ctx: BossCombatContext,
+  ): void {
+    if (this.multiBeamRemaining <= 0) return;
+    const isRoninP2 = this.def.id === 'ronin' && this.phaseIndex >= 1;
+    const interval = Math.max(0.08, move.flurryInterval ?? move.beamInterval ?? 0.11);
+    const telegraph = move.beamTelegraphTime ?? 0.92;
+    const width = isRoninP2 ? Math.max(move.beamWidth ?? 0.38, 0.48) : (move.beamWidth ?? 0.38);
+    const length = isRoninP2 ? Math.max(move.beamLength ?? 18.0, 24.5) : (move.beamLength ?? 18.0);
+    const dmg = move.damage ?? enemy.damageOverride ?? 20;
+    const colorHex = isRoninP2 ? 0xff8a6b : (move.zoneColorHex ?? 0xff7b5c);
+
+    this.multiBeamAccum += dt;
+    while (this.multiBeamAccum >= interval && this.multiBeamRemaining > 0) {
+      this.multiBeamAccum -= interval;
+      const idx = this.multiBeamStamped;
+      this.multiBeamStamped += 1;
+      this.multiBeamRemaining -= 1;
+
+      const toPx = ctx.playerX - enemy.x;
+      const toPz = ctx.playerZ - enemy.y;
+      const toPLen = Math.hypot(toPx, toPz);
+      const liveAngle = toPLen > 0.001 ? Math.atan2(toPz, toPx) : this.multiBeamBaseAngle;
+
+      // Criss-crossing anime/Sekiro slash angles fanning wide across the wheatfield (supports up to 10 distinct cuts).
+      const modIdx = idx % 10;
+      const angleOffset =
+        modIdx === 0
+          ? 0.08
+          : modIdx === 1
+            ? 0.80
+            : modIdx === 2
+              ? -0.80
+              : modIdx === 3
+                ? 1.44
+                : modIdx === 4
+                  ? -1.44
+                  : modIdx === 5
+                    ? 0.44
+                    : modIdx === 6
+                      ? -0.44
+                      : modIdx === 7
+                        ? 1.12
+                        : modIdx === 8
+                          ? -1.12
+                          : 1.56;
+      const slashAng = liveAngle + angleOffset;
+      const dirX = Math.cos(slashAng);
+      const dirZ = Math.sin(slashAng);
+
+      const flankScale = isRoninP2 ? 1.42 : 1.0;
+      let centerX = ctx.playerX;
+      let centerZ = ctx.playerZ;
+      if (idx === 0) {
+        // First cut slices straight through player's live spot.
+        centerX = ctx.playerX;
+        centerZ = ctx.playerZ;
+      } else if (idx % 2 === 1) {
+        // Odd cuts lead the player's movement vector + wide lateral flank offset.
+        const side = idx % 4 === 1 ? 1 : -1;
+        const perpX = -Math.sin(liveAngle);
+        const perpZ = Math.cos(liveAngle);
+        const spread = (1.85 + Math.floor(idx / 4) * 1.1) * flankScale;
+        centerX = ctx.playerX + this.playerVelX * 0.24 + perpX * side * spread;
+        centerZ = ctx.playerZ + this.playerVelZ * 0.24 + perpZ * side * spread;
+      } else {
+        // Even cuts cross the opposite escape flank and fan across the clearing.
+        const side = idx % 4 === 2 ? -1 : 1;
+        const perpX = -Math.sin(liveAngle);
+        const perpZ = Math.cos(liveAngle);
+        const spread = (2.25 + Math.floor(idx / 4) * 1.15) * flankScale;
+        centerX = ctx.playerX + perpX * side * spread;
+        centerZ = ctx.playerZ + perpZ * side * spread;
+      }
+
+      const offX = centerX - this.arenaX;
+      const offZ = centerZ - this.arenaZ;
+      const offD = Math.hypot(offX, offZ);
+      const maxOff = Math.max(4.5, this.arenaRadius * (isRoninP2 ? 0.80 : 0.72));
+      if (offD > maxOff && offD > 0.0001) {
+        const s = maxOff / offD;
+        centerX = this.arenaX + offX * s;
+        centerZ = this.arenaZ + offZ * s;
+      }
+
+      const rotY = Math.atan2(dirX, -dirZ);
+      ctx.hazardPool.spawnBladeFlurryLine(
+        centerX,
+        centerZ,
+        rotY,
+        width,
+        length,
+        telegraph,
+        0.16,
+        dmg,
+        colorHex,
+      );
+    }
+  }
+
+  /**
    * Rapidly stack `meteorCount` (10 to 16) overlapping/staggered meteor telegraphs at
    * `meteorInterval` (`0.14s`) apart—alternating between leading the player's movement
    * vector and blanketing the sanctum in a golden-angle spiral so rings pile up and
@@ -2155,7 +2721,7 @@ export class BossController {
     const interval = Math.max(0.08, move.meteorInterval ?? 0.14);
     const radius = move.meteorRadius ?? 2.15;
     const telegraph = move.meteorTelegraphTime ?? 1.20;
-    const dmg = move.damage ?? enemy.damageOverride ?? 21;
+    const dmg = move.damage ?? enemy.damageOverride ?? 23;
     const colorHex = move.zoneColorHex ?? 0xffcf66;
     const safeArenaR = this.arenaConstricted
       ? Math.max(5.5, this.arenaRadius - 3.8)
@@ -2249,6 +2815,33 @@ export class BossController {
       enemy.vy = (dz / dLen) * 0.12;
       // Swoop down to y = 5.0 at pass midpoint and climb back to y = 12.5 at exit.
       this.airHeight = 12.5 - Math.sin(u * Math.PI) * 7.5;
+
+      // Pale Sovereign Sky-Joust upgrade: drop 2 (P2) / 3 (P3) staggered Noon Meteors along each flight path!
+      if (this.skyJoustMeteorsToDrop > 0 && this.skyJoustMeteorsDropped < this.skyJoustMeteorsToDrop) {
+        const safeArenaR = this.arenaConstricted
+          ? Math.max(5.5, this.arenaRadius - 3.8)
+          : Math.max(6.5, this.arenaRadius - 1.6);
+        const meteorRad = move.meteorRadius ?? 2.0;
+        const baseTele = move.meteorTelegraphTime ?? 1.18;
+        const meteorDmg = Math.round((move.damage ?? enemy.damageOverride ?? 26) * 0.92);
+        while (this.skyJoustMeteorsDropped < this.skyJoustMeteorsToDrop) {
+          const k = this.skyJoustMeteorsDropped;
+          const thresh = (k + 0.5) / this.skyJoustMeteorsToDrop;
+          if (u < thresh) break;
+          this.skyJoustMeteorsDropped += 1;
+          let mx = enemy.x;
+          let mz = enemy.y;
+          const ox = mx - this.arenaX;
+          const oz = mz - this.arenaZ;
+          const od = Math.hypot(ox, oz);
+          if (od > safeArenaR && od > 0.0001) {
+            const s = safeArenaR / od;
+            mx = this.arenaX + ox * s;
+            mz = this.arenaZ + oz * s;
+          }
+          ctx.hazardPool.spawnMeteor(mx, mz, meteorRad, baseTele + k * 0.14, 0xffcf66, meteorDmg);
+        }
+      }
 
       if (this.skyJoustStageTimer <= 0) {
         this.skyJoustPassesLeft -= 1;
@@ -2363,7 +2956,7 @@ export class BossController {
       enemy.vx = 0;
       enemy.vy = 0;
       enemy.attackHitRadius = 0;
-      const dmg = move.damage ?? enemy.damageOverride ?? 22;
+      const dmg = move.damage ?? enemy.damageOverride ?? 24;
       ctx.hazardPool.spawnShockwaveRing(
         enemy.x,
         enemy.y,
@@ -2382,6 +2975,13 @@ export class BossController {
     this.skyJoustStage = 1;
     this.skyJoustStageDur = SKY_JOUST_PASS_TIME;
     this.skyJoustStageTimer = SKY_JOUST_PASS_TIME;
+    this.skyJoustMeteorsDropped = 0;
+    if (this.def.id === 'pale_sovereign' || move.joustMeteorsP2 !== undefined || move.joustMeteorsP3 !== undefined) {
+      this.skyJoustMeteorsToDrop =
+        this.phaseIndex >= 2 ? (move.joustMeteorsP3 ?? 3) : (move.joustMeteorsP2 ?? 2);
+    } else {
+      this.skyJoustMeteorsToDrop = 0;
+    }
 
     const passIdx = this.skyJoustPassIndex;
     this.skyJoustPassIndex += 1;
@@ -2412,7 +3012,7 @@ export class BossController {
     enemy.y = this.skyJoustStartZ;
 
     const rotY = Math.atan2(dirX, -dirZ);
-    const dmg = move.damage ?? enemy.damageOverride ?? 22;
+    const dmg = move.damage ?? enemy.damageOverride ?? 24;
     ctx.hazardPool.spawnGroundLine(
       passCX,
       passCZ,
@@ -2440,6 +3040,7 @@ export class BossController {
       if (b.maxRange !== undefined && dist > b.maxRange) continue;
       const target = this.findMoveById(b.moveId);
       if (!target || !this.isBulletHellAllowed(target, allowBulletHell)) continue;
+      if (target.attackKind === 'clone_ambush' && this.hasActiveClones) continue;
       totalWeight += b.weight;
     }
     if (totalWeight <= 0) return null;
@@ -2451,6 +3052,7 @@ export class BossController {
       if (b.maxRange !== undefined && dist > b.maxRange) continue;
       const target = this.findMoveById(b.moveId);
       if (!target || !this.isBulletHellAllowed(target, allowBulletHell)) continue;
+      if (target.attackKind === 'clone_ambush' && this.hasActiveClones) continue;
       roll -= b.weight;
       if (roll <= 0) return target;
     }
@@ -2488,7 +3090,11 @@ export class BossController {
       m.attackKind === 'sweeping_wall' ||
       m.attackKind === 'spiral_barrage' ||
       m.attackKind === 'double_spiral' ||
+      m.attackKind === 'lotus_curtain' ||
+      m.attackKind === 'curving_ribbons' ||
+      m.attackKind === 'bloom_cage' ||
       m.attackKind === 'multi_beam' ||
+      m.attackKind === 'blade_flurry' ||
       m.attackKind === 'lane_web' ||
       m.attackKind === 'meteor_shower' ||
       m.attackKind === 'bramble'
@@ -2573,6 +3179,8 @@ export class BossController {
       m.attackKind !== 'spiral_barrage' &&
       m.attackKind !== 'double_spiral' &&
       m.attackKind !== 'sweeping_wall' &&
+      m.attackKind !== 'curving_ribbons' &&
+      m.attackKind !== 'bloom_cage' &&
       m.attackKind !== 'lane_web' &&
       m.attackKind !== 'meteor_shower'
     );
@@ -2604,6 +3212,7 @@ export class BossController {
     if (m.maxPhase !== undefined && this.phaseIndex > m.maxPhase) return false;
     if (dist < m.minRange || dist > m.maxRange) return false;
     if (!this.isBulletHellAllowed(m, allowBulletHell)) return false;
+    if (m.attackKind === 'clone_ambush' && this.hasActiveClones) return false;
     return m.weight > 0;
   }
 

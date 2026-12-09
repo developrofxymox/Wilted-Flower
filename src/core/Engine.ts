@@ -1026,10 +1026,14 @@ export class Engine {
     this.parryFlashTimer = PARRY_FLASH_DURATION;
   }
 
-  /** Melee-only parry payoff: outward camera punch + subtle clash recoil + clang. */
-  public onMeleeParry(dirX: number, dirY: number): void {
+  /** Melee-only parry payoff: outward camera punch + subtle clash recoil (or heavy steel pushback) + clang. */
+  public onMeleeParry(dirX: number, dirY: number, pushbackImpulse = 0): void {
     this.triggerCameraPunch(dirX, dirY, 0.28);
-    this.applyPlayerKnockback(dirX * PARRY_RECOIL_NUDGE, dirY * PARRY_RECOIL_NUDGE);
+    if (pushbackImpulse > 0) {
+      this.applyPlayerPushback(dirX * pushbackImpulse, dirY * pushbackImpulse);
+    } else {
+      this.applyPlayerKnockback(dirX * PARRY_RECOIL_NUDGE, dirY * PARRY_RECOIL_NUDGE);
+    }
     this.playParryClang();
   }
 

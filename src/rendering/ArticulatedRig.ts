@@ -6,6 +6,7 @@ export type RigAnimationState =
   | 'run'
   | 'dash'
   | 'slash'
+  | 'ronin_flow'
   | 'thrust'
   | 'slam'
   | 'spiral_cast'
@@ -133,12 +134,18 @@ export interface RigAnimationParams {
   /** Signed yaw turn velocity in radians/sec (drives cloak centrifugal trail). */
   turnRate: number;
   state: RigAnimationState;
-  /** Normalized 0..1 progress inside `slash`, `parry`, `dash`, or `stagger`. */
+  /** Normalized 0..1 progress inside `slash`, `ronin_flow`, `parry`, `dash`, or `stagger`. */
   stateProgress: number;
   /** Optional lower-body travel yaw offset relative to upper-body aim (radians). */
   legsYawOffset?: number;
   /** Optional signed non-interrupting melee hit flinch (-1..+1) layered onto torso/head. */
   hitFlinch?: number;
+  /** Alternating sword swing direction (+1 = right-to-left forehand, -1 = left-to-right backhand). */
+  swingDir?: 1 | -1;
+  /** Combo strike index (0 = forehand, 1 = backhand return, 2+ = reverse-grip / spinning draw-cut). */
+  comboStep?: number;
+  /** True when chaining directly from a previous strike's follow-through (zero-snap interpolation). */
+  isChainedSwing?: boolean;
 }
 
 export interface ArticulatedRigJoints {
@@ -285,6 +292,8 @@ interface SharedRigGeometries {
   brokenGreatswordFloatingCore: THREE.BufferGeometry;
   // Pre-allocated flat tapered crescent slash arc (Player3D strike zone indicator).
   crescentSlashArc: THREE.BufferGeometry;
+  // Pre-allocated Ronin crimson-amber crescent slash arc (#ff6b4a outer edge, #ffd28a inner rim).
+  roninCrescentSlashArc: THREE.BufferGeometry;
 }
 
 let cachedGeos: SharedRigGeometries | null = null;
@@ -395,9 +404,67 @@ function createCrescentSlashArcGeometry(): THREE.BufferGeometry {
   return geo;
 }
 
+/**
+ * Build a sweeping crimson-amber crescent slash-arc geometry for The Ronin:
+ * `#ff6b4a` outer edge tapering to `#ffd28a` inner rim (luminance safely <= 1.05),
+ * fading cleanly from bright leading tip (`t = 1`) back to whisper-thin tail (`t = 0`).
+ */
+function createRoninCrescentSlashArcGeometry(): THREE.BufferGeometry {
+  const segments = 28;
+  const halfAngle = Math.PI * 0.52; // Wide ~187 deg master-swordsman sweep
+  const positions: number[] = [];
+  const colors: number[] = [];
+  const indices: number[] = [];
+
+  // #ff6b4a outer edge (luma ~0.53) and #ffd28a inner rim (luma ~0.84)
+  const outR = 1.0;
+  const outG = 0.420;
+  const outB = 0.290;
+  const inR = 1.0;
+  const inG = 0.824;
+  const inB = 0.541;
+
+  for (let i = 0; i <= segments; i++) {
+    const t = i / segments;
+    const ang = -halfAngle + t * (halfAngle * 2);
+    const sinA = Math.sin(ang);
+    const cosA = Math.cos(ang);
+
+    const belly = Math.pow(Math.sin(t * Math.PI), 0.65) * (0.34 + 0.66 * Math.pow(t, 0.50));
+    const outerRadius = 0.90 + 0.12 * Math.sin(t * Math.PI);
+    const innerRadius = Math.max(0.40, outerRadius - 0.54 * belly);
+
+    positions.push(sinA * outerRadius, 0, cosA * outerRadius);
+    positions.push(sinA * innerRadius, 0, cosA * innerRadius);
+
+    const lead = 0.08 + 0.92 * Math.pow(t, 1.15);
+    const innerLead = 0.06 + 0.78 * Math.pow(t, 1.25);
+    colors.push(outR * lead, outG * lead, outB * lead);
+    colors.push(inR * innerLead, inG * innerLead, inB * innerLead);
+
+    if (i < segments) {
+      const base = i * 2;
+      indices.push(base, base + 1, base + 2);
+      indices.push(base + 1, base + 3, base + 2);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
 /** Return the shared cached flat tapered crescent slash-arc geometry (allocated once). */
 export function getCrescentSlashArcGeometry(): THREE.BufferGeometry {
   return getSharedRigGeometries().crescentSlashArc;
+}
+
+/** Return the shared cached Ronin crimson-amber crescent slash-arc geometry (allocated once). */
+export function getRoninCrescentSlashArcGeometry(): THREE.BufferGeometry {
+  return getSharedRigGeometries().roninCrescentSlashArc;
 }
 
 function getSharedRigGeometries(): SharedRigGeometries {
@@ -760,6 +827,7 @@ function getSharedRigGeometries(): SharedRigGeometries {
     brokenGreatswordFloatingTip,
     brokenGreatswordFloatingCore: createShiftedGeo(new THREE.BoxGeometry(0.038, 0.34, 0.062), 0, 0.20, 0),
     crescentSlashArc: createCrescentSlashArcGeometry(),
+    roninCrescentSlashArc: createRoninCrescentSlashArcGeometry(),
   };
 
   return cachedGeos;
@@ -928,6 +996,11 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
   return t * t * (3 - 2 * t);
 }
 
+function easeInOutCubic(x: number): number {
+  const t = clamp(x, 0, 1);
+  return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) * 0.5;
+}
+
 export interface RigVisualHooks {
   /** Blind Gardener Phase 1 secondary joined shear blade mounted on rightHandSocket. */
   joinedShearBlade?: THREE.Object3D | null;
@@ -940,6 +1013,10 @@ export interface RigVisualHooks {
   /** Ronin split haori coat-tail left/right groups for dynamic dash whip. */
   splitTailLeft?: THREE.Object3D | null;
   splitTailRight?: THREE.Object3D | null;
+  /** Ronin odachi blade pivot at the tsuba (scales to 1.48x length in Phase 2). */
+  odachiBladeGroup?: THREE.Object3D | null;
+  /** Ronin Phase 2 luminous crimson blade-aura sheath (pre-allocated, toggled in Phase 2). */
+  odachiAuraMesh?: THREE.Mesh | null;
 }
 
 const BASE_RIG_DEFAULTS: Readonly<RigStyleConfig> = {
@@ -1021,6 +1098,7 @@ export class ArticulatedRig {
   /**
    * Toggle phase-dependent rig visuals (zero per-frame allocations):
    * - Blind Gardener (`crescent_shears`): splits twin joined shears into left + right hands in Phase 2 (`phaseIndex >= 1`).
+   * - The Ronin (`elongated_odachi`): extends odachi blade length by 1.48x and ignites crimson blade-aura sheath in Phase 2.
    */
   public setPhaseVisual(phaseIndex: number): void {
     if (phaseIndex === this.currentPhaseVisual) return;
@@ -1031,6 +1109,16 @@ export class ArticulatedRig {
     }
     if (this.visualHooks.splitLeftShear) {
       this.visualHooks.splitLeftShear.visible = isPhase2Plus;
+    }
+    if (this.visualHooks.odachiBladeGroup) {
+      this.visualHooks.odachiBladeGroup.scale.set(
+        isPhase2Plus ? 1.14 : 1.0,
+        isPhase2Plus ? 1.48 : 1.0,
+        isPhase2Plus ? 1.14 : 1.0,
+      );
+    }
+    if (this.visualHooks.odachiAuraMesh) {
+      this.visualHooks.odachiAuraMesh.visible = isPhase2Plus;
     }
   }
 
@@ -1099,6 +1187,43 @@ export class ArticulatedRig {
       rKneeX = 0.88;
       lFootX = 0.15;
       rFootX = -0.3;
+    } else if (state === 'ronin_flow') {
+      // Master-swordsman flowing lower-body stance: hips initiate rotation ahead of torso & blade.
+      const dir = params.swingDir ?? 1;
+      const step = params.comboStep ?? 0;
+      const chained = params.isChainedSwing === true;
+      const deepDraw = step >= 2;
+      if (progress < 0.25) {
+        const u = easeInOutCubic(progress / 0.25);
+        const startYaw = chained ? -dir * 0.44 : 0;
+        const startDrop = chained ? -0.10 : 0;
+        pelvisYaw = lerp(startYaw, -dir * (deepDraw ? 0.56 : 0.46), u);
+        pelvisYOffset = lerp(startDrop, deepDraw ? -0.17 : -0.10, u);
+        lHipX = lerp(chained ? -0.34 : -0.12, deepDraw ? -0.52 : -0.34, u);
+        rHipX = lerp(chained ? 0.30 : 0.12, deepDraw ? 0.46 : 0.32, u);
+        lKneeX = lerp(0.30, deepDraw ? 0.68 : 0.46, u);
+        rKneeX = lerp(0.30, deepDraw ? 0.62 : 0.42, u);
+      } else if (progress < 0.70) {
+        const rawU = (progress - 0.25) / 0.45;
+        // Hips snap ahead of torso and sword arm for authentic kenjutsu torque.
+        const hipU = easeInOutCubic(clamp(rawU * 1.24, 0, 1));
+        pelvisYaw = lerp(-dir * (deepDraw ? 0.56 : 0.46), dir * (deepDraw ? 0.54 : 0.44), hipU);
+        pelvisYOffset = lerp(deepDraw ? -0.17 : -0.10, -0.13, hipU) - Math.sin(hipU * Math.PI) * 0.04;
+        lHipX = lerp(deepDraw ? -0.52 : -0.34, -0.44, hipU);
+        rHipX = lerp(deepDraw ? 0.46 : 0.32, 0.42, hipU);
+        lKneeX = lerp(deepDraw ? 0.68 : 0.46, 0.52, hipU);
+        rKneeX = lerp(deepDraw ? 0.62 : 0.42, 0.48, hipU);
+      } else {
+        const u = easeInOutCubic((progress - 0.70) / 0.30);
+        pelvisYaw = lerp(dir * (deepDraw ? 0.54 : 0.44), 0, u);
+        pelvisYOffset = lerp(-0.13, 0, u);
+        lHipX = lerp(-0.44, -0.08, u);
+        rHipX = lerp(0.42, 0.10, u);
+        lKneeX = lerp(0.52, 0.14, u);
+        rKneeX = lerp(0.48, 0.14, u);
+      }
+      lFootX = -lKneeX * 0.35;
+      rFootX = -rKneeX * 0.35;
     } else if (state === 'parry') {
       // Rooted wide combat brace stance.
       pelvisYOffset = -0.06;
@@ -1268,6 +1393,116 @@ export class ArticulatedRig {
           ? 0.82
           : 0.56;
       targetTailFlare = 1.0;
+    } else if (state === 'ronin_flow') {
+      // Fluid, continuous master-swordsman kinematics (zero-snap combo continuity):
+      // - Smooth easeInOutCubic S-curve with torsoYaw leading armSwing by ~15% phase.
+      // - Alternates swingDir (+1 right-to-left forehand <-> -1 left-to-right backhand).
+      // - Chained strikes interpolate straight from the prior strike's follow-through angle!
+      // - Combo step >= 2 transitions into a low spinning reverse-grip iaido draw-cut.
+      const dir = params.swingDir ?? 1;
+      const step = params.comboStep ?? 0;
+      const chained = params.isChainedSwing === true;
+      const reverseDraw = step >= 2;
+      poseDamp = 1 - Math.exp(-32 * dt);
+
+      // Coil & follow-through endpoints mirrored cleanly by swingDir (+1 forehand / -1 backhand).
+      const coilTorsoYaw = -dir * (reverseDraw ? 1.12 : 0.96);
+      const endTorsoYaw = dir * (reverseDraw ? 1.18 : 1.04);
+      const coilRsY = -dir * (reverseDraw ? 1.14 : 0.98);
+      const endRsY = dir * (reverseDraw ? 1.24 : 1.12);
+      const coilRsZ = dir > 0 ? -0.92 : 0.38;
+      const endRsZ = dir > 0 ? 0.38 : -0.92;
+      const coilRhY = -dir * (reverseDraw ? 0.72 : 0.56);
+      const endRhY = dir * (reverseDraw ? 0.74 : 0.60);
+      const coilRhZ = -dir * (reverseDraw ? 0.58 : 0.42);
+      const endRhZ = dir * (reverseDraw ? 0.46 : 0.38);
+
+      if (progress < 0.25) {
+        const u = easeInOutCubic(progress / 0.25);
+        // When chained, previous strike's follow-through is ALREADY on the -dir side -> seamless deepen with zero neutral snap!
+        const startTorsoYaw = chained ? -dir * 1.02 : 0;
+        const startTorsoPitch = baseHunch + (chained ? 0.26 : 0.08);
+        const startRsX = chained ? -1.04 : -0.22;
+        const startRsY = chained ? -dir * 1.06 : -0.14;
+        const startRsZ = chained ? coilRsZ * 0.85 : -0.18;
+        const startReX = chained ? -0.24 : -0.36;
+        const startRhX = chained ? 0.78 : 0.16;
+        const startRhY = chained ? -dir * 0.54 : -0.22;
+        const startRhZ = chained ? -dir * 0.36 : 0.18;
+
+        tPitch = lerp(startTorsoPitch, baseHunch + (reverseDraw ? 0.32 : 0.18), u);
+        tYaw = -pelvisYaw * 0.45 + lerp(startTorsoYaw, coilTorsoYaw, u);
+        tRoll = lerp(chained ? -dir * 0.12 : 0, -dir * (reverseDraw ? 0.20 : 0.14), u);
+        hYaw = lerp(chained ? dir * 0.44 : 0, dir * 0.54, u);
+
+        rsX = lerp(startRsX, reverseDraw ? -0.86 : dir > 0 ? -1.36 : -1.16, u);
+        rsY = lerp(startRsY, coilRsY, u);
+        rsZ = lerp(startRsZ, coilRsZ, u);
+        reX = lerp(startReX, reverseDraw ? -0.82 : -0.58, u);
+        rhX = lerp(startRhX, reverseDraw ? -0.42 : 0.06, u);
+        rhY = lerp(startRhY, coilRhY, u);
+        rhZ = lerp(startRhZ, coilRhZ, u);
+
+        lsX = lerp(chained ? 0.42 : 0.08, dir > 0 ? -0.62 : 0.46, u);
+        lsY = lerp(0, -dir * 0.34, u);
+        lsZ = lerp(0.16, 0.38, u);
+        leX = lerp(-0.26, -0.78, u);
+
+        cloakExtraPitch = 0.22 * u;
+        cloakExtraYaw = -dir * 0.42 * u;
+        targetTailFlare = 0.55 + 0.25 * u;
+      } else if (progress < 0.70) {
+        const rawU = (progress - 0.25) / 0.45;
+        // Torso leads arm swing by ~15% phase for genuine flowing sword-whip momentum!
+        const torsoU = easeInOutCubic(clamp((rawU + 0.15) / 1.15, 0, 1));
+        const armU = easeInOutCubic(clamp((rawU - 0.03) / 0.97, 0, 1));
+        const wristU = easeInOutCubic(clamp((rawU - 0.08) / 0.92, 0, 1));
+        const sweepPeak = Math.sin(armU * Math.PI);
+
+        tPitch = baseHunch + lerp(reverseDraw ? 0.32 : 0.18, reverseDraw ? 0.36 : 0.26, torsoU);
+        tYaw = -pelvisYaw * 0.40 + lerp(coilTorsoYaw, endTorsoYaw, torsoU);
+        tRoll = lerp(-dir * (reverseDraw ? 0.20 : 0.14), dir * (reverseDraw ? 0.18 : 0.14), torsoU);
+        hYaw = lerp(dir * 0.54, -dir * 0.48, torsoU);
+
+        // Sweeping level horizontal / diagonal-rising blade arc extending cleanly to full odachi reach.
+        rsX = lerp(reverseDraw ? -0.86 : dir > 0 ? -1.36 : -1.16, -1.02, armU) - sweepPeak * 0.16;
+        rsY = lerp(coilRsY, endRsY, armU);
+        rsZ = lerp(coilRsZ, endRsZ, armU);
+        reX = lerp(reverseDraw ? -0.82 : -0.58, -0.14, armU);
+        rhX = lerp(reverseDraw ? 0.28 : 0.44, 0.92, smoothstep(0.0, 0.55, wristU));
+        rhY = lerp(coilRhY, endRhY, wristU);
+        rhZ = lerp(coilRhZ, endRhZ, wristU);
+
+        lsX = lerp(dir > 0 ? -0.62 : 0.46, dir > 0 ? 0.58 : -0.54, torsoU);
+        lsY = lerp(-dir * 0.34, dir * 0.34, torsoU);
+        lsZ = 0.36 + sweepPeak * 0.12;
+        leX = lerp(-0.78, -0.26, torsoU);
+
+        cloakExtraPitch = 0.48 * sweepPeak;
+        cloakExtraYaw = lerp(-dir * 0.42, dir * 0.66, torsoU);
+        targetTailFlare = 0.72 + 0.48 * sweepPeak;
+      } else {
+        const u = easeInOutCubic((progress - 0.70) / 0.30);
+        tPitch = baseHunch + lerp(reverseDraw ? 0.36 : 0.26, 0.08, u);
+        tYaw = -pelvisYaw * 0.40 + lerp(endTorsoYaw, 0, u);
+        tRoll = lerp(dir * 0.14, 0, u);
+        hYaw = lerp(-dir * 0.48, 0, u);
+
+        rsX = lerp(-1.02, -0.20, u);
+        rsY = lerp(endRsY, -0.14, u);
+        rsZ = lerp(endRsZ, -0.18, u);
+        reX = lerp(-0.14, -0.36, u);
+        rhX = lerp(0.92, 0.16, u);
+        rhY = lerp(endRhY, -0.22, u);
+        rhZ = lerp(endRhZ, 0.18, u);
+
+        lsX = lerp(dir > 0 ? 0.58 : -0.54, 0.08, u);
+        lsY = lerp(dir * 0.34, 0, u);
+        lsZ = lerp(0.36, 0.14, u);
+        leX = lerp(-0.26, -0.24, u);
+        cloakExtraYaw = lerp(dir * 0.56, 0, u);
+        targetTailFlare = lerp(0.55, 0, u);
+      }
     } else if (state === 'slash') {
       // Distinct 3-phase articulated sword swing synced to Weapon & BossController timings:
       //   0.00..0.23 Windup: exaggerated coil pulling the weapon arm high & back away from dark torso.
@@ -1600,6 +1835,13 @@ export class ArticulatedRig {
       const tilt = Math.cos(this.elapsed * 3.1) * 0.05;
       this.visualHooks.floatingTipGroup.position.y = baseY + bob;
       this.visualHooks.floatingTipGroup.rotation.z = tilt;
+    }
+
+    // Subtle luminous pulse on The Ronin's Phase 2 crimson blade-aura sheath (zero allocs, clamped <= 1.05 luma).
+    if (this.visualHooks.odachiAuraMesh && this.visualHooks.odachiAuraMesh.visible) {
+      const auraPulse = 0.78 + 0.22 * Math.sin(this.elapsed * 14.0);
+      const auraMat = this.visualHooks.odachiAuraMesh.material as THREE.MeshBasicMaterial;
+      auraMat.opacity = 0.34 + 0.18 * auraPulse;
     }
 
     // ------------------------------------------------------------------
@@ -2058,16 +2300,48 @@ export function createArticulatedRig(
     weaponMount.add(odachi);
   } else if (weaponStyle === 'elongated_odachi') {
     // The Ronin: elongated gracefully curved crimson-amber odachi (#ff6b4a) with circular tsuba.
+    // Blade & fuller pivot at the tsuba (y = 0.44) so Phase 2 cleanly extends blade length by 1.48x
+    // and ignites a pre-allocated luminous crimson blade-aura sheath!
     const longOdachi = new THREE.Group();
     longOdachi.rotation.x = -Math.PI / 2;
     const bladeMat = createVibrantBladeMaterial(style.bladeColor ?? 0xff6b4a, 0.56);
-    ownedMaterials.push(bladeMat);
+    const auraMat = new THREE.MeshBasicMaterial({
+      color: 0xff5c3d,
+      transparent: true,
+      opacity: 0.46,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      toneMapped: false,
+    });
+    ownedMaterials.push(bladeMat, auraMat);
     addMesh(longOdachi, g.odachiPommel, armorMat);
     addMesh(longOdachi, g.odachiGrip, clothMat, 0, 0, 0, 0, 0, 0, 1, 1.15, 1);
     addMesh(longOdachi, g.odachiLongTsuba, armorMat);
-    const blade = addMesh(longOdachi, g.odachiLongBlade, bladeMat);
+
+    const bladeGroup = new THREE.Group();
+    bladeGroup.name = 'ronin_odachi_blade_group';
+    bladeGroup.position.set(0, 0.44, 0);
+    const blade = addMesh(bladeGroup, g.odachiLongBlade, bladeMat, 0, -0.44, 0);
     blade.userData.isBlade = true;
-    addMesh(longOdachi, g.odachiLongFuller, clothMat);
+    addMesh(bladeGroup, g.odachiLongFuller, clothMat, 0, -0.44, 0);
+
+    // Pre-allocated Phase 2 crimson blade-aura sheath (hidden in Phase 1, toggled in setPhaseVisual).
+    const auraMesh = new THREE.Mesh(g.odachiLongBlade, auraMat);
+    auraMesh.name = 'ronin_odachi_aura';
+    auraMesh.position.set(0.01, -0.44, 0);
+    auraMesh.scale.set(1.58, 1.03, 1.95);
+    auraMesh.castShadow = false;
+    auraMesh.receiveShadow = false;
+    auraMesh.userData.sharedGeometry = true;
+    auraMesh.userData.isEmissive = true;
+    auraMesh.userData.skipDepthPrepass = true;
+    auraMesh.visible = false;
+    bladeGroup.add(auraMesh);
+
+    longOdachi.add(bladeGroup);
+    visualHooks.odachiBladeGroup = bladeGroup;
+    visualHooks.odachiAuraMesh = auraMesh;
     weaponMount.add(longOdachi);
   } else if (weaponStyle === 'cleaver') {
     const cleaver = new THREE.Group();

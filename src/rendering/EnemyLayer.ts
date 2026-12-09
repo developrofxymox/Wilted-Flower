@@ -13,7 +13,12 @@ import {
 } from '../core/EnemyManager';
 import type { Enemy, EnemyManager } from '../core/EnemyManager';
 import { ENEMY_MODEL_FACTORIES, type EnemyAssetId } from './Enemies';
-import type { ArticulatedRig, RigAnimationParams, RigAnimationState } from './ArticulatedRig';
+import {
+  getRoninCrescentSlashArcGeometry,
+  type ArticulatedRig,
+  type RigAnimationParams,
+  type RigAnimationState,
+} from './ArticulatedRig';
 import type { RoninRig } from './Lvl2';
 import { disposeModelTree, setCastShadow } from './modelUtils';
 import { applyV2SurfacePatch, type ProceduralNormalKind } from './ProceduralNormals';
@@ -183,9 +188,13 @@ export class EnemyLayer implements IRenderLayer {
   private readonly glintStarGeometry = createWindupGlintStarGeometry();
   private readonly clashMeshes: THREE.Mesh[] = [];
   private readonly shockwaveMeshes: THREE.Mesh[] = [];
-  // Pre-allocated Boss 2 (Blind Gardener) 3-clone ash-grey pool & Boss 4 (Spire Vanguard) Sun-Banner (zero runtime allocs).
+  // Pre-allocated Boss 2 (Blind Gardener) 3-clone ash-grey pool & Boss 4/5 Sun-Banner (zero runtime allocs).
   private readonly blightCloneVisuals: BlightCloneVisual[] = [];
   private readonly sunBannerVisual: SunBannerVisual;
+  // Pre-allocated Boss 3 (The Ronin) crimson-amber crescent slash-arc mesh (#ff6b4a outer, #ffd28a inner, 0 allocs).
+  private readonly roninSlashArcMat: THREE.MeshBasicMaterial;
+  private readonly roninSlashArcMesh: THREE.Mesh;
+  private roninSlashArcActiveThisFrame = false;
 
   // Pre-allocated 1-draw-call InstancedMesh for parry & directional melee hit sparks (zero allocations).
   private readonly sparkGeometry = new THREE.BoxGeometry(0.06, 0.06, 1.0);
@@ -258,8 +267,33 @@ export class EnemyLayer implements IRenderLayer {
       this.blightCloneVisuals.push(this.createBlightCloneVisual(i));
     }
 
-    // Pre-allocate 1 destructible golden Sun-Banner visual for Spire Vanguard Phase 2 (0 runtime allocs).
+    // Pre-allocate 1 destructible golden Sun-Banner visual for Spire Vanguard / Pale Sovereign (0 runtime allocs).
     this.sunBannerVisual = this.createSunBannerVisual();
+
+    // Pre-allocate The Ronin's sweeping crimson-amber crescent slash-arc mesh (#ff6b4a outer / #ffd28a inner, <= 1.05 luma).
+    this.roninSlashArcMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      vertexColors: true,
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      toneMapped: false,
+    });
+    this.roninSlashArcMesh = new THREE.Mesh(
+      getRoninCrescentSlashArcGeometry(),
+      this.roninSlashArcMat,
+    );
+    this.roninSlashArcMesh.name = 'ronin_crescent_slash_arc';
+    this.roninSlashArcMesh.castShadow = false;
+    this.roninSlashArcMesh.receiveShadow = false;
+    this.roninSlashArcMesh.frustumCulled = false;
+    this.roninSlashArcMesh.visible = false;
+    this.roninSlashArcMesh.userData.sharedGeometry = true;
+    this.roninSlashArcMesh.userData.isEmissive = true;
+    this.roninSlashArcMesh.userData.skipDepthPrepass = true;
+    this.object3D.add(this.roninSlashArcMesh);
   }
 
   public setTerrain(terrain: TerrainGrid | null): void {
@@ -308,6 +342,10 @@ export class EnemyLayer implements IRenderLayer {
       this.sunBannerVisual.group.position.set(0, -100, 0);
       this.sunBannerVisual.group.scale.setScalar(0.001);
       this.sunBannerVisual.group.visible = true;
+      this.roninSlashArcMat.opacity = 0.01;
+      this.roninSlashArcMesh.position.set(0, -100, 0);
+      this.roninSlashArcMesh.scale.setScalar(0.001);
+      this.roninSlashArcMesh.visible = true;
     } else {
       this.parrySparkMesh.visible = this.hadActiveSparks;
       if (this.clashMeshes.length > 0) this.clashMeshes[0].visible = false;
@@ -318,6 +356,8 @@ export class EnemyLayer implements IRenderLayer {
       }
       this.sunBannerVisual.group.visible = this.manager.getSunBanner().active;
       this.sunBannerVisual.group.scale.setScalar(1);
+      this.roninSlashArcMesh.visible = false;
+      this.roninSlashArcMat.opacity = 0;
     }
   }
 
@@ -336,6 +376,8 @@ export class EnemyLayer implements IRenderLayer {
     this.blightCloneVisuals.length = 0;
     this.object3D.remove(this.sunBannerVisual.group);
     disposeModelTree(this.sunBannerVisual.group);
+    this.object3D.remove(this.roninSlashArcMesh);
+    this.roninSlashArcMat.dispose();
     for (const mesh of this.projectileMeshes) {
       (mesh.material as THREE.Material).dispose();
     }
@@ -368,6 +410,7 @@ export class EnemyLayer implements IRenderLayer {
     const enemies = this.manager.getEnemies();
     const seen = this.seenIds;
     seen.clear();
+    this.roninSlashArcActiveThisFrame = false;
 
     for (let i = 0; i < enemies.length; i++) {
       const enemy = enemies[i];
@@ -382,6 +425,11 @@ export class EnemyLayer implements IRenderLayer {
         this.entries.set(enemy.id, entry);
       }
       this.applyEnemy(entry, enemy, ctx);
+    }
+
+    if (!this.roninSlashArcActiveThisFrame && this.roninSlashArcMesh.visible) {
+      this.roninSlashArcMesh.visible = false;
+      this.roninSlashArcMat.opacity = 0;
     }
 
     const stale = this.staleIds;
@@ -608,6 +656,44 @@ export class EnemyLayer implements IRenderLayer {
       this.applyRoninRig(entry, enemy, ctx);
     }
 
+    // Pre-allocated Ronin sweeping crimson-amber crescent slash-arc mesh (#ff6b4a outer / #ffd28a inner, <= 1.05 luma).
+    // Whips smoothly across his exact melee strike arc, flipping cleanly with swingDir and scaling 1.45x in Phase 2!
+    if (isRonin && enemy.bossController) {
+      const bc = enemy.bossController;
+      const move = bc.currentMove;
+      const isMeleeArcMove =
+        bc.currentState === 'active' &&
+        move !== null &&
+        (move.attackKind === 'arc' || move.attackKind === 'dash_slash') &&
+        (move.hitRadius ?? 0) > 0.1;
+      if (isMeleeArcMove) {
+        const p = bc.activeProgress;
+        if (p >= 0.05 && p <= 0.96) {
+          this.roninSlashArcActiveThisFrame = true;
+          const dir = bc.currentSwingDir;
+          const isPhase2 = bc.currentPhaseIndex >= 1;
+          const phaseScale = isPhase2 ? 1.45 : 1.0;
+          const baseRadius = Math.max(2.35, (move.hitRadius ?? 2.55) * 1.04) * phaseScale;
+          const sweepU = Math.max(0, Math.min(1, (p - 0.05) / 0.78));
+          const alpha =
+            p < 0.18
+              ? (p - 0.05) / 0.13
+              : p <= 0.68
+                ? 1.0
+                : Math.max(0, 1 - (p - 0.68) / 0.28);
+          const radScale = baseRadius * (0.86 + 0.18 * Math.sin(sweepU * Math.PI * 0.72));
+          // Keep opacity <= 0.82 so AsciiPostProcess always renders the crescent as translucent emissive VFX.
+          this.roninSlashArcMat.opacity = alpha * (isPhase2 ? 0.82 : 0.74);
+          this.roninSlashArcMesh.position.set(enemy.x, groundY + 1.04, -enemy.y);
+          // Mirror X by swingDir so leading-tip-to-tail crescent flips seamlessly between forehand (+1) and backhand (-1).
+          this.roninSlashArcMesh.scale.set(radScale * dir, 1, radScale);
+          const sweepOffset = (-0.42 + sweepU * 0.84) * Math.PI * 0.45 * dir;
+          this.roninSlashArcMesh.rotation.set(0, model.rotation.y + sweepOffset, 0);
+          this.roninSlashArcMesh.visible = true;
+        }
+      }
+    }
+
     // Weapon/shoulder windup glint star: #ffe6a8 parry glint building right at windup peak,
     // bright cyan #7ef2ff for Spire Vanguard Sky-Joust anti-air dive, #ff3b2f crimson unparryable cue, vs spectral blink.
     const star = entry.glintStar;
@@ -732,21 +818,25 @@ export class EnemyLayer implements IRenderLayer {
         while (dYaw < -Math.PI) dYaw += Math.PI * 2;
         vis.prevYaw = yaw;
 
+        const cloneSpeed = Math.hypot(clone.vx, clone.vy);
         anim.dt = dt;
         anim.turnRate = dt > 0 ? dYaw / dt : 0;
-        anim.speedRatio = Math.min(1.5, Math.hypot(clone.vx, clone.vy) / 4.8);
+        anim.speedRatio = Math.min(1.5, cloneSpeed / 4.8);
         anim.hitFlinch = 0;
 
-        if (clone.state === 'telegraph') {
+        if (clone.state === 'windup') {
           const dur = Math.max(0.15, clone.telegraphDuration);
           const u = Math.max(0, Math.min(1, 1 - clone.stateTimer / dur));
-          anim.state = 'slash';
+          anim.state = clone.attackKind === 'bolt' ? 'spiral_cast' : 'slash';
           anim.stateProgress = u * 0.23;
-        } else if (clone.state === 'attack') {
+        } else if (clone.state === 'lunge') {
           const dur = Math.max(0.1, clone.attackDuration);
           const u = Math.max(0, Math.min(1, 1 - clone.stateTimer / dur));
           anim.state = 'slash';
           anim.stateProgress = 0.23 + u * 0.34;
+        } else if (clone.state === 'stalk' && cloneSpeed > 0.35) {
+          anim.state = 'run';
+          anim.stateProgress = 0;
         } else {
           anim.state = 'idle';
           anim.stateProgress = 0;
@@ -754,16 +844,17 @@ export class EnemyLayer implements IRenderLayer {
         vis.rig.updateAnimation(anim);
       }
 
-      // Dim ash-tinted ground ring during clone telegraph (contrasts sharply against real Gardener's bright jade/gold).
+      // Dim ash-tinted ground ring during clone windup (contrasts sharply against real Gardener's bright jade/gold).
       const ring = vis.glintRing;
       const ringMat = ring.material as THREE.MeshBasicMaterial;
-      if (clone.state === 'telegraph') {
+      if (clone.state === 'windup') {
         const dur = Math.max(0.15, clone.telegraphDuration);
         const u = Math.max(0, Math.min(1, 1 - clone.stateTimer / dur));
         ring.visible = true;
         ring.position.set(clone.x, groundY + 0.14, -clone.y);
         ring.scale.setScalar(0.65 + u * 0.85);
-        ringMat.opacity = 0.24 + 0.28 * u;
+        ringMat.color.setHex(clone.attackKind === 'bolt' ? 0xb85c54 : 0x7c8a84);
+        ringMat.opacity = 0.26 + 0.30 * u;
       } else {
         ring.visible = false;
       }
@@ -791,9 +882,10 @@ export class EnemyLayer implements IRenderLayer {
     vis.group.rotation.z = flash > 0 ? Math.sin(ctx.elapsed * 55) * 0.14 * flash : 0;
     vis.group.scale.setScalar(1.0);
 
-    // Gentle golden pennant flutter.
-    vis.pennant.rotation.y = Math.sin(ctx.elapsed * 6.5) * 0.18;
-    vis.baseRing.rotation.y = ctx.elapsed * 0.42;
+    // Gentle golden pennant flutter (faster & brighter on Pale Sovereign's overcharged 4-beam Crown-Banner).
+    const isOvercharged = banner.beamCount >= 4;
+    vis.pennant.rotation.y = Math.sin(ctx.elapsed * (isOvercharged ? 9.5 : 6.5)) * 0.18;
+    vis.baseRing.rotation.y = ctx.elapsed * (isOvercharged ? 0.84 : 0.42);
 
     for (let i = 0; i < vis.materials.length; i++) {
       const ref = vis.materials[i];
@@ -805,7 +897,8 @@ export class EnemyLayer implements IRenderLayer {
       } else {
         mat.color.copy(ref.baseColor);
         mat.emissive.copy(ref.baseEmissive);
-        mat.emissiveIntensity = Math.min(1.04, ref.baseIntensity * pulse);
+        const noonBoost = isOvercharged ? 0.14 : banner.maxHp >= 5 ? 0.08 : 0;
+        mat.emissiveIntensity = Math.min(1.04, (ref.baseIntensity + noonBoost) * pulse);
       }
     }
   }
@@ -1012,9 +1105,15 @@ export class EnemyLayer implements IRenderLayer {
       enemy.bossController.fillRigAnimState(this.bossRigStateScratch);
       anim.state = this.bossRigStateScratch.state;
       anim.stateProgress = this.bossRigStateScratch.progress;
+      anim.swingDir = enemy.bossController.currentSwingDir;
+      anim.comboStep = enemy.bossController.currentComboChainIndex;
+      anim.isChainedSwing = enemy.bossController.isChainedComboWindup;
     } else if (enemy.staggerTimer > 0 || enemy.stunTimer > 0) {
       anim.state = 'stagger';
       anim.stateProgress = 0.5;
+      anim.swingDir = 1;
+      anim.comboStep = 0;
+      anim.isChainedSwing = false;
     } else if (enemy.state === 'blink_out') {
       anim.state = 'spiral_cast';
       const dur = Math.max(0.08, enemy.telegraphDuration ?? 0.22);

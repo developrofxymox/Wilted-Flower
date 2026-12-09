@@ -2,17 +2,22 @@ import * as THREE from 'three';
 import type { TerrainGrid } from '../core/TerrainGrid';
 import type { CollisionSystem } from '../core/CollisionSystem';
 
-export const MAX_HAZARD_PROJECTILES = 96;
+export const MAX_HAZARD_PROJECTILES = 256;
 export const MAX_HAZARD_RINGS = 8;
-export const MAX_HAZARD_ZONES = 36;
-export const MAX_BEAM_LANES = 24;
+export const MAX_HAZARD_ZONES = 40;
+export const MAX_BEAM_LANES = 32;
 export const MAX_ROTATING_BEAMS = 4;
 const ROTATING_BEAM_SLOT_START = MAX_BEAM_LANES - MAX_ROTATING_BEAMS;
 const ROTATING_BEAM_HIT_COOLDOWN = 0.45;
-export const MAX_HAZARD_METEORS = 24;
+export const MAX_HAZARD_METEORS = 32;
 const ARENA_RING_SLOT = MAX_HAZARD_RINGS - 1;
 /** Halved radial expansion speed (0.5x) so shockwave rings roll smoothly while keeping distance-scaling AOE. */
 const SHOCKWAVE_RING_SPEED_MULT = 0.5;
+/** Tightened Touhou-style core hitbox ratio (hitRadius = visualRadius * 0.68) for crisp, fair curtain weaving. */
+const TOUHOU_CORE_HITBOX_RATIO = 0.68;
+const DELAYED_BLOOM_STOP_DIST = 3.5;
+const DELAYED_BLOOM_HANG_TIME = 0.45;
+const DELAYED_BLOOM_MIN_SPEED = 0.08;
 
 export type FanParryMode = 'none' | 'center' | 'center_flanks' | 'two_cyan';
 export type HazardProjectileStyle = 'orb' | 'ghostfire';
@@ -174,6 +179,16 @@ interface ProjectileSlot {
   parryable: boolean;
   friendly: boolean;
   sourceEnemyId: string | null;
+  // Touhou danmaku per-bullet kinematics (pre-allocated scalar fields, zero per-frame allocations).
+  angularVel: number;
+  accel: number;
+  minSpeed: number;
+  maxSpeed: number;
+  age: number;
+  bloomDelay: number;
+  bloomBurstSpeed: number;
+  bloomShiftAngle: number;
+  bloomTriggered: boolean;
 }
 
 interface ShockwaveRingSlot {
@@ -275,13 +290,13 @@ export interface HazardEnemyBridge {
 }
 
 /**
- * Self-contained, zero-allocation combat hazard & bullet-hell pool backed by
+ * Self-contained, zero-allocation combat hazard & Touhou danmaku pool backed by
  * pooled `THREE.InstancedMesh` draw calls:
- * 1. Color-coded projectiles (pool size 96): crimson unparryable, cyan parryable, gold deflected.
+ * 1. Color-coded projectiles (pool size 256): crimson unparryable, cyan parryable, gold deflected.
  * 2. Expanding ground-hugging shockwave rings (pool size 8): jump/dash-through ring hazard.
- * 3. Circular ground zones / meteor targets (pool size 36): crisp outer ring + inner fill + burst.
- * 4. Linear beam lanes / criss-cross webs (pool size 24): bordered danger corridor + center core.
- * 5. Falling meteor lances (pool size 24, 1 draw call): tapered vertical gold-crimson shards.
+ * 3. Circular ground zones / meteor targets (pool size 40): crisp outer ring + inner fill + burst.
+ * 4. Linear beam lanes / razor blade-flurry / criss-cross webs (pool size 32, top 4 rotating Sun-Clock).
+ * 5. Falling meteor lances (pool size 32, 1 draw call): tapered vertical gold-crimson shards.
  */
 export class HazardPool {
   public readonly object3D = new THREE.Group();
@@ -345,7 +360,7 @@ export class HazardPool {
   constructor() {
     this.object3D.name = 'combat_hazard_pool';
 
-    // 1. Pre-allocate 96 projectile slots + 1 InstancedMesh draw call.
+    // 1. Pre-allocate 256 projectile slots + 1 InstancedMesh draw call.
     for (let i = 0; i < MAX_HAZARD_PROJECTILES; i++) {
       this.projectiles.push({
         active: false,
@@ -356,16 +371,25 @@ export class HazardPool {
         vz: 0,
         speed: 0,
         radius: 0.34,
-        damage: 12,
+        damage: 13,
         postureDamage: DEFLECT_DEFAULT_POSTURE,
         life: 0,
         maxLife: 3.5,
         parryable: false,
         friendly: false,
         sourceEnemyId: null,
+        angularVel: 0,
+        accel: 0,
+        minSpeed: 0,
+        maxSpeed: 20,
+        age: 0,
+        bloomDelay: 0,
+        bloomBurstSpeed: 0,
+        bloomShiftAngle: 0,
+        bloomTriggered: false,
       });
     }
-    this.projectileGeo = new THREE.SphereGeometry(0.32, 10, 8);
+    this.projectileGeo = new THREE.SphereGeometry(0.56, 10, 8);
     this.projectileMat = new THREE.MeshBasicMaterial({
       color: 0xffffff,
       toneMapped: false,
@@ -636,22 +660,22 @@ export class HazardPool {
 
   // --- Zero-allocation Emitters ----------------------------------------------
 
-  /** Spawn a single color-coded projectile from the 96-slot pool (recycles oldest if full). */
+  /** Spawn a single color-coded projectile from the 256-slot pool (recycles oldest if full). */
   public spawnProjectile(
     x: number,
     z: number,
     vx: number,
     vz: number,
     parryable: boolean,
-    damage = 12,
+    damage = 13,
     radius = 0.34,
     life = 3.6,
     sourceEnemyId: string | null = null,
     postureDamage = DEFLECT_DEFAULT_POSTURE,
     style: HazardProjectileStyle = 'orb',
-  ): void {
+  ): ProjectileSlot | null {
     if (!Number.isFinite(x) || !Number.isFinite(z) || !Number.isFinite(vx) || !Number.isFinite(vz)) {
-      return;
+      return null;
     }
     let slot = this.projectiles[0];
     let lowestLife = Infinity;
@@ -675,7 +699,7 @@ export class HazardPool {
     slot.vx = rawSpeed > 0.0001 ? vx : 0;
     slot.vz = rawSpeed > 0.0001 ? vz : 1;
     slot.speed = speed;
-    slot.radius = parryable ? radius * 1.14 : radius;
+    slot.radius = parryable ? radius * 1.12 : radius;
     slot.damage = damage;
     slot.postureDamage = postureDamage;
     slot.life = life;
@@ -683,6 +707,16 @@ export class HazardPool {
     slot.parryable = parryable;
     slot.friendly = false;
     slot.sourceEnemyId = sourceEnemyId;
+    slot.angularVel = 0;
+    slot.accel = 0;
+    slot.minSpeed = 0;
+    slot.maxSpeed = Math.max(speed, 24);
+    slot.age = 0;
+    slot.bloomDelay = 0;
+    slot.bloomBurstSpeed = 0;
+    slot.bloomShiftAngle = 0;
+    slot.bloomTriggered = false;
+    return slot;
   }
 
   /**
@@ -696,7 +730,7 @@ export class HazardPool {
     speed: number,
     startAngle: number,
     parryEveryN: number,
-    damage = 14,
+    damage = 15,
     sourceEnemyId: string | null = null,
     postureDamage = DEFLECT_DEFAULT_POSTURE,
   ): void {
@@ -736,7 +770,7 @@ export class HazardPool {
     count: number,
     speed: number,
     parrySpec: boolean | FanParryMode,
-    damage = 14,
+    damage = 15,
     sourceEnemyId: string | null = null,
     postureDamage = DEFLECT_DEFAULT_POSTURE,
   ): void {
@@ -782,7 +816,7 @@ export class HazardPool {
     angle: number,
     speed: number,
     parryable: boolean,
-    damage = 12,
+    damage = 13,
     sourceEnemyId: string | null = null,
     postureDamage = DEFLECT_DEFAULT_POSTURE,
   ): void {
@@ -812,7 +846,7 @@ export class HazardPool {
     angleCCW: number,
     speed: number,
     parryable: boolean,
-    damage = 13,
+    damage = 14,
     sourceEnemyId: string | null = null,
     postureDamage = DEFLECT_DEFAULT_POSTURE,
   ): void {
@@ -841,7 +875,7 @@ export class HazardPool {
     speed: number,
     parryIndex: number,
     secondParryIndex = -1,
-    damage = 15,
+    damage = 17,
     sourceEnemyId: string | null = null,
     postureDamage = DEFLECT_DEFAULT_POSTURE,
   ): void {
@@ -876,6 +910,157 @@ export class HazardPool {
     }
   }
 
+  /**
+   * Touhou Danmaku Emitter 1 — Lotus Ring:
+   * Emits `count` (`14–24`) orbs whose speed modulates sinusoidally by petal count
+   * (`baseSpeed * (0.72 + 0.36 * cos(petals * theta))`) and gently curves (`curveRate`),
+   * unfolding into a spinning lotus flower curtain with periodic bright cyan parryable orbs.
+   */
+  public spawnLotusRing(
+    x: number,
+    z: number,
+    count: number,
+    baseSpeed: number,
+    phaseOffset: number,
+    curveRate: number,
+    parryEveryN: number,
+    damage = 18,
+    sourceEnemyId: string | null = null,
+    postureDamage = DEFLECT_DEFAULT_POSTURE,
+    petals = 5,
+  ): void {
+    const n = Math.max(4, Math.min(MAX_HAZARD_PROJECTILES, count | 0));
+    const step = (Math.PI * 2) / n;
+    const safeSpeed = Math.max(1.5, Number.isFinite(baseSpeed) ? baseSpeed : 7.0);
+    const safeCurve = Number.isFinite(curveRate) ? curveRate : 0;
+    const safePetals = Math.max(3, petals | 0);
+
+    for (let i = 0; i < n; i++) {
+      const theta = i * step;
+      const ang = phaseOffset + theta;
+      const petalSpeed = safeSpeed * (0.72 + 0.36 * Math.cos(safePetals * theta));
+      const parryable = parryEveryN > 0 && i % parryEveryN === 0;
+      const slot = this.spawnProjectile(
+        x,
+        z,
+        Math.cos(ang) * petalSpeed,
+        Math.sin(ang) * petalSpeed,
+        parryable,
+        damage,
+        0.28,
+        5.0,
+        sourceEnemyId,
+        postureDamage,
+      );
+      if (slot) {
+        slot.angularVel = safeCurve;
+        slot.minSpeed = petalSpeed * 0.65;
+        slot.maxSpeed = petalSpeed * 1.35;
+      }
+    }
+  }
+
+  /**
+   * Touhou Danmaku Emitter 2 — Curving Ribbons:
+   * Emits `arms` (`4` or `6`) simultaneous curving crimson streams (with optional bright cyan
+   * `parryArmIndex`) whose `curveRate` bends them into braided Touhou ribbons.
+   */
+  public spawnCurvingStream(
+    x: number,
+    z: number,
+    angle: number,
+    arms: number,
+    speed: number,
+    curveRate: number,
+    parryArmIndex: number,
+    damage = 17,
+    sourceEnemyId: string | null = null,
+    postureDamage = DEFLECT_DEFAULT_POSTURE,
+  ): void {
+    const n = Math.max(1, Math.min(12, arms | 0));
+    const step = (Math.PI * 2) / n;
+    const safeSpeed = Math.max(1.5, Number.isFinite(speed) ? speed : 8.2);
+    const safeCurve = Number.isFinite(curveRate) ? curveRate : 0;
+
+    for (let i = 0; i < n; i++) {
+      const ang = angle + i * step;
+      const parryable = parryArmIndex >= 0 && i === parryArmIndex;
+      const slot = this.spawnProjectile(
+        x,
+        z,
+        Math.cos(ang) * safeSpeed,
+        Math.sin(ang) * safeSpeed,
+        parryable,
+        damage,
+        0.27,
+        4.6,
+        sourceEnemyId,
+        postureDamage,
+      );
+      if (slot) {
+        slot.angularVel = safeCurve;
+        slot.minSpeed = safeSpeed * 0.7;
+        slot.maxSpeed = safeSpeed * 1.4;
+      }
+    }
+  }
+
+  /**
+   * Touhou Danmaku Emitter 3 — Delayed Bloom:
+   * Fires a ring of `count` orbs that rapidly decelerate (`accel < 0`) to a near-halt
+   * `~3.5` units out, hang suspended for `0.45s` so the player can read the gaps, then
+   * snap forward at `burstSpeed` along a slightly shifted angle.
+   */
+  public spawnDelayedBloom(
+    x: number,
+    z: number,
+    count: number,
+    initialSpeed: number,
+    burstSpeed: number,
+    startAngle: number,
+    parryEveryN: number,
+    damage = 18,
+    sourceEnemyId: string | null = null,
+    postureDamage = DEFLECT_DEFAULT_POSTURE,
+    shiftAngle = 0.28,
+  ): void {
+    const n = Math.max(4, Math.min(MAX_HAZARD_PROJECTILES, count | 0));
+    const step = (Math.PI * 2) / n;
+    const initSpd = Math.max(3.5, Number.isFinite(initialSpeed) ? initialSpeed : 10.8);
+    const burstSpd = Math.max(4.0, Number.isFinite(burstSpeed) ? burstSpeed : 11.2);
+    // Decelerate cleanly to DELAYED_BLOOM_MIN_SPEED right at ~3.5 units from origin.
+    const decel = (initSpd * initSpd) / (2 * DELAYED_BLOOM_STOP_DIST);
+    const stopTime = Math.max(0.22, (initSpd - DELAYED_BLOOM_MIN_SPEED) / decel);
+    const bloomDelay = stopTime + DELAYED_BLOOM_HANG_TIME;
+    const safeShift = Number.isFinite(shiftAngle) ? shiftAngle : 0.28;
+
+    for (let i = 0; i < n; i++) {
+      const ang = startAngle + i * step;
+      const parryable = parryEveryN > 0 && i % parryEveryN === 0;
+      const slot = this.spawnProjectile(
+        x,
+        z,
+        Math.cos(ang) * initSpd,
+        Math.sin(ang) * initSpd,
+        parryable,
+        damage,
+        0.28,
+        5.4,
+        sourceEnemyId,
+        postureDamage,
+      );
+      if (slot) {
+        slot.accel = -decel;
+        slot.minSpeed = DELAYED_BLOOM_MIN_SPEED;
+        slot.maxSpeed = Math.max(initSpd, burstSpd);
+        slot.bloomDelay = bloomDelay;
+        slot.bloomBurstSpeed = burstSpd;
+        slot.bloomShiftAngle = safeShift;
+        slot.bloomTriggered = false;
+      }
+    }
+  }
+
   /** Spawn an expanding ground-hugging shockwave ring (or non-damaging AOE pushback wave). */
   public spawnShockwaveRing(
     x: number,
@@ -883,7 +1068,7 @@ export class HazardPool {
     maxRadius = 11.0,
     expandSpeed = 9.0,
     thickness = 0.65,
-    damage = 18,
+    damage = 20,
     colorHex = 0xff6238,
     pushbackImpulse = 0,
   ): void {
@@ -935,7 +1120,7 @@ export class HazardPool {
     z = 0,
     safeRadius = 13.5,
     outerRadius = 17.0,
-    damage = 14,
+    damage = 15,
     colorHex = 0xffe494,
   ): void {
     const slot = this.rings[ARENA_RING_SLOT];
@@ -970,7 +1155,7 @@ export class HazardPool {
     radius = 2.2,
     telegraphTime = 0.75,
     activeTime = 0.55,
-    damage = 16,
+    damage = 18,
     colorHex = 0xff3b2f,
   ): void {
     if (!Number.isFinite(x) || !Number.isFinite(z)) return;
@@ -985,7 +1170,7 @@ export class HazardPool {
     slot.telegraphTime = Math.max(0.1, Number.isFinite(telegraphTime) ? telegraphTime : 0.75);
     slot.activeTime = Math.max(0.1, Number.isFinite(activeTime) ? activeTime : 0.55);
     slot.elapsed = 0;
-    slot.damage = Number.isFinite(damage) ? damage : 16;
+    slot.damage = Number.isFinite(damage) ? damage : 18;
     slot.hasHitPlayer = false;
     slot.hitCooldown = 0;
     this.colorScratch.setHex(Number.isFinite(colorHex) ? colorHex : 0xff3b2f);
@@ -1041,7 +1226,7 @@ export class HazardPool {
     radius = 2.15,
     telegraphTime = 1.22,
     colorHex = 0xffcf66,
-    damage = 21,
+    damage = 23,
   ): void {
     if (!Number.isFinite(x) || !Number.isFinite(z)) return;
     const slot = this.acquireZoneSlot();
@@ -1055,7 +1240,7 @@ export class HazardPool {
     slot.telegraphTime = Math.max(0.32, Number.isFinite(telegraphTime) ? telegraphTime : 1.22);
     slot.activeTime = METEOR_IMPACT_BURST_TIME;
     slot.elapsed = 0;
-    slot.damage = Number.isFinite(damage) ? damage : 21;
+    slot.damage = Number.isFinite(damage) ? damage : 23;
     slot.hasHitPlayer = false;
     slot.hitCooldown = 0;
     this.colorScratch.setHex(Number.isFinite(colorHex) ? colorHex : 0xffcf66);
@@ -1074,7 +1259,7 @@ export class HazardPool {
     length = 10.0,
     telegraphTime = 0.7,
     activeTime = 0.45,
-    damage = 18,
+    damage = 20,
     colorHex = 0xffd268,
   ): void {
     if (!Number.isFinite(x) || !Number.isFinite(z)) return;
@@ -1088,12 +1273,12 @@ export class HazardPool {
     slot.x = x;
     slot.z = z;
     slot.rotY = Number.isFinite(rotY) ? rotY : 0;
-    slot.width = Math.max(0.4, Number.isFinite(width) ? width : 1.6);
+    slot.width = Math.max(0.24, Number.isFinite(width) ? width : 1.6);
     slot.length = Math.max(1.0, Number.isFinite(length) ? length : 10.0);
     slot.telegraphTime = Math.max(0.1, Number.isFinite(telegraphTime) ? telegraphTime : 0.7);
     slot.activeTime = Math.max(0.1, Number.isFinite(activeTime) ? activeTime : 0.45);
     slot.elapsed = 0;
-    slot.damage = Number.isFinite(damage) ? damage : 18;
+    slot.damage = Number.isFinite(damage) ? damage : 20;
     slot.hasHitPlayer = false;
     slot.hitCooldown = 0;
     this.colorScratch.setHex(Number.isFinite(colorHex) ? colorHex : 0xffd268);
@@ -1105,7 +1290,7 @@ export class HazardPool {
 
   /**
    * Configure up to `4` rotating laser beams pivoting around `(anchorX, anchorZ)` at `angularSpeed`
-   * (e.g. Spire Vanguard Phase 2 Sun-Clock Banner: 2 opposing golden hands, escalating to 3 below 25% HP).
+   * (Spire Vanguard Phase 2 Sun-Clock: 2 -> 3 beams; Pale Sovereign Phase 2/3 Overcharged Sun-Clock: 3 -> 4 beams).
    * Reuses the top 4 reserved slots of the instanced beam-lane mesh (zero extra draw calls / allocations).
    */
   public setRotatingBeams(
@@ -1116,7 +1301,7 @@ export class HazardPool {
     length = 16.5,
     width = 1.05,
     angularSpeed = 0.42,
-    damage = 18,
+    damage = 20,
     colorHex = 0xffd45c,
     telegraphTime = 0.95,
     initialAngle?: number,
@@ -1131,9 +1316,17 @@ export class HazardPool {
     const safeWidth = Math.max(0.55, Number.isFinite(width) ? width : 1.05);
     const safeSpeed = Number.isFinite(angularSpeed) ? angularSpeed : 0.42;
     const safeTele = Math.max(0.25, Number.isFinite(telegraphTime) ? telegraphTime : 0.95);
-    const safeDmg = Number.isFinite(damage) ? damage : 18;
+    const safeDmg = Number.isFinite(damage) ? damage : 20;
 
-    // Preserve live sweep phase when escalating beam count (e.g. 2 -> 3 beams at <25% HP).
+    // Count previously active rotating beams so upgrading count (2->3 or 3->4) cleanly re-telegraphs all arms in sync.
+    let prevActiveCount = 0;
+    for (let k = 0; k < MAX_ROTATING_BEAMS; k++) {
+      const s = this.beamLanes[ROTATING_BEAM_SLOT_START + k];
+      if (s.active && s.rotating) prevActiveCount += 1;
+    }
+    const countChanged = prevActiveCount !== clampedCount;
+
+    // Preserve live sweep phase when escalating beam count (e.g. 2 -> 3 or 3 -> 4 beams).
     const firstSlot = this.beamLanes[ROTATING_BEAM_SLOT_START];
     const baseAngle =
       initialAngle !== undefined && Number.isFinite(initialAngle)
@@ -1141,8 +1334,6 @@ export class HazardPool {
         : firstSlot.active && firstSlot.rotating
           ? firstSlot.beamAngle
           : 0;
-    const preserveElapsed =
-      firstSlot.active && firstSlot.rotating ? Math.min(firstSlot.elapsed, safeTele + 0.25) : 0;
 
     this.colorScratch.setHex(Number.isFinite(colorHex) ? colorHex : 0xffd45c);
     this.clampColorLuminance(this.colorScratch, MAX_HAZARD_LUMA);
@@ -1175,8 +1366,7 @@ export class HazardPool {
       slot.length = safeLen;
       slot.telegraphTime = safeTele;
       slot.activeTime = 9999;
-      slot.elapsed = wasActive ? slot.elapsed : preserveElapsed > 0 ? Math.min(0, safeTele - 0.55) : 0;
-      if (slot.elapsed < 0) slot.elapsed = 0;
+      slot.elapsed = wasActive && !countChanged ? slot.elapsed : 0;
       slot.damage = safeDmg;
       slot.hasHitPlayer = false;
       slot.hitCooldown = 0;
@@ -1210,12 +1400,33 @@ export class HazardPool {
     length = 18.0,
     telegraphTime = 1.58,
     activeTime = 0.22,
-    damage = 20,
+    damage = 22,
     colorHex = 0xffd45c,
   ): void {
     const clampedTele = Math.max(1.45, Math.min(1.75, Number.isFinite(telegraphTime) ? telegraphTime : 1.58));
     const clampedActive = Math.max(0.16, Math.min(0.32, Number.isFinite(activeTime) ? activeTime : 0.22));
     this.spawnGroundLine(x, z, rotY, width, length, clampedTele, clampedActive, damage, colorHex);
+  }
+
+  /**
+   * Spawn a razor-thin fast iaido blade-flurry slash line (`width ~0.38`, `telegraph 0.85s-1.00s`,
+   * high-contrast crimson-white blade sheen `#ff7b5c`). Reuses the instanced beam-lane pool (zero extra draw calls).
+   */
+  public spawnBladeFlurryLine(
+    x: number,
+    z: number,
+    rotY: number,
+    width = 0.38,
+    length = 18.0,
+    telegraphTime = 0.90,
+    activeTime = 0.16,
+    damage = 20,
+    colorHex = 0xff7b5c,
+  ): void {
+    const clampedWidth = Math.max(0.28, Math.min(0.55, Number.isFinite(width) ? width : 0.38));
+    const clampedTele = Math.max(0.82, Math.min(1.05, Number.isFinite(telegraphTime) ? telegraphTime : 0.90));
+    const clampedActive = Math.max(0.12, Math.min(0.24, Number.isFinite(activeTime) ? activeTime : 0.16));
+    this.spawnGroundLine(x, z, rotY, clampedWidth, length, clampedTele, clampedActive, damage, colorHex);
   }
 
   /**
@@ -1232,7 +1443,7 @@ export class HazardPool {
     baseAngle = 0,
     telegraphTime = 1.55,
     colorHex = 0xffcf66,
-    damage = 20,
+    damage = 22,
   ): void {
     if (!Number.isFinite(centerX) || !Number.isFinite(centerZ)) return;
     const count = Math.max(2, Math.min(MAX_BEAM_LANES, laneCount | 0));
@@ -1496,11 +1707,43 @@ export class HazardPool {
         continue;
       }
 
+      p.age += dt;
+      if (!p.friendly) {
+        // Touhou per-bullet kinematics: delayed bloom snap, smooth curving arcs, and speed ramp/slowdown (zero allocs).
+        if (p.bloomDelay > 0 && !p.bloomTriggered && p.age >= p.bloomDelay) {
+          p.bloomTriggered = true;
+          const curAng = Math.atan2(p.vz, p.vx) + p.bloomShiftAngle;
+          p.speed = p.bloomBurstSpeed;
+          p.vx = Math.cos(curAng) * p.speed;
+          p.vz = Math.sin(curAng) * p.speed;
+          p.accel = 0;
+        } else {
+          if (p.angularVel !== 0) {
+            const dAng = p.angularVel * dt;
+            const c = Math.cos(dAng);
+            const s = Math.sin(dAng);
+            const nvx = p.vx * c - p.vz * s;
+            const nvz = p.vx * s + p.vz * c;
+            p.vx = nvx;
+            p.vz = nvz;
+          }
+          if (p.accel !== 0) {
+            const newSpeed = Math.max(p.minSpeed, Math.min(p.maxSpeed, p.speed + p.accel * dt));
+            if (p.speed > 0.0001) {
+              const ratio = newSpeed / p.speed;
+              p.vx *= ratio;
+              p.vz *= ratio;
+            }
+            p.speed = newSpeed;
+          }
+        }
+      }
+
       p.x += p.vx * dt;
       p.z += p.vz * dt;
       p.life -= dt;
 
-      if (p.life <= 0 || collision.overlaps(p.x, p.z, p.radius * 0.55)) {
+      if (p.life <= 0 || collision.overlaps(p.x, p.z, p.radius * 0.50)) {
         p.active = false;
         pos.set(0, -100, 0);
         scl.set(0, 0, 0);
@@ -1513,6 +1756,7 @@ export class HazardPool {
         const dx = px - p.x;
         const dz = pz - p.z;
         const dist = Math.hypot(dx, dz);
+        const coreHitRadius = p.radius * TOUHOU_CORE_HITBOX_RATIO;
 
         // Parryable electric cyan orb: deflect straight back at the firing enemy at 1.8x speed!
         if (p.parryable && player.isParryActive && dist < DEFLECT_RANGE) {
@@ -1540,7 +1784,11 @@ export class HazardPool {
 
           p.friendly = true;
           p.parryable = false;
-          p.speed = p.speed * DEFLECT_SPEED_MULT;
+          p.angularVel = 0;
+          p.accel = 0;
+          p.bloomDelay = 0;
+          p.bloomTriggered = true;
+          p.speed = Math.max(8.5, p.speed) * DEFLECT_SPEED_MULT;
           p.vx = dirX * p.speed;
           p.vz = dirZ * p.speed;
           p.life = 2.6;
@@ -1548,7 +1796,7 @@ export class HazardPool {
           p.damage = Math.max(DEFLECT_MIN_DAMAGE, Math.round(p.damage * DEFLECT_DAMAGE_MULT));
           p.postureDamage = Math.max(DEFLECT_DEFAULT_POSTURE, p.postureDamage);
           player.onParryDeflect(p.x, p.z, dirX, dirZ);
-        } else if (!player.isDashing && dist < player.radius + p.radius) {
+        } else if (!player.isDashing && dist < player.radius + coreHitRadius) {
           p.active = false;
           const kx = dist > 0.0001 ? dx / dist : 0;
           const kz = dist > 0.0001 ? dz / dist : 1;
@@ -1608,7 +1856,8 @@ export class HazardPool {
 
         const flicker = Math.sin(this.pulseClock * 22 + i * 2.13);
         const wobble = Math.cos(this.pulseClock * 31 + i * 1.47);
-        const baseScale = p.friendly ? 1.15 : p.parryable ? 1.08 : 1.02;
+        const geoNorm = 0.32 / 0.56;
+        const baseScale = (p.friendly ? 1.15 : p.parryable ? 1.08 : 1.02) * geoNorm;
         const radial = 0.65 * baseScale * (1.0 + 0.12 * wobble);
         const stretch = 2.4 * baseScale * (1.0 + 0.14 * flicker);
         scl.set(radial, radial, stretch);
@@ -1633,8 +1882,12 @@ export class HazardPool {
         this.safeSetColorAt(this.projectileMesh, i, col);
       } else {
         quat.identity();
-        const pulse = 0.92 + 0.12 * Math.sin(this.pulseClock * 18 + i * 1.3);
-        const baseScale = p.friendly ? 1.18 : p.parryable ? 1.26 : 0.96;
+        const isHangingBloom = p.bloomDelay > 0 && !p.bloomTriggered && p.speed <= 0.25;
+        const pulse = isHangingBloom
+          ? 0.96 + 0.14 * Math.sin(this.pulseClock * 28 + i * 1.1)
+          : 0.94 + 0.08 * Math.sin(this.pulseClock * 18 + i * 1.3);
+        // Crisp Touhou bullet cores (scale ~0.42-0.52 on radius-0.56 sphere) with tighter 0.68x fairness hitbox.
+        const baseScale = p.friendly ? 0.54 : p.parryable ? 0.51 : 0.44;
         scl.setScalar(baseScale * pulse);
         mat.compose(pos, quat, scl);
         this.safeSetMatrixAt(this.projectileMesh, i, mat);
@@ -1643,6 +1896,14 @@ export class HazardPool {
           col.setRGB(COL_GOLD_R, COL_GOLD_G, COL_GOLD_B);
         } else if (p.parryable) {
           col.setRGB(COL_CYAN_R, COL_CYAN_G, COL_CYAN_B);
+        } else if (isHangingBloom) {
+          // Suspended Delayed Bloom orbs gleam warm amber-crimson right before snapping outward!
+          const gleam = 0.5 + 0.5 * Math.sin(this.pulseClock * 24 + i);
+          col.setRGB(
+            COL_CRIMSON_R,
+            COL_CRIMSON_G + 0.34 * gleam,
+            COL_CRIMSON_B + 0.14 * gleam,
+          );
         } else {
           col.setRGB(COL_CRIMSON_R, COL_CRIMSON_G, COL_CRIMSON_B);
         }
@@ -2107,10 +2368,17 @@ export class HazardPool {
       if (isTelegraph) {
         const prog = Math.max(0, Math.min(1, b.elapsed / b.telegraphTime));
         const finalSnap = prog > 0.82 ? (prog - 0.82) / 0.18 : 0;
-        const pulse = 0.72 + 0.28 * Math.sin(this.pulseClock * (16 + prog * 22) + i);
-        const cr = Math.min(1.0, (COL_TELE_AMBER_R + (COL_TELE_CRIMS_R - COL_TELE_AMBER_R) * prog) * pulse + finalSnap * 0.18);
-        const cg = Math.min(1.0, (COL_TELE_AMBER_G + (COL_TELE_CRIMS_G - COL_TELE_AMBER_G) * prog) * pulse + finalSnap * 0.14);
-        const cb = Math.min(1.0, (COL_TELE_AMBER_B + (COL_TELE_CRIMS_B - COL_TELE_AMBER_B) * prog) * pulse + finalSnap * 0.12);
+        const isRazorBlade = !b.rotating && b.width <= 0.55;
+        const pulse = 0.72 + 0.28 * Math.sin(this.pulseClock * (isRazorBlade ? 26 + prog * 28 : 16 + prog * 22) + i);
+        const cr = isRazorBlade
+          ? Math.min(1.0, (b.r * 0.78 + 0.22 * prog) * pulse + finalSnap * 0.28)
+          : Math.min(1.0, (COL_TELE_AMBER_R + (COL_TELE_CRIMS_R - COL_TELE_AMBER_R) * prog) * pulse + finalSnap * 0.18);
+        const cg = isRazorBlade
+          ? Math.min(1.0, (b.g * 0.72 + 0.34 * prog) * pulse + finalSnap * 0.36)
+          : Math.min(1.0, (COL_TELE_AMBER_G + (COL_TELE_CRIMS_G - COL_TELE_AMBER_G) * prog) * pulse + finalSnap * 0.14);
+        const cb = isRazorBlade
+          ? Math.min(1.0, (b.b * 0.72 + 0.42 * prog) * pulse + finalSnap * 0.42)
+          : Math.min(1.0, (COL_TELE_AMBER_B + (COL_TELE_CRIMS_B - COL_TELE_AMBER_B) * prog) * pulse + finalSnap * 0.12);
 
         // 1. Bordered corridor outline showing exact beam width & length.
         pos.set(b.x, groundY + 0.10, -b.z);
@@ -2120,21 +2388,26 @@ export class HazardPool {
         col.setRGB(cr, cg, cb);
         this.safeSetColorAt(this.beamCorridorMesh, i, col);
 
-        // 2. Thin glowing center charge line thickening subtly toward detonation.
+        // 2. Thin glowing center charge line thickening subtly toward detonation (high-contrast crimson-white sheen on razor blade lines).
         pos.set(b.x, groundY + 0.12, -b.z);
-        scl.set(b.width * (0.07 + 0.18 * prog + 0.10 * finalSnap), 1, b.length * (0.35 + 0.65 * prog));
+        const coreWidthFrac = isRazorBlade
+          ? 0.24 + 0.34 * prog + 0.26 * finalSnap
+          : 0.07 + 0.18 * prog + 0.10 * finalSnap;
+        const coreLenFrac = isRazorBlade ? 0.55 + 0.45 * prog : 0.35 + 0.65 * prog;
+        scl.set(b.width * coreWidthFrac, 1, b.length * coreLenFrac);
         mat.compose(pos, quat, scl);
         this.safeSetMatrixAt(this.beamCoreMesh, i, mat);
         col.setRGB(
-          Math.min(1.0, cr * 0.9 + 0.16 + finalSnap * 0.12),
-          Math.min(1.0, cg * 0.9 + 0.12 + finalSnap * 0.12),
-          Math.min(1.0, cb * 0.9 + 0.08 + finalSnap * 0.10),
+          Math.min(1.0, cr * 0.92 + (isRazorBlade ? 0.26 : 0.16) + finalSnap * 0.14),
+          Math.min(1.0, cg * 0.92 + (isRazorBlade ? 0.28 : 0.12) + finalSnap * 0.20),
+          Math.min(1.0, cb * 0.92 + (isRazorBlade ? 0.28 : 0.08) + finalSnap * 0.24),
         );
         this.safeSetColorAt(this.beamCoreMesh, i, col);
       } else if (isLive) {
         const liveElapsed = b.elapsed - b.telegraphTime;
         const flash = liveElapsed < 0.16 ? 1.0 - liveElapsed / 0.16 : 0;
         const rotPulse = b.rotating ? 0.86 + 0.12 * Math.sin(this.pulseClock * 14 + i * 1.7) : 1.0;
+        const isRazorBlade = !b.rotating && b.width <= 0.55;
 
         // Crisp corridor border lit brightly (luminance clamped <= 1.05 in safeSetColorAt).
         pos.set(b.x, groundY + 0.10, -b.z);
@@ -2142,21 +2415,21 @@ export class HazardPool {
         mat.compose(pos, quat, scl);
         this.safeSetMatrixAt(this.beamCorridorMesh, i, mat);
         col.setRGB(
-          Math.min(1.0, b.r * rotPulse + flash * 0.32),
-          Math.min(1.0, b.g * rotPulse + flash * 0.32),
-          Math.min(1.0, b.b * rotPulse + flash * 0.32),
+          Math.min(1.0, b.r * rotPulse + flash * (isRazorBlade ? 0.42 : 0.32)),
+          Math.min(1.0, b.g * rotPulse + flash * (isRazorBlade ? 0.45 : 0.32)),
+          Math.min(1.0, b.b * rotPulse + flash * (isRazorBlade ? 0.48 : 0.32)),
         );
         this.safeSetColorAt(this.beamCorridorMesh, i, col);
 
         // Center beam snaps bright across the corridor interior on detonation.
         pos.set(b.x, groundY + 0.13, -b.z);
-        scl.set(b.width * (b.rotating ? 0.82 : 0.92 - 0.16 * (1 - flash)), 1, b.length);
+        scl.set(b.width * (b.rotating ? 0.82 : isRazorBlade ? 1.0 : 0.92 - 0.16 * (1 - flash)), 1, b.length);
         mat.compose(pos, quat, scl);
         this.safeSetMatrixAt(this.beamCoreMesh, i, mat);
         col.setRGB(
-          Math.min(1.0, (b.r + 0.20) * rotPulse + flash * 0.38),
-          Math.min(1.0, (b.g + 0.18) * rotPulse + flash * 0.38),
-          Math.min(1.0, (b.b + 0.14) * rotPulse + flash * 0.38),
+          Math.min(1.0, (b.r + (isRazorBlade ? 0.30 : 0.20)) * rotPulse + flash * 0.42),
+          Math.min(1.0, (b.g + (isRazorBlade ? 0.38 : 0.18)) * rotPulse + flash * 0.44),
+          Math.min(1.0, (b.b + (isRazorBlade ? 0.42 : 0.14)) * rotPulse + flash * 0.46),
         );
         this.safeSetColorAt(this.beamCoreMesh, i, col);
       } else {

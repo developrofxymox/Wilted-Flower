@@ -160,12 +160,22 @@ export interface BlightClone {
   vy: number;
   aimX: number;
   aimY: number;
-  state: 'telegraph' | 'attack' | 'recover';
+  state: 'stalk' | 'windup' | 'lunge' | 'recover';
   stateTimer: number;
+  attackCooldown: number;
+  attackKind: 'lunge' | 'bolt';
+  orbitAngle: number;
+  orbitRadius: number;
+  orbitDir: number;
+  arenaX: number;
+  arenaZ: number;
+  arenaRadius: number;
+  moveSpeed: number;
   telegraphDuration: number;
   attackDuration: number;
   attackHitRadius: number;
   damage: number;
+  boltDamage: number;
   hasHitPlayer: boolean;
   lastHitSwingId: number;
   lifeTimer: number;
@@ -337,12 +347,22 @@ export class EnemyManager implements HazardEnemyBridge {
         vy: 0,
         aimX: 0,
         aimY: 1,
-        state: 'telegraph',
+        state: 'stalk',
         stateTimer: 0,
-        telegraphDuration: 0.6,
+        attackCooldown: 1.6,
+        attackKind: 'lunge',
+        orbitAngle: 0,
+        orbitRadius: 6.4,
+        orbitDir: 1,
+        arenaX: 0,
+        arenaZ: 0,
+        arenaRadius: 17.5,
+        moveSpeed: 5.4,
+        telegraphDuration: 0.55,
         attackDuration: 0.22,
-        attackHitRadius: 2.0,
-        damage: 16,
+        attackHitRadius: 2.05,
+        damage: 17,
+        boltDamage: 14,
         hasHitPlayer: false,
         lastHitSwingId: -1,
         lifeTimer: 0,
@@ -400,11 +420,12 @@ export class EnemyManager implements HazardEnemyBridge {
       onShatterBlightClones: (spawnPools) => {
         this.shatterAllBlightClones(spawnPools);
       },
-      onPlantSunBanner: (bx, bz, beamCount, arenaRadius) => {
-        this.plantSunBanner(bx, bz, beamCount, arenaRadius);
+      hasActiveBlightClones: () => this.hasActiveBlightClones(),
+      onPlantSunBanner: (bx, bz, beamCount, arenaRadius, maxHits, angularSpeed, damage, colorHex) => {
+        this.plantSunBanner(bx, bz, beamCount, arenaRadius, maxHits, angularSpeed, damage, colorHex);
       },
-      onUpdateSunBannerBeams: (beamCount, arenaRadius) => {
-        this.updateSunBannerBeams(beamCount, arenaRadius);
+      onUpdateSunBannerBeams: (beamCount, arenaRadius, angularSpeed, damage, colorHex) => {
+        this.updateSunBannerBeams(beamCount, arenaRadius, angularSpeed, damage, colorHex);
       },
       onShatterSunBanner: (dealBossPosture) => {
         this.shatterSunBanner(dealBossPosture);
@@ -860,8 +881,51 @@ export class EnemyManager implements HazardEnemyBridge {
       // Move and settle against trees / buildings / boulders directly in-place (zero allocation).
       // Skip velocity integration & ground wall collision while Sky-Joust / Sun-Clock leap controls position directly.
       if (!enemy.bossController?.controlsPositionDirectly) {
+        const prevX = enemy.x;
+        const prevY = enemy.y;
         enemy.x += (enemy.vx + enemy.kbx) * dt;
         enemy.y += (enemy.vy + enemy.kby) * dt;
+
+        // No dash-through phasing for The Ronin's melee lunges/dash-cuts: clamp cleanly at melee spacing (>= 1.65u).
+        if (enemy.bossController?.shouldPreventPassThrough) {
+          const minSpacing = 1.65;
+          const relX = enemy.x - px;
+          const relY = enemy.y - py;
+          const postDist = Math.hypot(relX, relY);
+          const stepX = enemy.x - prevX;
+          const stepY = enemy.y - prevY;
+          const prevToPlayerX = px - prevX;
+          const prevToPlayerY = py - prevY;
+          const prevDist = Math.hypot(prevToPlayerX, prevToPlayerY);
+          const crossedPast =
+            prevDist > 0.001 &&
+            stepX * prevToPlayerX + stepY * prevToPlayerY > 0 &&
+            (px - enemy.x) * prevToPlayerX + (py - enemy.y) * prevToPlayerY < 0;
+
+          if (postDist < minSpacing || crossedPast) {
+            let awayX: number;
+            let awayY: number;
+            if (prevDist > 0.001) {
+              awayX = (prevX - px) / prevDist;
+              awayY = (prevY - py) / prevDist;
+            } else if (postDist > 0.001) {
+              awayX = relX / postDist;
+              awayY = relY / postDist;
+            } else {
+              awayX = 0;
+              awayY = 1;
+            }
+            enemy.x = px + awayX * minSpacing;
+            enemy.y = py + awayY * minSpacing;
+            // Zero out any remaining velocity component driving inward toward the player.
+            const inwardVel = enemy.vx * -awayX + enemy.vy * -awayY;
+            if (inwardVel > 0) {
+              enemy.vx += awayX * inwardVel;
+              enemy.vy += awayY * inwardVel;
+            }
+          }
+        }
+
         this.engine.collision.resolve(enemy, archetype.radius);
 
         // Friction so lunge / chase velocities ease out instead of sliding forever.
@@ -904,7 +968,9 @@ export class EnemyManager implements HazardEnemyBridge {
             const rd = Math.hypot(rdx, rdy);
             const rnx = rd > 0.0001 ? rdx / rd : 0;
             const rny = rd > 0.0001 ? rdy / rd : 1;
-            this.engine.onMeleeParry(rnx, rny);
+            // Ronin steel clash drives the player cleanly back ~4.6 units across the clearing.
+            const parryPush = enemy.bossController?.def.id === 'ronin' ? 30.0 : 0;
+            this.engine.onMeleeParry(rnx, rny, parryPush);
             this.spawnClashSpark(px, py, enemy.x, enemy.y);
             if (enemy.bossController) {
               this.bossCtxScratch.playerX = px;
@@ -1017,6 +1083,7 @@ export class EnemyManager implements HazardEnemyBridge {
         this.spawnShockwave(boss.x, boss.y, 0.36, 0.95, 0.62);
       } else if (cloneCursor < MAX_BLIGHT_CLONES) {
         const clone = this.blightClones[cloneCursor];
+        const slotIdx = cloneCursor;
         cloneCursor += 1;
         clone.active = true;
         clone.x = tx;
@@ -1028,17 +1095,26 @@ export class EnemyManager implements HazardEnemyBridge {
         const toPLen = Math.hypot(toPx, toPz) || 1;
         clone.aimX = toPx / toPLen;
         clone.aimY = toPz / toPLen;
-        // Staggered scissor-dashes toward the player (Phase 2 tightens cadence slightly).
-        const stagger = cloneCursor * (phaseIndex >= 1 ? 0.14 : 0.18);
-        clone.telegraphDuration = 0.56 + stagger;
-        clone.state = 'telegraph';
-        clone.stateTimer = clone.telegraphDuration;
+        clone.state = 'stalk';
+        clone.stateTimer = 0;
+        // Stagger initial attack cooldown per clone index so they flank & pressure without firing on the exact same frame.
+        clone.attackCooldown = 0.72 + slotIdx * 0.58 + this.nextSparkRand() * 0.14;
+        clone.attackKind = slotIdx % 2 === 0 ? 'lunge' : 'bolt';
+        clone.orbitAngle = Math.atan2(tz - pz, tx - px);
+        clone.orbitRadius = 5.6 + (slotIdx % 3) * 0.9; // 5.6 - 7.4 units (within 5.5 - 7.5 flanking band)
+        clone.orbitDir = phaseIndex >= 1 ? 1 : -1;
+        clone.arenaX = arenaX;
+        clone.arenaZ = arenaZ;
+        clone.arenaRadius = arenaRadius;
+        clone.moveSpeed = phaseIndex >= 1 ? 6.2 : 5.4;
+        clone.telegraphDuration = 0.55;
         clone.attackDuration = 0.22;
         clone.attackHitRadius = 2.05;
-        clone.damage = phaseIndex >= 1 ? 17 : 15;
+        clone.damage = phaseIndex >= 1 ? 19 : 17;
+        clone.boltDamage = phaseIndex >= 1 ? 16 : 14;
         clone.hasHitPlayer = false;
         clone.lastHitSwingId = -1;
-        clone.lifeTimer = 3.2;
+        clone.lifeTimer = 11.0;
         clone.shimmerPhase = s * 1.9 + this.nextSparkRand() * Math.PI;
         this.engine.collision.resolve(clone, 0.85);
         this.spawnShockwave(clone.x, clone.y, 0.44, 0.50, 0.48);
@@ -1060,7 +1136,13 @@ export class EnemyManager implements HazardEnemyBridge {
     }
   }
 
-  /** Advance pre-allocated Blight Clones: telegraph -> scissor-dash lunge -> recover -> dissolve (zero allocs). */
+  /**
+   * Advance pre-allocated Blight Clones with persistent 11.0s lifetime and active flanking AI
+   * (`'stalk' | 'windup' | 'lunge' | 'recover'`, zero runtime allocations):
+   * - Circle-flanks player at 5.5-7.5 units, spreading out radially to surround them.
+   * - Every 1.6s-2.2s (staggered per clone index), executes a telegraphed Scissor-Lunge (0.55s windup)
+   *   or fires a slow crimson blight bolt via HazardPool.
+   */
   private updateBlightClones(dt: number, px: number, py: number): void {
     const friction = Math.exp(-5 * dt);
     for (let i = 0; i < MAX_BLIGHT_CLONES; i++) {
@@ -1080,20 +1162,96 @@ export class EnemyManager implements HazardEnemyBridge {
       const nx = dist > 0.0001 ? dx / dist : c.aimX;
       const ny = dist > 0.0001 ? dy / dist : c.aimY;
 
-      c.stateTimer -= dt;
-      if (c.state === 'telegraph') {
+      if (c.state === 'stalk') {
+        // Actively circle-flank the player at 5.5-7.5 units, spreading radially from sibling clones.
+        c.orbitAngle += c.orbitDir * 0.68 * dt;
+        for (let j = 0; j < MAX_BLIGHT_CLONES; j++) {
+          if (j === i) continue;
+          const other = this.blightClones[j];
+          if (!other.active) continue;
+          let dAng = c.orbitAngle - other.orbitAngle;
+          while (dAng > Math.PI) dAng -= Math.PI * 2;
+          while (dAng < -Math.PI) dAng += Math.PI * 2;
+          if (Math.abs(dAng) < 1.85) {
+            const pushDir = dAng >= 0 ? 1 : -1;
+            c.orbitAngle += pushDir * 1.45 * dt;
+          }
+        }
+
+        let targetX = px + Math.cos(c.orbitAngle) * c.orbitRadius;
+        let targetY = py + Math.sin(c.orbitAngle) * c.orbitRadius;
+        const safeArenaR = Math.max(5.5, c.arenaRadius - 1.5);
+        const aox = targetX - c.arenaX;
+        const aoy = targetY - c.arenaZ;
+        const aod = Math.hypot(aox, aoy);
+        if (aod > safeArenaR && aod > 0.0001) {
+          const s = safeArenaR / aod;
+          targetX = c.arenaX + aox * s;
+          targetY = c.arenaZ + aoy * s;
+        }
+
+        const tdx = targetX - c.x;
+        const tdy = targetY - c.y;
+        const tDist = Math.hypot(tdx, tdy);
+        if (tDist > 0.25) {
+          const spd = Math.min(c.moveSpeed, tDist * 4.0);
+          c.vx = (tdx / tDist) * spd;
+          c.vy = (tdy / tDist) * spd;
+        } else {
+          c.vx *= friction;
+          c.vy *= friction;
+        }
+        c.aimX = nx;
+        c.aimY = ny;
+
+        c.attackCooldown -= dt;
+        if (c.attackCooldown <= 0) {
+          // Alternate/roll between telegraphed Scissor-Lunge (0.55s windup) and slow crimson blight bolt.
+          const preferLunge = dist <= 8.8 && this.nextSparkRand() < 0.56;
+          c.attackKind = preferLunge ? 'lunge' : 'bolt';
+          c.state = 'windup';
+          c.telegraphDuration = c.attackKind === 'lunge' ? 0.55 : 0.50;
+          c.stateTimer = c.telegraphDuration;
+          c.vx = 0;
+          c.vy = 0;
+        }
+      } else if (c.state === 'windup') {
+        c.stateTimer -= dt;
         c.vx = 0;
         c.vy = 0;
         c.aimX = nx;
         c.aimY = ny;
         if (c.stateTimer <= 0) {
-          c.state = 'attack';
-          c.stateTimer = c.attackDuration;
-          c.hasHitPlayer = false;
-          c.vx = nx * 21.5;
-          c.vy = ny * 21.5;
+          if (c.attackKind === 'lunge') {
+            c.state = 'lunge';
+            c.stateTimer = c.attackDuration;
+            c.hasHitPlayer = false;
+            c.vx = nx * 21.5;
+            c.vy = ny * 21.5;
+          } else {
+            // Fire a slow crimson blight bolt via HazardPool (unparryable crimson orb).
+            const boltSpeed = 6.8;
+            this.engine.hazardPool.spawnProjectile(
+              c.x + nx * 0.55,
+              c.y + ny * 0.55,
+              nx * boltSpeed,
+              ny * boltSpeed,
+              false,
+              c.boltDamage,
+              0.34,
+              4.0,
+              null,
+              35,
+              'orb',
+            );
+            c.state = 'recover';
+            c.stateTimer = 0.42;
+            c.vx = 0;
+            c.vy = 0;
+          }
         }
-      } else if (c.state === 'attack') {
+      } else if (c.state === 'lunge') {
+        c.stateTimer -= dt;
         if (!c.hasHitPlayer && dist < c.attackHitRadius + PLAYER_RADIUS) {
           if (this.engine.isParryActive(true)) {
             // Parrying a clone's lunge shatters that clone cleanly without spawning a Blight Pool!
@@ -1114,36 +1272,51 @@ export class EnemyManager implements HazardEnemyBridge {
         }
         if (c.stateTimer <= 0) {
           c.state = 'recover';
-          c.stateTimer = 0.72;
+          c.stateTimer = 0.46;
           c.vx = 0;
           c.vy = 0;
         }
       } else {
+        // 'recover': brief pause, then resume circle-flanking stalk with staggered 1.6s-2.2s attack cadence!
+        c.stateTimer -= dt;
         c.vx = 0;
         c.vy = 0;
+        c.aimX = nx;
+        c.aimY = ny;
         if (c.stateTimer <= 0) {
-          c.active = false;
-          this.spawnShockwave(c.x, c.y, 0.45, 0.52, 0.48);
-          continue;
+          c.state = 'stalk';
+          c.orbitAngle = Math.atan2(c.y - py, c.x - px);
+          c.attackCooldown = 1.60 + c.index * 0.22 + this.nextSparkRand() * 0.16;
         }
       }
 
       c.x += c.vx * dt;
       c.y += c.vy * dt;
       this.engine.collision.resolve(c, 0.85);
-      c.vx *= friction;
-      c.vy *= friction;
+      if (c.state !== 'stalk') {
+        c.vx *= friction;
+        c.vy *= friction;
+      }
     }
   }
 
-  // --- Boss 4 (Spire Vanguard) Phase 2 Destructible Sun-Clock Banner (Zero Allocations) ---
+  // --- Boss 4 (Spire Vanguard) & Boss 5 (Pale Sovereign) Destructible Sun-Clock / Crown-Banner ---
 
-  private plantSunBanner(x: number, z: number, beamCount: number, arenaRadius: number): void {
+  private plantSunBanner(
+    x: number,
+    z: number,
+    beamCount: number,
+    arenaRadius: number,
+    maxHits = SUN_BANNER_MAX_HITS,
+    angularSpeed = 0.42,
+    damage = 20,
+    colorHex = 0xffd45c,
+  ): void {
     this.sunBanner.active = true;
     this.sunBanner.x = x;
     this.sunBanner.y = z;
-    this.sunBanner.hp = SUN_BANNER_MAX_HITS;
-    this.sunBanner.maxHp = SUN_BANNER_MAX_HITS;
+    this.sunBanner.hp = maxHits;
+    this.sunBanner.maxHp = maxHits;
     this.sunBanner.hitFlashTimer = 0;
     this.sunBanner.lastHitSwingId = -1;
     this.sunBanner.beamCount = beamCount;
@@ -1157,9 +1330,9 @@ export class EnemyManager implements HazardEnemyBridge {
       beamCount,
       beamLen,
       1.05,
-      0.42,
-      18,
-      0xffd45c,
+      angularSpeed,
+      damage,
+      colorHex,
       0.95,
     );
     this.spawnShockwave(x, z, 1.0, 0.88, 0.45);
@@ -1167,7 +1340,13 @@ export class EnemyManager implements HazardEnemyBridge {
     this.engine.playClang();
   }
 
-  private updateSunBannerBeams(beamCount: number, arenaRadius: number): void {
+  private updateSunBannerBeams(
+    beamCount: number,
+    arenaRadius: number,
+    angularSpeed = 0.42,
+    damage = 20,
+    colorHex = 0xffd45c,
+  ): void {
     if (!this.sunBanner.active) return;
     this.sunBanner.beamCount = beamCount;
     const beamLen = Math.max(15.0, arenaRadius);
@@ -1178,15 +1357,15 @@ export class EnemyManager implements HazardEnemyBridge {
       beamCount,
       beamLen,
       1.05,
-      0.42,
-      18,
-      0xffd45c,
+      angularSpeed,
+      damage,
+      colorHex,
       0.85,
     );
     this.spawnShockwave(this.sunBanner.x, this.sunBanner.y, 1.0, 0.90, 0.50);
   }
 
-  /** Shatter the active Sun-Banner, extinguish all rotating beams, and deal posture damage to the Vanguard. */
+  /** Shatter the active Sun-Banner / Crown-Banner, extinguish all rotating beams, and deal heavy posture damage. */
   public shatterSunBanner(dealBossPosture: boolean): void {
     if (!this.sunBanner.active) return;
     const bx = this.sunBanner.x;
@@ -1203,7 +1382,12 @@ export class EnemyManager implements HazardEnemyBridge {
     this.engine.playClang();
 
     const boss = this.getBoss();
-    if (boss && boss.bossController && boss.bossController.def.id === 'spire_vanguard') {
+    if (
+      boss &&
+      boss.bossController &&
+      (boss.bossController.def.id === 'spire_vanguard' ||
+        boss.bossController.def.id === 'pale_sovereign')
+    ) {
       boss.bossController.notifySunBannerDestroyed();
       if (dealBossPosture) {
         this.bossCtxScratch.playerX = this.engine.playerPos.x;
@@ -1211,7 +1395,11 @@ export class EnemyManager implements HazardEnemyBridge {
         this.bossCtxScratch.foundRoninShrine = this.engine.hasFoundRoninShrine();
         const postureChunk = Math.round(boss.bossController.def.maxPosture * 0.45);
         boss.bossController.addPostureDamage(postureChunk, boss, bx, bz, this.bossCtxScratch);
-        this.engine.showToast('Sun-Banner shattered!');
+        this.engine.showToast(
+          boss.bossController.def.id === 'pale_sovereign'
+            ? 'Crown-Banner shattered!'
+            : 'Sun-Banner shattered!',
+        );
       }
     }
   }
@@ -2237,6 +2425,7 @@ export class EnemyManager implements HazardEnemyBridge {
               const rdx = px - enemy.x;
               const rdy = py - enemy.y;
               const rd = Math.hypot(rdx, rdy) || 1;
+              this.engine.applyPlayerPushback((rdx / rd) * 30.0, (rdy / rd) * 30.0);
               this.engine.triggerCameraPunch(rdx / rd, rdy / rd, 0.22);
               continue;
             }
@@ -2614,7 +2803,15 @@ export class EnemyManager implements HazardEnemyBridge {
     const d = Math.hypot(dx, dy);
     const nx = d > 0.0001 ? dx / d : 0;
     const ny = d > 0.0001 ? dy / d : 1;
-    this.engine.applyPlayerKnockback(nx * PLAYER_KNOCKBACK, ny * PLAYER_KNOCKBACK);
+    const roninKnockback =
+      enemy.bossController?.activeMoveKnockbackImpulse ||
+      (enemy.bossController?.def.id === 'ronin' ? 35.0 : 0);
+    if (roninKnockback > 0) {
+      // Heavy steel knockback impulse (~4.9-5.85 units away from Ronin, resolved cleanly via CollisionSystem).
+      this.engine.applyPlayerPushback(nx * roninKnockback, ny * roninKnockback);
+    } else {
+      this.engine.applyPlayerKnockback(nx * PLAYER_KNOCKBACK, ny * PLAYER_KNOCKBACK);
+    }
     this.engine.triggerShake(0.25);
   }
 }
