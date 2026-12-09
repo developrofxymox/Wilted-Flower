@@ -457,6 +457,9 @@ export class Engine {
         this.triggerCameraPunch(-dirX, -dirZ, 0.22);
         this.playClang();
       },
+      onCameraPunch: (dirX, dirZ, amount) => {
+        this.triggerCameraPunch(dirX, dirZ, amount);
+      },
     };
 
     this.hud = new Hud(container);
@@ -818,6 +821,7 @@ export class Engine {
     // regular and overrideMaterial (charMaskRT / depthOnly) shader variants up front.
     this.hazardPool.setWarmupVisible(true);
     this.enemyLayer.setWarmupVisible(true);
+    this.player3D.setWarmupVisible(true);
     this.postProcess.invalidateSceneCache();
 
     this.renderer.compile(this.scene, this.camera);
@@ -849,6 +853,7 @@ export class Engine {
 
     this.hazardPool.setWarmupVisible(false);
     this.enemyLayer.setWarmupVisible(false);
+    this.player3D.setWarmupVisible(false);
   }
 
   /** Apply a level's theme to the lighting rig + post-process (called on load). */
@@ -1023,6 +1028,16 @@ export class Engine {
     this.triggerCameraPunch(dirX, dirY, 0.28);
     this.applyPlayerKnockback(dirX * PARRY_RECOIL_NUDGE, dirY * PARRY_RECOIL_NUDGE);
     this.playParryClang();
+  }
+
+  /** Zero-allocation world-space player blade tip lookup (for exact melee impact sparks). */
+  public getPlayerBladeTipWorld(out: THREE.Vector3): THREE.Vector3 {
+    return this.player3D.getBladeTipWorldPosition(out);
+  }
+
+  /** Ground elevation lookup at `(x, y)` (zero allocations). */
+  public getGroundHeightAt(x: number, y: number): number {
+    return this.getPlayerGroundY(x, y);
   }
 
   /** Melee hit payoff: 50ms normal / 75ms heavy-or-kill hitstop + strike-vector camera punch. */
@@ -1764,6 +1779,7 @@ export class Engine {
     const combat = this.inventory.getCombatStats();
     this.stats.applyEquipment(combat.bonusMaxHp, combat.bonusMaxStamina, combat.damageReduction);
     this.weapon.setCombat(combat.reach, combat.arcHalfAngle);
+    this.player3D.setCombatArc(combat.reach, combat.arcHalfAngle);
     this.weapon.setTint(combat.weaponTint.r, combat.weaponTint.g, combat.weaponTint.b);
     this.weapon.setWeaponAsset(`weapon_${this.inventory.equippedWeaponId}` as WeaponAssetId);
     this.enemies.swordDamage = Math.round(combat.swordDamage * this.getRunDamageMultiplier());

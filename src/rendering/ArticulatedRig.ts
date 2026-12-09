@@ -14,14 +14,41 @@ export type RigAnimationState =
   | 'stagger'
   | 'punish_recover';
 export type RigHeadStyle = 'hood_visor' | 'helm' | 'kasa' | 'hood' | 'crown';
+export type RigHeadAccessory =
+  | 'none'
+  | 'visor_rim'
+  | 'horned_greathelm'
+  | 'blind_cowl'
+  | 'wide_kasa'
+  | 'crested_helm'
+  | 'cracked_crown';
+export type RigShoulderStyle =
+  | 'standard'
+  | 'traveler_mantle'
+  | 'jagged_slab'
+  | 'ragged_shawl'
+  | 'layered_collar'
+  | 'noble_plate'
+  | 'royal_mantle';
+export type RigBackAccessory =
+  | 'standard_cloak'
+  | 'traveler_scarf'
+  | 'tattered_cape'
+  | 'shawl_strips'
+  | 'split_haori'
+  | 'banner_cape'
+  | 'royal_cloak';
 export type RigWeaponStyle =
   | 'none'
   | 'odachi'
+  | 'elongated_odachi'
   | 'cleaver'
   | 'twin_sickles'
   | 'amber_staff'
   | 'longspear'
+  | 'winged_longspear'
   | 'greatsword'
+  | 'notched_greatsword'
   | 'broken_greatsword'
   | 'crescent_shears';
 
@@ -32,6 +59,8 @@ export interface RigStyleConfig {
   shoulderWidth: number;
   /** Torso silhouette width multiplier. */
   torsoWidth: number;
+  /** Optional waist/pelvis width multiplier for crisp heroic V-taper (defaults to torsoWidth). */
+  waistWidth?: number;
   /** Optional resting forward torso hunch in radians (e.g. hunched husks). */
   hunchPitch?: number;
   /** Matte dark under-cloth / tunic / cloak hex color (default #131820). */
@@ -42,6 +71,12 @@ export interface RigStyleConfig {
   accentColor?: number;
   /** Headwear silhouette style (reusable across Traveler, Ronin, bosses, and NPCs). */
   headStyle: RigHeadStyle;
+  /** Optional modular cached headgear silhouette attachment. */
+  headAccessory?: RigHeadAccessory;
+  /** Optional modular cached shoulder silhouette style. */
+  shoulderStyle?: RigShoulderStyle;
+  /** Optional modular cached back/cloak silhouette attachment. */
+  backAccessory?: RigBackAccessory;
   /** Asymmetric left shoulder pauldron scale (0 hides left pauldron). */
   leftPauldronScale: number;
   /** Asymmetric right shoulder pauldron scale (0 hides right pauldron). */
@@ -66,19 +101,26 @@ export interface RigStyleConfig {
 
 /** Crisp moonlit cyan-white edge tint for the player's blade (#9cecff). */
 export const PLAYER_BLADE_COLOR = 0x9cecff;
+/** Crisp bright hood/visor rim tint for the player's silhouette (#c8dcf0). */
+export const PLAYER_VISOR_RIM_COLOR = 0xc8dcf0;
 
 export const PLAYER_TRAVELER_RIG_STYLE: Readonly<RigStyleConfig> = {
   heightScale: 1.0,
-  shoulderWidth: 0.25,
-  torsoWidth: 1.0,
+  shoulderWidth: 0.27,
+  torsoWidth: 1.04,
+  waistWidth: 0.84,
   clothColor: 0x131820,
   armorColor: 0xb8c8dc,
+  accentColor: 0x627c98,
   bladeColor: PLAYER_BLADE_COLOR,
   headStyle: 'hood_visor',
-  leftPauldronScale: 1.24, // Broader asymmetric shield-side silver pauldron
-  rightPauldronScale: 0.86, // Sleeker sword-arm pauldron for full slash range
-  cloakLength: 1.08,
-  cloakWidth: 1.04,
+  headAccessory: 'visor_rim',
+  shoulderStyle: 'traveler_mantle',
+  backAccessory: 'traveler_scarf',
+  leftPauldronScale: 1.28, // Layered asymmetric shield-side mantle & silver pauldron
+  rightPauldronScale: 0.82, // Sleeker sword-arm pauldron for full horizontal slash range
+  cloakLength: 1.12,
+  cloakWidth: 1.08,
   hasHipLantern: true,
   lanternColor: 0xff9900,
   attachOdachi: false,
@@ -95,6 +137,8 @@ export interface RigAnimationParams {
   stateProgress: number;
   /** Optional lower-body travel yaw offset relative to upper-body aim (radians). */
   legsYawOffset?: number;
+  /** Optional signed non-interrupting melee hit flinch (-1..+1) layered onto torso/head. */
+  hitFlinch?: number;
 }
 
 export interface ArticulatedRigJoints {
@@ -187,6 +231,60 @@ interface SharedRigGeometries {
   brokenGreatswordBlade: THREE.BufferGeometry;
   brokenGreatswordCore: THREE.BufferGeometry;
   shearBlade: THREE.BufferGeometry;
+  // Modular cached silhouette attachments (Task 2 — allocated once, shared across all rigs).
+  visorRimArch: THREE.BufferGeometry;
+  greathelmVisor: THREE.BufferGeometry;
+  greathelmHorn: THREE.BufferGeometry;
+  cowlDeepPeak: THREE.BufferGeometry;
+  blindfoldBand: THREE.BufferGeometry;
+  blindfoldTail: THREE.BufferGeometry;
+  kasaWideCone: THREE.BufferGeometry;
+  kasaRimRing: THREE.BufferGeometry;
+  kasaUnderShadow: THREE.BufferGeometry;
+  helmNobleCrest: THREE.BufferGeometry;
+  helmCheekGuard: THREE.BufferGeometry;
+  crownBranchTine: THREE.BufferGeometry;
+  crownTallSpire: THREE.BufferGeometry;
+  travelerMantleCap: THREE.BufferGeometry;
+  travelerMantleTrim: THREE.BufferGeometry;
+  jaggedSlabMain: THREE.BufferGeometry;
+  jaggedSlabRidge: THREE.BufferGeometry;
+  raggedShawlDrape: THREE.BufferGeometry;
+  haoriCollarPanel: THREE.BufferGeometry;
+  noblePauldronWing: THREE.BufferGeometry;
+  royalMantleDrape: THREE.BufferGeometry;
+  royalShoulderClasp: THREE.BufferGeometry;
+  scarfUpper: THREE.BufferGeometry;
+  scarfMid: THREE.BufferGeometry;
+  scarfLower: THREE.BufferGeometry;
+  tatteredCapeLower: THREE.BufferGeometry;
+  shawlStripUpper: THREE.BufferGeometry;
+  shawlStripMid: THREE.BufferGeometry;
+  shawlStripLower: THREE.BufferGeometry;
+  haoriTailUpper: THREE.BufferGeometry;
+  haoriTailMid: THREE.BufferGeometry;
+  haoriTailLower: THREE.BufferGeometry;
+  bannerUpper: THREE.BufferGeometry;
+  bannerMid: THREE.BufferGeometry;
+  bannerLower: THREE.BufferGeometry;
+  bannerStripe: THREE.BufferGeometry;
+  royalMantleTrim: THREE.BufferGeometry;
+  // Upgraded bespoke boss weapon geometries (allocated once).
+  notchedGreatswordGuard: THREE.BufferGeometry;
+  notchedGreatswordBlade: THREE.BufferGeometry;
+  notchedGreatswordFuller: THREE.BufferGeometry;
+  crescentShearBlade: THREE.BufferGeometry;
+  crescentShearPivot: THREE.BufferGeometry;
+  odachiLongTsuba: THREE.BufferGeometry;
+  odachiLongBlade: THREE.BufferGeometry;
+  odachiLongFuller: THREE.BufferGeometry;
+  wingedSpearShaft: THREE.BufferGeometry;
+  wingedSpearHead: THREE.BufferGeometry;
+  wingedSpearWing: THREE.BufferGeometry;
+  brokenGreatswordFloatingTip: THREE.BufferGeometry;
+  brokenGreatswordFloatingCore: THREE.BufferGeometry;
+  // Pre-allocated flat tapered crescent slash arc (Player3D strike zone indicator).
+  crescentSlashArc: THREE.BufferGeometry;
 }
 
 let cachedGeos: SharedRigGeometries | null = null;
@@ -220,6 +318,86 @@ function createTaperedPanel(
   pos.needsUpdate = true;
   geo.computeVertexNormals();
   return geo;
+}
+
+/** Build a jagged/notched bottom-hem cape panel (pivoted at y = 0, hanging down -Y). */
+function createNotchedPanel(
+  topW: number,
+  botW: number,
+  height: number,
+  depth: number,
+): THREE.BufferGeometry {
+  const hwTop = topW * 0.5;
+  const hwBot = botW * 0.5;
+  const shape = new THREE.Shape();
+  shape.moveTo(-hwTop, 0);
+  shape.lineTo(hwTop, 0);
+  shape.lineTo(hwBot, -height * 0.92);
+  shape.lineTo(hwBot * 0.62, -height * 0.72);
+  shape.lineTo(hwBot * 0.24, -height);
+  shape.lineTo(0, -height * 0.78);
+  shape.lineTo(-hwBot * 0.28, -height * 0.98);
+  shape.lineTo(-hwBot * 0.66, -height * 0.70);
+  shape.lineTo(-hwBot, -height * 0.90);
+  shape.closePath();
+  const geo = new THREE.ExtrudeGeometry(shape, { depth, bevelEnabled: false });
+  geo.translate(0, 0, -depth * 0.5);
+  return geo;
+}
+
+/**
+ * Build a flat horizontal tapered crescent ring-sector in the XZ plane (centered on +Z)
+ * with vertex colors fading from bright leading edge (1.0) to dark trailing tail (0.08).
+ * Scaled at runtime to the player's exact horizontal melee reach and arc half-angle.
+ */
+function createCrescentSlashArcGeometry(): THREE.BufferGeometry {
+  const segments = 24;
+  const halfAngle = Math.PI / 2.4; // Default 75 deg half-angle (150 deg sweep centered on +Z)
+  const positions: number[] = [];
+  const colors: number[] = [];
+  const indices: number[] = [];
+
+  for (let i = 0; i <= segments; i++) {
+    const t = i / segments; // 0 = trailing tail (-halfAngle), 1 = leading tip (+halfAngle)
+    const ang = -halfAngle + t * (halfAngle * 2);
+    const sinA = Math.sin(ang);
+    const cosA = Math.cos(ang);
+
+    // Tapered crescent belly: razor thin at tail and leading tip, widest near 0.76 of sweep.
+    const belly = Math.pow(Math.sin(t * Math.PI), 0.72) * (0.38 + 0.62 * Math.pow(t, 0.55));
+    const outerR = 0.88 + 0.12 * Math.sin(t * Math.PI);
+    const innerR = Math.max(0.46, outerR - 0.50 * belly);
+
+    // Outer vertex (bright leading rim)
+    positions.push(sinA * outerR, 0, cosA * outerR);
+    // Inner vertex (softer inner trail)
+    positions.push(sinA * innerR, 0, cosA * innerR);
+
+    // Smooth luminance taper from leading edge back to tail (clamped <= 1.0 for luma safety)
+    const leadGlow = 0.10 + 0.90 * Math.pow(t, 1.15);
+    const outerB = Math.min(1.0, leadGlow * 1.0);
+    const innerB = Math.min(0.68, leadGlow * 0.52);
+    colors.push(outerB, outerB, outerB);
+    colors.push(innerB, innerB, innerB);
+
+    if (i < segments) {
+      const base = i * 2;
+      indices.push(base, base + 1, base + 2);
+      indices.push(base + 1, base + 3, base + 2);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/** Return the shared cached flat tapered crescent slash-arc geometry (allocated once). */
+export function getCrescentSlashArcGeometry(): THREE.BufferGeometry {
+  return getSharedRigGeometries().crescentSlashArc;
 }
 
 function getSharedRigGeometries(): SharedRigGeometries {
@@ -323,6 +501,150 @@ function getSharedRigGeometries(): SharedRigGeometries {
   });
   shearBlade.translate(0, 0.28, -0.019);
 
+  // Oversized dramatic crescent shear blade (The Blind Gardener — bold curved jade silhouette)
+  const bigShearShape = new THREE.Shape();
+  bigShearShape.moveTo(-0.035, 0);
+  bigShearShape.lineTo(0.075, 0);
+  bigShearShape.lineTo(0.28, 0.48);
+  bigShearShape.lineTo(0.42, 0.96);
+  bigShearShape.lineTo(0.18, 1.32);
+  bigShearShape.lineTo(-0.08, 1.18);
+  bigShearShape.lineTo(0.18, 0.92);
+  bigShearShape.lineTo(0.11, 0.44);
+  bigShearShape.closePath();
+  const crescentShearBlade = new THREE.ExtrudeGeometry(bigShearShape, {
+    depth: 0.044,
+    bevelEnabled: false,
+  });
+  crescentShearBlade.translate(0, 0.28, -0.022);
+
+  // Wide deeply-notched glacial greatsword blade (The Hollow Sentinel)
+  const ngsShape = new THREE.Shape();
+  ngsShape.moveTo(-0.125, 0);
+  ngsShape.lineTo(0.125, 0);
+  ngsShape.lineTo(0.155, 0.36);
+  ngsShape.lineTo(0.085, 0.46); // Deep battle notch 1
+  ngsShape.lineTo(0.150, 0.62);
+  ngsShape.lineTo(0.135, 1.02);
+  ngsShape.lineTo(0.072, 1.12); // Deep battle notch 2
+  ngsShape.lineTo(0.112, 1.30);
+  ngsShape.lineTo(0.0, 1.76);
+  ngsShape.lineTo(-0.115, 1.36);
+  ngsShape.lineTo(-0.068, 1.20); // Opposing notch
+  ngsShape.lineTo(-0.145, 0.96);
+  ngsShape.lineTo(-0.140, 0.44);
+  ngsShape.closePath();
+  const notchedGreatswordBlade = new THREE.ExtrudeGeometry(ngsShape, {
+    depth: 0.064,
+    bevelEnabled: false,
+  });
+  notchedGreatswordBlade.translate(0, 0.44, -0.032);
+
+  // Elongated gracefully curved crimson-amber odachi blade (The Ronin)
+  const longOdachiShape = new THREE.Shape();
+  longOdachiShape.moveTo(-0.042, 0);
+  longOdachiShape.lineTo(0.052, 0);
+  longOdachiShape.lineTo(0.062, 0.56);
+  longOdachiShape.lineTo(0.088, 1.14);
+  longOdachiShape.lineTo(0.125, 1.62);
+  longOdachiShape.lineTo(0.152, 1.88);
+  longOdachiShape.lineTo(0.082, 1.74);
+  longOdachiShape.lineTo(0.032, 1.22);
+  longOdachiShape.lineTo(-0.012, 0.62);
+  longOdachiShape.closePath();
+  const odachiLongBlade = new THREE.ExtrudeGeometry(longOdachiShape, {
+    depth: 0.038,
+    bevelEnabled: false,
+  });
+  odachiLongBlade.translate(0, 0.44, -0.019);
+
+  // Hovering fractured tip segment for The Pale Sovereign's broken greatsword
+  const floatTipShape = new THREE.Shape();
+  floatTipShape.moveTo(-0.078, 0.06);
+  floatTipShape.lineTo(-0.015, -0.05);
+  floatTipShape.lineTo(0.035, 0.04);
+  floatTipShape.lineTo(0.082, -0.02);
+  floatTipShape.lineTo(0.0, 0.52);
+  floatTipShape.closePath();
+  const brokenGreatswordFloatingTip = new THREE.ExtrudeGeometry(floatTipShape, {
+    depth: 0.050,
+    bevelEnabled: false,
+  });
+  brokenGreatswordFloatingTip.translate(0, 0, -0.025);
+
+  // Winged spearhead side-wing geometry (The Spire Vanguard)
+  const wingShape = new THREE.Shape();
+  wingShape.moveTo(0, 0);
+  wingShape.lineTo(0.24, -0.08);
+  wingShape.lineTo(0.16, 0.16);
+  wingShape.lineTo(0, 0.26);
+  wingShape.closePath();
+  const wingedSpearWing = new THREE.ExtrudeGeometry(wingShape, {
+    depth: 0.034,
+    bevelEnabled: false,
+  });
+  wingedSpearWing.translate(0, 0, -0.017);
+
+  // Swept dorsal crest for Spire Vanguard's silver knight helm
+  const nobleCrestShape = new THREE.Shape();
+  nobleCrestShape.moveTo(0, 0);
+  nobleCrestShape.lineTo(0.18, 0.04);
+  nobleCrestShape.lineTo(0.12, 0.24);
+  nobleCrestShape.lineTo(-0.06, 0.30);
+  nobleCrestShape.lineTo(-0.28, 0.22);
+  nobleCrestShape.lineTo(-0.22, 0.02);
+  nobleCrestShape.closePath();
+  const helmNobleCrest = new THREE.ExtrudeGeometry(nobleCrestShape, {
+    depth: 0.046,
+    bevelEnabled: false,
+  });
+  helmNobleCrest.rotateY(Math.PI / 2);
+  helmNobleCrest.translate(-0.023, 0.21, 0.02);
+
+  // Swallowtail pennant lower banner (Spire Vanguard)
+  const bannerLowerShape = new THREE.Shape();
+  bannerLowerShape.moveTo(-0.22, 0);
+  bannerLowerShape.lineTo(0.22, 0);
+  bannerLowerShape.lineTo(0.26, -0.44);
+  bannerLowerShape.lineTo(0, -0.26);
+  bannerLowerShape.lineTo(-0.26, -0.44);
+  bannerLowerShape.closePath();
+  const bannerLower = new THREE.ExtrudeGeometry(bannerLowerShape, {
+    depth: 0.034,
+    bevelEnabled: false,
+  });
+  bannerLower.translate(0, 0, -0.017);
+
+  // Oversized jagged shoulder slab (Hollow Sentinel)
+  const slabShape = new THREE.Shape();
+  slabShape.moveTo(-0.18, -0.14);
+  slabShape.lineTo(0.20, -0.10);
+  slabShape.lineTo(0.26, 0.08);
+  slabShape.lineTo(0.14, 0.22);
+  slabShape.lineTo(-0.04, 0.16);
+  slabShape.lineTo(-0.18, 0.24);
+  slabShape.lineTo(-0.26, 0.04);
+  slabShape.closePath();
+  const jaggedSlabMain = new THREE.ExtrudeGeometry(slabShape, {
+    depth: 0.26,
+    bevelEnabled: false,
+  });
+  jaggedSlabMain.translate(0, 0, -0.13);
+
+  const kasaRimRing = new THREE.TorusGeometry(0.62, 0.030, 6, 16);
+  kasaRimRing.rotateX(Math.PI / 2);
+  kasaRimRing.translate(0, 0.165, 0);
+
+  const kasaUnderShadow = new THREE.CylinderGeometry(0.57, 0.57, 0.024, 14);
+  kasaUnderShadow.translate(0, 0.156, 0);
+
+  const visorRimArch = new THREE.TorusGeometry(0.155, 0.026, 6, 10, Math.PI * 1.15);
+  visorRimArch.rotateZ(-0.075 * Math.PI);
+  visorRimArch.translate(0, 0.135, 0.125);
+
+  const blindfoldBand = new THREE.CylinderGeometry(0.162, 0.162, 0.068, 10);
+  blindfoldBand.translate(0, 0.13, 0.01);
+
   cachedGeos = {
     pelvis: createShiftedGeo(new THREE.CylinderGeometry(0.16, 0.19, 0.22, 8), 0, 0.02, 0),
     belt: createShiftedGeo(new THREE.CylinderGeometry(0.195, 0.205, 0.075, 8), 0, 0.11, 0),
@@ -385,6 +707,59 @@ function getSharedRigGeometries(): SharedRigGeometries {
     brokenGreatswordBlade,
     brokenGreatswordCore: createShiftedGeo(new THREE.BoxGeometry(0.044, 1.08, 0.064), 0, 1.02, 0),
     shearBlade,
+    // Modular cached silhouette attachments
+    visorRimArch,
+    greathelmVisor: createShiftedGeo(new THREE.BoxGeometry(0.26, 0.20, 0.20), 0, 0.12, 0.09),
+    greathelmHorn: createShiftedGeo(new THREE.ConeGeometry(0.052, 0.36, 6), 0, 0.18, 0),
+    cowlDeepPeak: createShiftedGeo(new THREE.ConeGeometry(0.185, 0.46, 7), 0, 0.29, -0.06),
+    blindfoldBand,
+    blindfoldTail: createTaperedPanel(0.055, 0.032, 0.34, 0.022),
+    kasaWideCone: createShiftedGeo(new THREE.ConeGeometry(0.62, 0.23, 14), 0, 0.28, 0),
+    kasaRimRing,
+    kasaUnderShadow,
+    helmNobleCrest,
+    helmCheekGuard: createShiftedGeo(new THREE.BoxGeometry(0.24, 0.14, 0.16), 0, 0.11, 0.09),
+    crownBranchTine: createShiftedGeo(new THREE.ConeGeometry(0.028, 0.36, 5), 0, 0.18, 0),
+    crownTallSpire: createShiftedGeo(new THREE.ConeGeometry(0.038, 0.32, 4), 0, 0.16, 0),
+    travelerMantleCap: createTaperedPanel(0.32, 0.40, 0.24, 0.075),
+    travelerMantleTrim: createShiftedGeo(new THREE.BoxGeometry(0.38, 0.042, 0.095), 0, -0.22, 0.01),
+    jaggedSlabMain,
+    jaggedSlabRidge: createShiftedGeo(new THREE.ConeGeometry(0.065, 0.22, 4), 0, 0.22, 0),
+    raggedShawlDrape: createTaperedPanel(0.46, 0.56, 0.24, 0.08),
+    haoriCollarPanel: createShiftedGeo(new THREE.BoxGeometry(0.11, 0.38, 0.08), 0, 0.24, 0.155),
+    noblePauldronWing: createShiftedGeo(new THREE.BoxGeometry(0.14, 0.22, 0.06), 0, 0.10, 0),
+    royalMantleDrape: createShiftedGeo(new THREE.BoxGeometry(0.66, 0.18, 0.32), 0, 0.40, -0.04),
+    royalShoulderClasp: createShiftedGeo(new THREE.OctahedronGeometry(0.092, 0), 0, 0, 0),
+    scarfUpper: createTaperedPanel(0.14, 0.18, 0.36, 0.036),
+    scarfMid: createTaperedPanel(0.18, 0.22, 0.40, 0.032),
+    scarfLower: createTaperedPanel(0.22, 0.10, 0.42, 0.028),
+    tatteredCapeLower: createNotchedPanel(0.60, 0.72, 0.44, 0.044),
+    shawlStripUpper: createTaperedPanel(0.11, 0.10, 0.38, 0.032),
+    shawlStripMid: createTaperedPanel(0.10, 0.09, 0.40, 0.028),
+    shawlStripLower: createTaperedPanel(0.09, 0.035, 0.42, 0.024),
+    haoriTailUpper: createTaperedPanel(0.22, 0.25, 0.36, 0.040),
+    haoriTailMid: createTaperedPanel(0.25, 0.29, 0.38, 0.036),
+    haoriTailLower: createTaperedPanel(0.29, 0.34, 0.40, 0.034),
+    bannerUpper: createTaperedPanel(0.36, 0.40, 0.38, 0.038),
+    bannerMid: createTaperedPanel(0.40, 0.44, 0.42, 0.036),
+    bannerLower,
+    bannerStripe: createTaperedPanel(0.11, 0.12, 0.36, 0.046),
+    royalMantleTrim: createShiftedGeo(new THREE.BoxGeometry(0.58, 0.065, 0.06), 0, -0.04, 0.01),
+    // Upgraded bespoke boss weapons
+    notchedGreatswordGuard: createShiftedGeo(new THREE.BoxGeometry(0.54, 0.095, 0.16), 0, 0.42, 0),
+    notchedGreatswordBlade,
+    notchedGreatswordFuller: createShiftedGeo(new THREE.BoxGeometry(0.056, 1.24, 0.076), 0, 1.08, 0),
+    crescentShearBlade,
+    crescentShearPivot: createShiftedGeo(new THREE.CylinderGeometry(0.055, 0.055, 0.09, 8), 0, 0.34, 0),
+    odachiLongTsuba: createShiftedGeo(new THREE.CylinderGeometry(0.11, 0.11, 0.032, 10), 0, 0.42, 0),
+    odachiLongBlade,
+    odachiLongFuller: createShiftedGeo(new THREE.BoxGeometry(0.028, 1.25, 0.046), 0.045, 1.08, 0),
+    wingedSpearShaft: createShiftedGeo(new THREE.CylinderGeometry(0.030, 0.034, 2.28, 6), 0, 0.80, 0),
+    wingedSpearHead: createShiftedGeo(new THREE.ConeGeometry(0.078, 0.62, 4), 0, 2.22, 0),
+    wingedSpearWing,
+    brokenGreatswordFloatingTip,
+    brokenGreatswordFloatingCore: createShiftedGeo(new THREE.BoxGeometry(0.038, 0.34, 0.062), 0, 0.20, 0),
+    crescentSlashArc: createCrescentSlashArcGeometry(),
   };
 
   return cachedGeos;
@@ -553,6 +928,39 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
   return t * t * (3 - 2 * t);
 }
 
+export interface RigVisualHooks {
+  /** Blind Gardener Phase 1 secondary joined shear blade mounted on rightHandSocket. */
+  joinedShearBlade?: THREE.Object3D | null;
+  /** Blind Gardener Phase 2 split shear blade mounted on leftHandSocket. */
+  splitLeftShear?: THREE.Object3D | null;
+  /** Pale Sovereign hovering fractured greatsword tip group. */
+  floatingTipGroup?: THREE.Object3D | null;
+  /** Base local Y of Pale Sovereign's hovering broken tip. */
+  floatingTipBaseY?: number;
+  /** Ronin split haori coat-tail left/right groups for dynamic dash whip. */
+  splitTailLeft?: THREE.Object3D | null;
+  splitTailRight?: THREE.Object3D | null;
+}
+
+const BASE_RIG_DEFAULTS: Readonly<RigStyleConfig> = {
+  heightScale: 1.0,
+  shoulderWidth: 0.25,
+  torsoWidth: 1.0,
+  clothColor: 0x131820,
+  armorColor: 0xb8c8dc,
+  headStyle: 'hood_visor',
+  headAccessory: 'none',
+  shoulderStyle: 'standard',
+  backAccessory: 'standard_cloak',
+  leftPauldronScale: 1.0,
+  rightPauldronScale: 1.0,
+  cloakLength: 1.0,
+  cloakWidth: 1.0,
+  hasHipLantern: false,
+  lanternColor: 0xff9900,
+  attachOdachi: false,
+};
+
 export class ArticulatedRig {
   public readonly joints: ArticulatedRigJoints;
   public readonly root: THREE.Group;
@@ -560,6 +968,8 @@ export class ArticulatedRig {
 
   private readonly ownedMaterials: THREE.Material[];
   private readonly pelvisBaseY: number;
+  private readonly visualHooks: RigVisualHooks;
+  private currentPhaseVisual = 0;
 
   // Procedural locomotion & secondary cloak state (all scalar primitives — zero allocations).
   private elapsed = 0;
@@ -591,18 +1001,37 @@ export class ArticulatedRig {
   private cloakYaw0 = 0;
   private cloakYaw1 = 0;
   private cloakYaw2 = 0;
+  private splitTailFlare = 0;
 
   constructor(
     joints: ArticulatedRigJoints,
     style: Readonly<RigStyleConfig>,
     ownedMaterials: THREE.Material[],
     pelvisBaseY: number,
+    visualHooks: RigVisualHooks = {},
   ) {
     this.joints = joints;
     this.root = joints.root;
     this.style = style;
     this.ownedMaterials = ownedMaterials;
     this.pelvisBaseY = pelvisBaseY;
+    this.visualHooks = visualHooks;
+  }
+
+  /**
+   * Toggle phase-dependent rig visuals (zero per-frame allocations):
+   * - Blind Gardener (`crescent_shears`): splits twin joined shears into left + right hands in Phase 2 (`phaseIndex >= 1`).
+   */
+  public setPhaseVisual(phaseIndex: number): void {
+    if (phaseIndex === this.currentPhaseVisual) return;
+    this.currentPhaseVisual = phaseIndex;
+    const isPhase2Plus = phaseIndex >= 1;
+    if (this.visualHooks.joinedShearBlade) {
+      this.visualHooks.joinedShearBlade.visible = !isPhase2Plus;
+    }
+    if (this.visualHooks.splitLeftShear) {
+      this.visualHooks.splitLeftShear.visible = isPhase2Plus;
+    }
   }
 
   /**
@@ -618,6 +1047,7 @@ export class ArticulatedRig {
     const state = params.state;
     const progress = clamp(params.stateProgress, 0, 1);
     const legsYawTarget = params.legsYawOffset ?? 0;
+    const hitFlinch = clamp(params.hitFlinch ?? 0, -1, 1);
 
     const j = this.joints;
     const dampFast = 1 - Math.exp(-18 * dt);
@@ -683,52 +1113,52 @@ export class ArticulatedRig {
       // Overhead leap/heft during windup (0..0.38), crushing drop on impact (0.38..0.70).
       if (progress < 0.38) {
         const u = smoothstep(0, 0.38, progress);
-        pelvisYOffset = lerp(0, 0.10, u);
-        lHipX = -0.18 * u;
-        rHipX = 0.22 * u;
-        lKneeX = 0.24 * u;
-        rKneeX = 0.26 * u;
+        pelvisYOffset = lerp(0, 0.12, u);
+        lHipX = -0.20 * u;
+        rHipX = 0.24 * u;
+        lKneeX = 0.26 * u;
+        rKneeX = 0.28 * u;
       } else if (progress < 0.70) {
         const u = smoothstep(0.38, 0.70, progress);
-        pelvisYOffset = lerp(0.10, -0.18, u);
-        lHipX = lerp(-0.18, -0.52, u);
-        rHipX = lerp(0.22, 0.44, u);
-        lKneeX = lerp(0.24, 0.72, u);
-        rKneeX = lerp(0.26, 0.68, u);
+        pelvisYOffset = lerp(0.12, -0.19, u);
+        lHipX = lerp(-0.20, -0.54, u);
+        rHipX = lerp(0.24, 0.46, u);
+        lKneeX = lerp(0.26, 0.74, u);
+        rKneeX = lerp(0.28, 0.70, u);
       } else {
         const u = smoothstep(0.70, 1.0, progress);
-        pelvisYOffset = lerp(-0.18, 0, u);
-        lHipX = lerp(-0.52, -0.08, u);
-        rHipX = lerp(0.44, 0.10, u);
-        lKneeX = lerp(0.72, 0.14, u);
-        rKneeX = lerp(0.68, 0.14, u);
+        pelvisYOffset = lerp(-0.19, 0, u);
+        lHipX = lerp(-0.54, -0.08, u);
+        rHipX = lerp(0.46, 0.10, u);
+        lKneeX = lerp(0.74, 0.14, u);
+        rKneeX = lerp(0.70, 0.14, u);
       }
     } else if (state === 'thrust') {
       // Deep fencing/lancer lunge stance during active piercing thrust.
       if (progress < 0.30) {
         const u = smoothstep(0, 0.30, progress);
-        pelvisYOffset = -0.06 * u;
-        pelvisYaw = -0.35 * u;
-        lHipX = -0.20 * u;
-        rHipX = 0.28 * u;
-        lKneeX = 0.30 * u;
-        rKneeX = 0.38 * u;
+        pelvisYOffset = -0.08 * u;
+        pelvisYaw = -0.44 * u;
+        lHipX = -0.24 * u;
+        rHipX = 0.32 * u;
+        lKneeX = 0.34 * u;
+        rKneeX = 0.42 * u;
       } else if (progress < 0.68) {
         const u = smoothstep(0.30, 0.68, progress);
-        pelvisYOffset = lerp(-0.06, -0.16, u);
-        pelvisYaw = lerp(-0.35, 0.24, u);
-        lHipX = lerp(-0.20, -0.72, u);
-        rHipX = lerp(0.28, 0.64, u);
-        lKneeX = lerp(0.30, 0.78, u);
-        rKneeX = lerp(0.38, 0.56, u);
+        pelvisYOffset = lerp(-0.08, -0.17, u);
+        pelvisYaw = lerp(-0.44, 0.26, u);
+        lHipX = lerp(-0.24, -0.74, u);
+        rHipX = lerp(0.32, 0.66, u);
+        lKneeX = lerp(0.34, 0.80, u);
+        rKneeX = lerp(0.42, 0.58, u);
       } else {
         const u = smoothstep(0.68, 1.0, progress);
-        pelvisYOffset = lerp(-0.16, 0, u);
-        pelvisYaw = lerp(0.24, 0, u);
-        lHipX = lerp(-0.72, -0.08, u);
-        rHipX = lerp(0.64, 0.10, u);
-        lKneeX = lerp(0.78, 0.14, u);
-        rKneeX = lerp(0.56, 0.14, u);
+        pelvisYOffset = lerp(-0.17, 0, u);
+        pelvisYaw = lerp(0.26, 0, u);
+        lHipX = lerp(-0.74, -0.08, u);
+        rHipX = lerp(0.66, 0.10, u);
+        lKneeX = lerp(0.80, 0.14, u);
+        rKneeX = lerp(0.58, 0.14, u);
       }
     } else if (state === 'spiral_cast') {
       // Wide grounded channeling stance.
@@ -759,17 +1189,17 @@ export class ArticulatedRig {
       lKneeX = 0.32 * recoil;
       rKneeX = 0.28 * recoil;
     } else if (state === 'punish_recover') {
-      // Relaxed wide-rooted recovery stance during a post-attack punish window.
+      // Deep Souls-style recovery slump during a post-attack punish window.
       const hold =
         progress < 0.80
-          ? smoothstep(0, 0.16, progress)
+          ? smoothstep(0, 0.15, progress)
           : 1 - smoothstep(0.80, 1.0, progress);
-      const heave = Math.sin(this.elapsed * 3.4) * 0.018 * hold;
-      pelvisYOffset = -0.10 * hold + heave;
-      lHipX = -0.14 * hold;
-      rHipX = 0.14 * hold;
-      lKneeX = 0.14 + 0.22 * hold;
-      rKneeX = 0.14 + 0.22 * hold;
+      const heave = Math.sin(this.elapsed * 3.6) * 0.022 * hold;
+      pelvisYOffset = -0.14 * hold + heave;
+      lHipX = -0.18 * hold;
+      rHipX = 0.18 * hold;
+      lKneeX = 0.14 + 0.30 * hold;
+      rKneeX = 0.14 + 0.30 * hold;
       lFootX = -lKneeX * 0.35;
       rFootX = -rKneeX * 0.35;
     }
@@ -788,6 +1218,8 @@ export class ArticulatedRig {
     // ------------------------------------------------------------------
     // Base idle / run targets: blade held low and slightly angled at the right side.
     const baseHunch = this.style.hunchPitch ?? 0;
+    const isHeavyGreatsword =
+      this.style.weaponStyle === 'notched_greatsword' || this.style.weaponStyle === 'greatsword';
     let tPitch = baseHunch + (0.04 + idleBreath * 0.025) * (1 - rb) + 0.22 * rb;
     let tYaw = -pelvisYaw - swing * 0.15 * rb;
     let tRoll = -swing * 0.04 * rb;
@@ -799,191 +1231,204 @@ export class ArticulatedRig {
     let lsZ = 0.14 * (1 - rb) + 0.10 * rb;
     let leX = -Math.max(0, -Math.sin(this.stridePhase - 0.75)) * 0.65 * rb - 0.24;
 
-    // Right arm carries the blade low and slightly angled forward-right in idle/run.
-    let rsX = -swing * 0.32 * rb - 0.18 * (1 - rb) - 0.12 * rb;
-    let rsY = -0.14;
-    let rsZ = -0.18;
-    let reX = -0.36 - 0.18 * rb;
-    let rhX = 0.16;
-    let rhY = -0.22;
-    let rhZ = 0.18;
+    // Right arm carries the blade low and slightly angled forward-right in idle/run
+    // (heavy greatswords rest lower & broader across the stance for unmistakable weight).
+    let rsX = -swing * 0.32 * rb - (isHeavyGreatsword ? 0.06 : 0.18) * (1 - rb) - 0.12 * rb;
+    let rsY = isHeavyGreatsword ? -0.26 : -0.14;
+    let rsZ = isHeavyGreatsword ? -0.28 : -0.18;
+    let reX = (isHeavyGreatsword ? -0.24 : -0.36) - 0.18 * rb;
+    let rhX = isHeavyGreatsword ? 0.34 : 0.16;
+    let rhY = isHeavyGreatsword ? -0.36 : -0.22;
+    let rhZ = isHeavyGreatsword ? 0.34 : 0.18;
 
     let poseDamp = dampMed;
     let cloakExtraPitch = 0;
     let cloakExtraYaw = 0;
+    let targetTailFlare = 0;
 
     if (state === 'dash') {
       // Deep forward lunge, arms swept cleanly back behind the shoulders.
-      tPitch = 0.44;
+      tPitch = 0.46;
       tYaw = -pelvisYaw * 0.6;
       tRoll = 0;
-      hPitch = -0.26;
-      lsX = 0.78;
-      lsZ = 0.26;
+      hPitch = -0.28;
+      lsX = 0.82;
+      lsZ = 0.28;
       leX = -0.22;
-      rsX = 0.82;
-      rsY = -0.2;
-      rsZ = -0.32;
+      rsX = 0.86;
+      rsY = -0.22;
+      rsZ = -0.34;
       reX = -0.18;
-      rhX = 0.35;
+      rhX = 0.38;
       rhY = -0.35;
       rhZ = 0.1;
       poseDamp = dampFast;
-      cloakExtraPitch = 0.52;
+      cloakExtraPitch =
+        this.style.backAccessory === 'traveler_scarf' || this.style.backAccessory === 'split_haori'
+          ? 0.82
+          : 0.56;
+      targetTailFlare = 1.0;
     } else if (state === 'slash') {
-      // Distinct 3-phase articulated sword swing synced to Weapon timings:
-      //   0.00..0.23 Windup (0.08s): torso coiled right, right arm pulled back & up.
-      //   0.23..0.54 Active arc (0.11s): explosive torso twist + sweeping blade follow-through.
-      //   0.54..1.00 Recovery (0.16s): smooth return to guard (cancellable at >= 0.77).
-      poseDamp = 1 - Math.exp(-36 * dt);
+      // Distinct 3-phase articulated sword swing synced to Weapon & BossController timings:
+      //   0.00..0.23 Windup: exaggerated coil pulling the weapon arm high & back away from dark torso.
+      //   0.23..0.54 Active arc: level horizontal strike plane (rhX compensated so blade reaches true tip distance).
+      //   0.54..1.00 Recovery: smooth return to guard (cancellable at >= 0.77).
+      poseDamp = 1 - Math.exp(-38 * dt);
       if (progress < 0.23) {
         const u = smoothstep(0, 0.23, progress);
-        tPitch = lerp(0.14, 0.20, u);
-        tYaw = -pelvisYaw + lerp(0, -0.72, u);
-        tRoll = lerp(0, -0.10, u);
-        hYaw = lerp(0, 0.44, u);
+        tPitch = baseHunch + lerp(0.10, 0.18, u);
+        tYaw = -pelvisYaw + lerp(0, -0.88, u);
+        tRoll = lerp(0, -0.14, u);
+        hYaw = lerp(0, 0.52, u);
 
-        rsX = lerp(-0.22, -0.80, u);
-        rsY = lerp(-0.14, -0.76, u);
-        rsZ = lerp(-0.18, -0.70, u);
-        reX = lerp(-0.36, -0.94, u);
-        rhX = lerp(0.16, -0.32, u);
-        rhY = lerp(-0.22, -0.60, u);
-        rhZ = lerp(0.18, -0.48, u);
+        // Pull weapon arm noticeably higher & further back so colorful blade separates from dark body.
+        rsX = lerp(-0.22, -1.42, u);
+        rsY = lerp(-0.14, -0.92, u);
+        rsZ = lerp(-0.18, -0.98, u);
+        reX = lerp(-0.36, -0.64, u);
+        rhX = lerp(0.16, -0.34, u);
+        rhY = lerp(-0.22, -0.58, u);
+        rhZ = lerp(0.18, -0.52, u);
 
-        lsX = lerp(0.08, -0.50, u);
-        lsZ = lerp(0.14, 0.34, u);
-        leX = lerp(-0.24, -0.72, u);
-        cloakExtraYaw = -0.30 * u;
+        lsX = lerp(0.08, -0.58, u);
+        lsZ = lerp(0.14, 0.42, u);
+        leX = lerp(-0.24, -0.74, u);
+        cloakExtraYaw = -0.38 * u;
+        targetTailFlare = 0.45 * u;
       } else if (progress < 0.54) {
         const u = smoothstep(0.23, 0.54, progress);
-        tPitch = lerp(0.20, 0.32, u);
-        tYaw = -pelvisYaw + lerp(-0.72, 0.92, u);
-        tRoll = lerp(-0.10, 0.15, u);
-        hYaw = lerp(0.44, -0.50, u);
+        tPitch = baseHunch + lerp(0.18, 0.30, u);
+        tYaw = -pelvisYaw + lerp(-0.88, 0.96, u);
+        tRoll = lerp(-0.14, 0.14, u);
+        hYaw = lerp(0.52, -0.52, u);
 
-        rsX = lerp(-0.80, -1.20, u);
-        rsY = lerp(-0.76, 1.08, u);
-        rsZ = lerp(-0.70, 0.28, u);
-        reX = lerp(-0.94, -0.16, u);
-        rhX = lerp(-0.32, 0.14, u);
-        rhY = lerp(-0.60, 0.74, u);
-        rhZ = lerp(-0.48, 0.66, u);
+        // Sweep cleanly in the horizontal XZ plane: rhX pitches forward to compensate rsX+reX,
+        // keeping the entire blade extended horizontally along the true melee strike plane.
+        rsX = lerp(-1.42, -0.98, u);
+        rsY = lerp(-0.92, 1.12, u);
+        rsZ = lerp(-0.98, 0.22, u);
+        reX = lerp(-0.64, -0.14, u);
+        rhX = lerp(0.32, 0.88, smoothstep(0.0, 0.55, u));
+        rhY = lerp(-0.58, 0.62, u);
+        rhZ = lerp(-0.32, 0.34, u);
 
-        lsX = lerp(-0.50, 0.58, u);
-        lsZ = lerp(0.34, 0.28, u);
-        leX = lerp(-0.72, -0.34, u);
-        cloakExtraPitch = 0.26 * Math.sin(u * Math.PI);
-        cloakExtraYaw = lerp(-0.30, 0.48, u);
+        lsX = lerp(-0.58, 0.64, u);
+        lsZ = lerp(0.42, 0.34, u);
+        leX = lerp(-0.74, -0.28, u);
+        cloakExtraPitch = 0.36 * Math.sin(u * Math.PI);
+        cloakExtraYaw = lerp(-0.38, 0.58, u);
+        targetTailFlare = 0.85 * Math.sin(u * Math.PI);
       } else {
         const u = smoothstep(0.54, 1.0, progress);
-        tPitch = lerp(0.32, 0.12, u);
-        tYaw = -pelvisYaw + lerp(0.92, 0.0, u);
-        tRoll = lerp(0.15, 0.0, u);
-        hYaw = lerp(-0.50, 0.0, u);
+        tPitch = baseHunch + lerp(0.30, 0.10, u);
+        tYaw = -pelvisYaw + lerp(0.96, 0.0, u);
+        tRoll = lerp(0.14, 0.0, u);
+        hYaw = lerp(-0.52, 0.0, u);
 
-        rsX = lerp(-1.20, -0.22, u);
-        rsY = lerp(1.08, -0.14, u);
-        rsZ = lerp(0.28, -0.18, u);
-        reX = lerp(-0.16, -0.38, u);
-        rhX = lerp(0.14, 0.16, u);
-        rhY = lerp(0.74, -0.22, u);
-        rhZ = lerp(0.66, 0.18, u);
+        rsX = lerp(-0.98, -0.20, u);
+        rsY = lerp(1.12, -0.14, u);
+        rsZ = lerp(0.22, -0.18, u);
+        reX = lerp(-0.14, -0.36, u);
+        rhX = lerp(0.88, 0.16, u);
+        rhY = lerp(0.62, -0.22, u);
+        rhZ = lerp(0.34, 0.18, u);
 
-        lsX = lerp(0.58, 0.08, u);
-        lsZ = lerp(0.28, 0.14, u);
-        leX = lerp(-0.34, -0.24, u);
-        cloakExtraYaw = lerp(0.45, 0.0, u);
+        lsX = lerp(0.64, 0.08, u);
+        lsZ = lerp(0.34, 0.14, u);
+        leX = lerp(-0.28, -0.24, u);
+        cloakExtraYaw = lerp(0.52, 0.0, u);
       }
     } else if (state === 'thrust') {
-      // Crisp piercing spear/blade thrust: coil back (0..0.30), drive forward (0.30..0.68), recover.
+      // Crisp piercing spear/blade thrust: wide coiled draw-back (0..0.30), level lunge (0.30..0.68), recover.
       poseDamp = 1 - Math.exp(-34 * dt);
       if (progress < 0.30) {
         const u = smoothstep(0, 0.30, progress);
-        tPitch = baseHunch + lerp(0.08, 0.22, u);
-        tYaw = -pelvisYaw + lerp(0, -0.58, u);
-        hYaw = lerp(0, 0.42, u);
-        rsX = lerp(-0.20, 0.52, u);
-        rsY = lerp(-0.14, -0.35, u);
-        rsZ = lerp(-0.18, -0.30, u);
-        reX = lerp(-0.36, -1.25, u);
-        rhX = lerp(0.16, 0.28, u);
-        rhY = lerp(-0.22, 0.05, u);
-        rhZ = lerp(0.18, 0.05, u);
-        lsX = lerp(0.08, -0.95, u);
-        lsZ = lerp(0.14, 0.16, u);
-        leX = lerp(-0.24, -0.25, u);
-        cloakExtraYaw = -0.24 * u;
+        tPitch = baseHunch + lerp(0.08, 0.24, u);
+        tYaw = -pelvisYaw + lerp(0, -0.74, u);
+        hYaw = lerp(0, 0.50, u);
+        // Pull spear/blade clearly further back & higher out from the torso during windup.
+        rsX = lerp(-0.20, 0.78, u);
+        rsY = lerp(-0.14, -0.48, u);
+        rsZ = lerp(-0.18, -0.46, u);
+        reX = lerp(-0.36, -1.36, u);
+        rhX = lerp(0.16, 0.42, u);
+        rhY = lerp(-0.22, 0.08, u);
+        rhZ = lerp(0.18, 0.06, u);
+        lsX = lerp(0.08, -1.04, u);
+        lsZ = lerp(0.14, 0.22, u);
+        leX = lerp(-0.24, -0.22, u);
+        cloakExtraYaw = -0.32 * u;
       } else if (progress < 0.68) {
         const u = smoothstep(0.30, 0.68, progress);
-        tPitch = baseHunch + lerp(0.22, 0.42, u);
-        tYaw = -pelvisYaw + lerp(-0.58, 0.48, u);
-        hYaw = lerp(0.42, -0.32, u);
-        rsX = lerp(0.52, -1.52, u);
-        rsY = lerp(-0.35, 0.14, u);
-        rsZ = lerp(-0.30, -0.06, u);
-        reX = lerp(-1.25, -0.06, u);
-        rhX = lerp(0.28, 0.04, u);
-        rhY = lerp(0.05, 0.0, u);
-        rhZ = lerp(0.05, 0.0, u);
-        lsX = lerp(-0.95, 0.62, u);
-        lsZ = lerp(0.16, 0.34, u);
-        leX = lerp(-0.25, -0.35, u);
-        cloakExtraPitch = 0.48 * Math.sin(u * Math.PI);
-        cloakExtraYaw = lerp(-0.24, 0.32, u);
+        tPitch = baseHunch + lerp(0.24, 0.42, u);
+        tYaw = -pelvisYaw + lerp(-0.74, 0.50, u);
+        hYaw = lerp(0.50, -0.34, u);
+        rsX = lerp(0.78, -1.16, u);
+        rsY = lerp(-0.48, 0.16, u);
+        rsZ = lerp(-0.46, -0.06, u);
+        reX = lerp(-1.36, -0.06, u);
+        rhX = lerp(0.42, 0.82, u);
+        rhY = lerp(0.08, 0.0, u);
+        rhZ = lerp(0.06, 0.0, u);
+        lsX = lerp(-1.04, 0.66, u);
+        lsZ = lerp(0.22, 0.36, u);
+        leX = lerp(-0.22, -0.35, u);
+        cloakExtraPitch = 0.58 * Math.sin(u * Math.PI);
+        cloakExtraYaw = lerp(-0.32, 0.38, u);
+        targetTailFlare = 0.75 * Math.sin(u * Math.PI);
       } else {
         const u = smoothstep(0.68, 1.0, progress);
         tPitch = baseHunch + lerp(0.42, 0.08, u);
-        tYaw = -pelvisYaw + lerp(0.48, 0.0, u);
-        rsX = lerp(-1.52, -0.20, u);
-        rsY = lerp(0.14, -0.14, u);
+        tYaw = -pelvisYaw + lerp(0.50, 0.0, u);
+        rsX = lerp(-1.16, -0.20, u);
+        rsY = lerp(0.16, -0.14, u);
         rsZ = lerp(-0.06, -0.18, u);
         reX = lerp(-0.06, -0.36, u);
-        rhX = lerp(0.04, 0.16, u);
+        rhX = lerp(0.82, 0.16, u);
         rhY = lerp(0.0, -0.22, u);
         rhZ = lerp(0.0, 0.18, u);
-        lsX = lerp(0.62, 0.08, u);
-        lsZ = lerp(0.34, 0.14, u);
+        lsX = lerp(0.66, 0.08, u);
+        lsZ = lerp(0.36, 0.14, u);
         leX = lerp(-0.35, -0.24, u);
       }
     } else if (state === 'slam') {
-      // Heavy overhead weapon slam: hoist overhead (0..0.38), crush earthward (0.38..0.70), recover.
+      // Heavy overhead weapon slam: exaggerated high hoist (0..0.38), crushing drop (0.38..0.70), recover.
       poseDamp = 1 - Math.exp(-30 * dt);
       if (progress < 0.38) {
         const u = smoothstep(0, 0.38, progress);
-        tPitch = baseHunch + lerp(0.06, -0.22, u);
-        hPitch = lerp(0, 0.18, u);
-        rsX = lerp(-0.20, -2.55, u);
-        rsY = lerp(-0.14, 0.12, u);
-        rsZ = lerp(-0.18, -0.14, u);
-        reX = lerp(-0.36, -0.52, u);
-        rhX = lerp(0.16, -0.26, u);
-        lsX = lerp(0.08, -2.20, u);
-        lsZ = lerp(0.14, 0.24, u);
-        leX = lerp(-0.24, -0.58, u);
-        cloakExtraPitch = -0.10 * u;
+        tPitch = baseHunch + lerp(0.06, -0.30, u);
+        hPitch = lerp(0, 0.22, u);
+        rsX = lerp(-0.20, -2.76, u);
+        rsY = lerp(-0.14, 0.10, u);
+        rsZ = lerp(-0.18, -0.28, u);
+        reX = lerp(-0.36, -0.42, u);
+        rhX = lerp(0.16, -0.30, u);
+        lsX = lerp(0.08, -2.38, u);
+        lsZ = lerp(0.14, 0.30, u);
+        leX = lerp(-0.24, -0.48, u);
+        cloakExtraPitch = -0.14 * u;
       } else if (progress < 0.70) {
         const u = smoothstep(0.38, 0.70, progress);
-        tPitch = baseHunch + lerp(-0.22, 0.56, u);
-        hPitch = lerp(0.18, -0.24, u);
-        rsX = lerp(-2.55, -0.44, u);
-        rsY = lerp(0.12, 0.10, u);
-        rsZ = lerp(-0.14, -0.06, u);
-        reX = lerp(-0.52, -0.18, u);
-        rhX = lerp(-0.26, 0.42, u);
-        lsX = lerp(-2.20, -0.48, u);
-        lsZ = lerp(0.24, 0.18, u);
-        leX = lerp(-0.58, -0.24, u);
-        cloakExtraPitch = 0.62 * Math.sin(u * Math.PI);
+        tPitch = baseHunch + lerp(-0.30, 0.60, u);
+        hPitch = lerp(0.22, -0.26, u);
+        rsX = lerp(-2.76, -0.38, u);
+        rsY = lerp(0.10, 0.10, u);
+        rsZ = lerp(-0.28, -0.06, u);
+        reX = lerp(-0.42, -0.14, u);
+        rhX = lerp(-0.30, 0.62, u);
+        lsX = lerp(-2.38, -0.42, u);
+        lsZ = lerp(0.30, 0.18, u);
+        leX = lerp(-0.48, -0.22, u);
+        cloakExtraPitch = 0.68 * Math.sin(u * Math.PI);
       } else {
         const u = smoothstep(0.70, 1.0, progress);
-        tPitch = baseHunch + lerp(0.56, 0.08, u);
-        rsX = lerp(-0.44, -0.20, u);
-        reX = lerp(-0.18, -0.36, u);
-        rhX = lerp(0.42, 0.16, u);
-        lsX = lerp(-0.48, 0.08, u);
+        tPitch = baseHunch + lerp(0.60, 0.08, u);
+        rsX = lerp(-0.38, -0.20, u);
+        reX = lerp(-0.14, -0.36, u);
+        rhX = lerp(0.62, 0.16, u);
+        lsX = lerp(-0.42, 0.08, u);
         lsZ = lerp(0.18, 0.14, u);
-        leX = lerp(-0.24, -0.24, u);
+        leX = lerp(-0.22, -0.24, u);
       }
     } else if (state === 'spiral_cast') {
       // Wide-armed bullet-hell channeling stance with rhythmic torso sweep.
@@ -1003,8 +1448,9 @@ export class ArticulatedRig {
       lsY = -0.25 + sway * 0.25;
       lsZ = 0.82;
       leX = -0.28;
-      cloakExtraPitch = 0.44;
-      cloakExtraYaw = -sway * 0.38;
+      cloakExtraPitch = 0.48;
+      cloakExtraYaw = -sway * 0.42;
+      targetTailFlare = 0.65;
     } else if (state === 'phase_shift') {
       // Dramatic 0.85s phase transition: gather inward (0..0.35), erupt arms wide (0.35..1.0).
       poseDamp = 1 - Math.exp(-26 * dt);
@@ -1032,7 +1478,8 @@ export class ArticulatedRig {
         lsY = lerp(-0.65, 0.45, u);
         lsZ = lerp(-0.22, 1.05, u);
         leX = lerp(-1.15, -0.12, u);
-        cloakExtraPitch = 0.72 * Math.sin(u * Math.PI);
+        cloakExtraPitch = 0.78 * Math.sin(u * Math.PI);
+        targetTailFlare = 0.9 * Math.sin(u * Math.PI);
       }
     } else if (state === 'parry') {
       // Shoulders squared, weapon snapped diagonally across chest guard.
@@ -1075,32 +1522,34 @@ export class ArticulatedRig {
       reX = -0.18;
       cloakExtraPitch = -0.12 * recoil;
     } else if (state === 'punish_recover') {
-      // Visibly relaxed Souls-style punish pose: forward slouch + lowered weapon arm.
-      poseDamp = 1 - Math.exp(-10 * dt);
+      // Unmistakable Souls-style punish opening: visibly pitched forward torso,
+      // heavy breathing heave, and weapon tip dropped clearly low toward the ground.
+      poseDamp = 1 - Math.exp(-12 * dt);
       const hold =
         progress < 0.80
-          ? smoothstep(0, 0.16, progress)
+          ? smoothstep(0, 0.14, progress)
           : 1 - smoothstep(0.80, 1.0, progress);
-      const heave = Math.sin(this.elapsed * 3.4) * 0.032 * hold;
-      tPitch = baseHunch + 0.32 * hold + heave;
-      tYaw = -pelvisYaw * 0.5;
-      tRoll = 0.04 * hold;
-      hPitch = 0.20 * hold;
+      const heave = Math.sin(this.elapsed * 3.6) * 0.036 * hold;
+      tPitch = baseHunch + 0.44 * hold + heave;
+      tYaw = -pelvisYaw * 0.4;
+      tRoll = 0.06 * hold;
+      hPitch = 0.28 * hold;
       hYaw = 0;
 
-      rsX = lerp(-0.18, 0.30, hold);
-      rsY = lerp(-0.14, 0.18, hold);
-      rsZ = lerp(-0.18, -0.28, hold);
-      reX = lerp(-0.36, -0.12, hold);
-      rhX = lerp(0.16, 0.56, hold);
-      rhY = lerp(-0.22, -0.05, hold);
-      rhZ = lerp(0.18, 0.26, hold);
+      rsX = lerp(-0.18, 0.18, hold);
+      rsY = lerp(-0.14, 0.12, hold);
+      rsZ = lerp(-0.18, -0.36, hold);
+      reX = lerp(-0.36, -0.06, hold);
+      // Net X pitch ~+1.40 rad -> blade tip visibly hangs/points down near the earth.
+      rhX = lerp(0.16, 0.86, hold);
+      rhY = lerp(-0.22, -0.06, hold);
+      rhZ = lerp(0.18, 0.30, hold);
 
-      lsX = lerp(0.08, 0.26, hold);
+      lsX = lerp(0.08, 0.30, hold);
       lsY = 0;
-      lsZ = lerp(0.14, 0.22, hold);
-      leX = lerp(-0.24, -0.14, hold);
-      cloakExtraPitch = -0.08 * hold;
+      lsZ = lerp(0.14, 0.28, hold);
+      leX = lerp(-0.24, -0.10, hold);
+      cloakExtraPitch = -0.10 * hold;
     }
 
     // Smooth scalar damping into joints.
@@ -1123,8 +1572,19 @@ export class ArticulatedRig {
     this.rHandY += (rhY - this.rHandY) * poseDamp;
     this.rHandZ += (rhZ - this.rHandZ) * poseDamp;
 
-    j.torso.rotation.set(this.torsoPitch, this.torsoYaw, this.torsoRoll);
-    j.head.rotation.set(this.headPitch, this.headYaw, 0);
+    // Layer subtle non-interrupting 0.09s melee hit flinch twist onto torso & head
+    // (gives crisp tactile confirmation even when bosses have hyper-armor).
+    const flinchMag = Math.abs(hitFlinch);
+    j.torso.rotation.set(
+      this.torsoPitch - flinchMag * 0.15,
+      this.torsoYaw + hitFlinch * 0.26,
+      this.torsoRoll + hitFlinch * 0.12,
+    );
+    j.head.rotation.set(
+      this.headPitch - flinchMag * 0.10,
+      this.headYaw - hitFlinch * 0.16,
+      0,
+    );
 
     j.leftShoulder.rotation.set(this.lShoulderX, this.lShoulderY, this.lShoulderZ);
     j.leftElbow.rotation.x = this.lElbowX;
@@ -1133,28 +1593,56 @@ export class ArticulatedRig {
     j.rightElbow.rotation.x = this.rElbowX;
     j.rightHandSocket.rotation.set(this.rHandX, this.rHandY, this.rHandZ);
 
+    // Subtle levitation bob on Pale Sovereign's hovering fractured greatsword tip (zero allocs).
+    if (this.visualHooks.floatingTipGroup) {
+      const baseY = this.visualHooks.floatingTipBaseY ?? 1.90;
+      const bob = Math.sin(this.elapsed * 4.2) * 0.035;
+      const tilt = Math.cos(this.elapsed * 3.1) * 0.05;
+      this.visualHooks.floatingTipGroup.position.y = baseY + bob;
+      this.visualHooks.floatingTipGroup.rotation.z = tilt;
+    }
+
     // ------------------------------------------------------------------
-    // 3. 3-SEGMENT DAMPED CLOAK PHYSICS (Cascading cloth lag & wind sway)
+    // 3. 3-SEGMENT DAMPED CLOAK / SCARF / HAORI / BANNER PHYSICS
     // ------------------------------------------------------------------
+    const expressiveBack =
+      this.style.backAccessory === 'traveler_scarf' ||
+      this.style.backAccessory === 'split_haori' ||
+      this.style.backAccessory === 'banner_cape';
+    const liftMult = expressiveBack ? 1.28 : 1.0;
+    const turnMult = expressiveBack ? 1.38 : 1.0;
+
     const windWave =
-      Math.sin(this.elapsed * 2.4) * 0.045 + Math.sin(this.elapsed * 4.1 + 1.2) * 0.022;
-    const speedLift = clamp(speedRatio * 0.36, 0, 0.56);
-    const flutter = Math.sin(this.elapsed * (6.0 + speedRatio * 7.5)) * 0.055 * clamp(speedRatio, 0, 1.4);
+      Math.sin(this.elapsed * 2.4) * 0.05 * liftMult +
+      Math.sin(this.elapsed * 4.1 + 1.2) * 0.025 * liftMult;
+    const speedLift = clamp(speedRatio * 0.42 * liftMult, 0, expressiveBack ? 0.78 : 0.56);
+    const flutter =
+      Math.sin(this.elapsed * (6.2 + speedRatio * 8.0)) *
+      (expressiveBack ? 0.075 : 0.055) *
+      clamp(speedRatio, 0, 1.6);
 
     // Upper panel responds fastest; mid and lower panels cascade with softer damping for fluid lag.
-    const targetPitch0 = clamp(0.08 + speedLift + cloakExtraPitch + windWave, -0.05, 1.05);
-    const targetPitch1 = clamp(0.04 + speedLift * 0.42 + cloakExtraPitch * 0.55 + flutter + windWave * 1.2, -0.18, 0.72);
-    const targetPitch2 = clamp(0.02 + speedLift * 0.30 + cloakExtraPitch * 0.38 - flutter * 0.85 + windWave * 1.4, -0.22, 0.62);
+    const targetPitch0 = clamp(0.08 + speedLift + cloakExtraPitch + windWave, -0.05, 1.28);
+    const targetPitch1 = clamp(
+      0.04 + speedLift * 0.46 + cloakExtraPitch * 0.60 + flutter + windWave * 1.2,
+      -0.18,
+      0.88,
+    );
+    const targetPitch2 = clamp(
+      0.02 + speedLift * 0.34 + cloakExtraPitch * 0.44 - flutter * 0.85 + windWave * 1.4,
+      -0.22,
+      0.74,
+    );
 
-    const turnTrail = clamp(-turnRate * 0.055, -0.45, 0.45);
-    const windYaw = Math.cos(this.elapsed * 1.85) * 0.035;
-    const targetYaw0 = clamp(turnTrail * 0.55 + cloakExtraYaw * 0.55 + windYaw, -0.48, 0.48);
-    const targetYaw1 = clamp(turnTrail * 0.75 + cloakExtraYaw * 0.45 + windYaw * 1.3, -0.52, 0.52);
-    const targetYaw2 = clamp(turnTrail * 0.90 + cloakExtraYaw * 0.35 + windYaw * 1.5, -0.58, 0.58);
+    const turnTrail = clamp(-turnRate * 0.065 * turnMult, -0.68, 0.68);
+    const windYaw = Math.cos(this.elapsed * 1.85) * 0.038 * liftMult;
+    const targetYaw0 = clamp(turnTrail * 0.60 + cloakExtraYaw * 0.58 + windYaw, -0.66, 0.66);
+    const targetYaw1 = clamp(turnTrail * 0.82 + cloakExtraYaw * 0.48 + windYaw * 1.3, -0.72, 0.72);
+    const targetYaw2 = clamp(turnTrail * 0.98 + cloakExtraYaw * 0.38 + windYaw * 1.5, -0.78, 0.78);
 
-    const k0 = 1 - Math.exp(-13.5 * dt);
-    const k1 = 1 - Math.exp(-8.5 * dt);
-    const k2 = 1 - Math.exp(-5.8 * dt);
+    const k0 = 1 - Math.exp(-14.0 * dt);
+    const k1 = 1 - Math.exp(-8.8 * dt);
+    const k2 = 1 - Math.exp(-6.0 * dt);
 
     this.cloakPitch0 += (targetPitch0 - this.cloakPitch0) * k0;
     this.cloakPitch1 += (targetPitch1 - this.cloakPitch1) * k1;
@@ -1164,9 +1652,19 @@ export class ArticulatedRig {
     this.cloakYaw1 += (targetYaw1 - this.cloakYaw1) * k1;
     this.cloakYaw2 += (targetYaw2 - this.cloakYaw2) * k2;
 
-    j.cloakUpper.rotation.set(this.cloakPitch0, this.cloakYaw0, -this.cloakYaw0 * 0.32);
-    j.cloakMid.rotation.set(this.cloakPitch1, this.cloakYaw1 * 0.45, -this.cloakYaw1 * 0.42);
-    j.cloakLower.rotation.set(this.cloakPitch2, this.cloakYaw2 * 0.35, -this.cloakYaw2 * 0.48);
+    j.cloakUpper.rotation.set(this.cloakPitch0, this.cloakYaw0, -this.cloakYaw0 * 0.36);
+    j.cloakMid.rotation.set(this.cloakPitch1, this.cloakYaw1 * 0.48, -this.cloakYaw1 * 0.46);
+    j.cloakLower.rotation.set(this.cloakPitch2, this.cloakYaw2 * 0.38, -this.cloakYaw2 * 0.52);
+
+    // Dynamic outward split-whip on Ronin's split haori coat tails during iaijutsu dashes & slashes.
+    if (this.visualHooks.splitTailLeft && this.visualHooks.splitTailRight) {
+      const flareGoal = clamp(targetTailFlare + speedRatio * 0.35 + Math.abs(turnRate) * 0.06, 0, 1.2);
+      this.splitTailFlare += (flareGoal - this.splitTailFlare) * k1;
+      const spread = 0.08 + this.splitTailFlare * 0.34;
+      const whip = Math.sin(this.elapsed * 12.0) * 0.06 * this.splitTailFlare;
+      this.visualHooks.splitTailLeft.rotation.z = -(spread + whip);
+      this.visualHooks.splitTailRight.rotation.z = spread - whip;
+    }
   }
 
   /**
@@ -1182,14 +1680,16 @@ export class ArticulatedRig {
 
 /**
  * Construct a hierarchical articulated humanoid rig backed by the shared geometry cache,
- * two high-contrast V2.2 ASCII-readable materials, and a 3-segment trailing cloak chain.
+ * two high-contrast V2.2 ASCII-readable materials, modular silhouette attachments, and a
+ * 3-segment trailing cloak chain.
  */
 export function createArticulatedRig(
   configInput: Partial<RigStyleConfig> = PLAYER_TRAVELER_RIG_STYLE,
 ): ArticulatedRig {
-  const style: RigStyleConfig = { ...PLAYER_TRAVELER_RIG_STYLE, ...configInput };
+  const style: RigStyleConfig = { ...BASE_RIG_DEFAULTS, ...configInput };
   const g = getSharedRigGeometries();
   const { clothMat, armorMat, lanternMat } = createRigMaterials(style);
+  const visualHooks: RigVisualHooks = {};
 
   const ownedMaterials: THREE.Material[] = [clothMat, armorMat];
   if (lanternMat) ownedMaterials.push(lanternMat);
@@ -1227,6 +1727,7 @@ export function createArticulatedRig(
 
   // --- Pelvis (y = 0.88) ---
   const pelvisBaseY = 0.88;
+  const waistW = style.waistWidth ?? style.torsoWidth;
   const pelvis = new THREE.Group();
   pelvis.name = 'pelvis';
   pelvis.position.set(0, pelvisBaseY, 0);
@@ -1248,16 +1749,16 @@ export function createArticulatedRig(
     applyCharacterSpecularShoulder(accentMat);
     ownedMaterials.push(accentMat);
   }
-  addMesh(pelvis, g.pelvis, clothMat, 0, 0, 0, 0, 0, 0, style.torsoWidth, 1, 1);
-  addMesh(pelvis, g.belt, accentMat ?? armorMat, 0, 0, 0, 0, 0, 0, style.torsoWidth, 1, 1);
+  addMesh(pelvis, g.pelvis, clothMat, 0, 0, 0, 0, 0, 0, waistW, 1, 1);
+  addMesh(pelvis, g.belt, accentMat ?? armorMat, 0, 0, 0, 0, 0, 0, waistW, 1, 1);
   addMesh(pelvis, g.beltBuckle, armorMat);
   // Layered dark tunic skirts hanging below the belt.
-  addMesh(pelvis, g.tunicSkirtFront, clothMat, 0, 0.06, 0.14, -0.08, 0, 0, style.torsoWidth, 1, 1);
-  addMesh(pelvis, g.tunicSkirtBack, clothMat, 0, 0.06, -0.14, 0.10, 0, 0, style.torsoWidth, 1, 1);
+  addMesh(pelvis, g.tunicSkirtFront, clothMat, 0, 0.06, 0.14, -0.08, 0, 0, waistW, 1, 1);
+  addMesh(pelvis, g.tunicSkirtBack, clothMat, 0, 0.06, -0.14, 0.10, 0, 0, waistW, 1, 1);
 
   if (style.hasHipLantern && lanternMat) {
     const lantern = new THREE.Group();
-    lantern.position.set(-0.22 * style.torsoWidth, -0.02, 0.12);
+    lantern.position.set(-0.22 * waistW, -0.02, 0.12);
     addMesh(lantern, g.lanternCap, armorMat, 0, 0.058, 0);
     addMesh(lantern, g.lanternCap, armorMat, 0, -0.058, 0);
     addMesh(lantern, g.lanternCore, lanternMat, 0, 0, 0, 0, 0, 0, 1, 1, 1, true);
@@ -1273,6 +1774,32 @@ export function createArticulatedRig(
   // Silver-steel chest trim + gorget collar so torso twist reads unmistakably at 2x ASCII.
   addMesh(torso, g.chestPlate, armorMat, 0, 0, 0, 0, 0, 0, style.torsoWidth * 0.94, 1, 1);
   addMesh(torso, g.gorgetCollar, armorMat, 0, 0, 0, 0, 0, 0, style.torsoWidth, 1, 1);
+
+  // Modular torso/shoulder silhouette overlays attached to torso.
+  const shoulderStyle = style.shoulderStyle ?? 'standard';
+  if (shoulderStyle === 'layered_collar') {
+    // Ronin crossed kimono/haori lapels with crimson-ivory accent contrast.
+    addMesh(torso, g.haoriCollarPanel, accentMat ?? armorMat, -0.09, 0.02, 0.01, 0, 0, -0.28);
+    addMesh(torso, g.haoriCollarPanel, armorMat, 0.09, 0.02, 0.02, 0, 0, 0.28);
+  } else if (shoulderStyle === 'ragged_shawl') {
+    // Blind Gardener gaunt draped shawl over upper back & collarbone.
+    addMesh(torso, g.raggedShawlDrape, clothMat, 0, 0.44, 0.0, 0.18, 0, 0, 1.05, 1, 1);
+    addMesh(torso, g.raggedShawlDrape, armorMat, 0, 0.42, -0.04, 0.28, 0, 0, 0.92, 0.45, 0.85);
+  } else if (shoulderStyle === 'royal_mantle') {
+    // Pale Sovereign wide tattered royal mantle across the shoulders with bold ivory/gold clasps.
+    addMesh(torso, g.royalMantleDrape, clothMat, 0, 0.02, 0, 0, 0, 0, style.torsoWidth * 1.04, 1.15, 1.08);
+    const claspMat = new THREE.MeshStandardMaterial({
+      color: style.armorColor,
+      emissive: style.bladeCoreColor ?? 0xffc947,
+      emissiveIntensity: 0.42,
+      roughness: 0.28,
+      metalness: 0.48,
+      flatShading: true,
+    });
+    ownedMaterials.push(claspMat);
+    addMesh(torso, g.royalShoulderClasp, claspMat, -style.shoulderWidth * 0.88, 0.44, 0.11, 0, 0, 0.25, 1.2, 1.0, 0.9);
+    addMesh(torso, g.royalShoulderClasp, claspMat, style.shoulderWidth * 0.88, 0.44, 0.11, 0, 0, -0.25, 1.2, 1.0, 0.9);
+  }
   pelvis.add(torso);
 
   // --- Neck & Head (child of torso) ---
@@ -1287,7 +1814,101 @@ export function createArticulatedRig(
   head.position.set(0, 0.06, 0);
   addMesh(head, g.headCore, clothMat);
 
-  if (style.headStyle === 'hood_visor') {
+  const headAcc = style.headAccessory ?? 'none';
+  if (headAcc === 'visor_rim') {
+    // Player: dark hood cowl + pointed hood ridge + crisp bright hood/visor rim (#c8dcf0).
+    const rimMat = new THREE.MeshStandardMaterial({
+      color: PLAYER_VISOR_RIM_COLOR,
+      emissive: PLAYER_VISOR_RIM_COLOR,
+      emissiveIntensity: 0.34,
+      roughness: 0.32,
+      metalness: 0.35,
+      flatShading: true,
+    });
+    ownedMaterials.push(rimMat);
+    addMesh(head, g.hoodShell, clothMat, 0, 0, 0, 0, 0, 0, 1.06, 1.08, 1.10);
+    addMesh(head, g.hoodPeak, clothMat, 0, 0, 0, -0.46, 0, 0);
+    addMesh(head, g.visorBrow, rimMat);
+    addMesh(head, g.visorRimArch, rimMat);
+  } else if (headAcc === 'horned_greathelm') {
+    // Hollow Sentinel: heavy iron greathelm + deep faceplate + sweeping curved horns.
+    addMesh(head, g.helmDome, armorMat, 0, 0.01, 0, 0, 0, 0, 1.14, 1.16, 1.14);
+    addMesh(head, g.greathelmVisor, clothMat, 0, 0, 0.01);
+    addMesh(head, g.visorBrow, armorMat, 0, 0.02, 0.05, 0, 0, 0, 1.18, 1.1, 1.1);
+    addMesh(head, g.greathelmHorn, armorMat, -0.17, 0.17, 0.04, 0.34, 0, 0.68, 1.15, 1.25, 1.15);
+    addMesh(head, g.greathelmHorn, armorMat, 0.17, 0.17, 0.04, 0.34, 0, -0.68, 1.15, 1.25, 1.15);
+  } else if (headAcc === 'blind_cowl') {
+    // Blind Gardener: deep overhanging pointed cowl + high-contrast pale blindfold wrap.
+    const linenMat = new THREE.MeshStandardMaterial({
+      color: 0xdce4d4,
+      emissive: 0x9ab094,
+      emissiveIntensity: 0.22,
+      roughness: 0.68,
+      metalness: 0.05,
+      flatShading: true,
+    });
+    ownedMaterials.push(linenMat);
+    addMesh(head, g.hoodShell, clothMat, 0, 0.02, 0.01, 0.14, 0, 0, 1.10, 1.14, 1.16);
+    addMesh(head, g.cowlDeepPeak, clothMat, 0, 0.02, -0.02, -0.58, 0, 0);
+    addMesh(head, g.blindfoldBand, linenMat);
+    addMesh(head, g.blindfoldTail, linenMat, -0.05, 0.12, -0.16, 0.32, 0, -0.14);
+    addMesh(head, g.blindfoldTail, linenMat, 0.05, 0.12, -0.16, 0.28, 0, 0.16);
+  } else if (headAcc === 'wide_kasa') {
+    // The Ronin: iconic wide woven kasa hat with bright rim contrast + dark shadow underneath.
+    const kasaShadowMat = new THREE.MeshPhongMaterial({
+      color: 0x07090d,
+      specular: 0x080a0e,
+      shininess: 2,
+      flatShading: false,
+    });
+    const kasaRimMat = new THREE.MeshStandardMaterial({
+      color: 0xead8be,
+      emissive: 0xd8c2a8,
+      emissiveIntensity: 0.24,
+      roughness: 0.52,
+      metalness: 0.12,
+      flatShading: true,
+    });
+    ownedMaterials.push(kasaShadowMat, kasaRimMat);
+    addMesh(head, g.kasaWideCone, armorMat);
+    addMesh(head, g.kasaRimRing, kasaRimMat);
+    addMesh(head, g.kasaUnderShadow, kasaShadowMat);
+    addMesh(head, g.visorBrow, kasaShadowMat, 0, -0.02, 0.0);
+  } else if (headAcc === 'crested_helm') {
+    // Spire Vanguard: tall noble crested silver knight helm + swept dorsal plume crest.
+    addMesh(head, g.helmDome, armorMat, 0, 0.01, 0, 0, 0, 0, 1.06, 1.12, 1.06);
+    addMesh(head, g.helmCheekGuard, armorMat);
+    addMesh(head, g.visorBrow, clothMat, 0, -0.01, 0.05, 0, 0, 0, 0.92, 0.65, 1.05);
+    addMesh(head, g.helmNobleCrest, armorMat, 0, 0.01, 0, 0, 0, 0, 1.0, 1.15, 1.15);
+  } else if (headAcc === 'cracked_crown') {
+    // Pale Sovereign: tall cracked crown of twisted dark-gilded branches & radiant gold spires.
+    const crownGoldMat = new THREE.MeshStandardMaterial({
+      color: 0xfff0c2,
+      emissive: style.bladeCoreColor ?? 0xffc947,
+      emissiveIntensity: 0.52,
+      roughness: 0.26,
+      metalness: 0.45,
+      flatShading: true,
+    });
+    const branchMat = new THREE.MeshPhongMaterial({
+      color: 0x302920,
+      specular: 0xffe4a8,
+      shininess: 18,
+      flatShading: true,
+    });
+    ownedMaterials.push(crownGoldMat, branchMat);
+    addMesh(head, g.helmDome, clothMat, 0, -0.01, 0, 0, 0, 0, 0.98, 1.02, 0.98);
+    addMesh(head, g.crownBand, crownGoldMat, 0, 0.01, 0, 0, 0, 0, 1.06, 1.1, 1.06);
+    // Tall central & left gold spires + jagged broken gap on front-right.
+    addMesh(head, g.crownTallSpire, crownGoldMat, 0, 0.25, 0.17, 0.14, 0, 0, 1.05, 1.38, 1.05);
+    addMesh(head, g.crownTallSpire, crownGoldMat, -0.15, 0.24, 0.09, 0.08, 0, 0.22, 0.95, 1.18, 0.95);
+    addMesh(head, g.crownTallSpire, crownGoldMat, 0.15, 0.21, 0.08, 0.08, 0, -0.28, 0.85, 0.56, 0.85); // Cracked stub
+    // Twisted outer branch tines framing the crown silhouette cleanly at 2x ASCII.
+    addMesh(head, g.crownBranchTine, branchMat, -0.17, 0.22, -0.04, -0.12, 0, 0.44, 1.1, 1.25, 1.1);
+    addMesh(head, g.crownBranchTine, branchMat, 0.17, 0.22, -0.05, -0.14, 0, -0.46, 1.1, 1.18, 1.1);
+    addMesh(head, g.crownTallSpire, crownGoldMat, -0.11, 0.23, -0.14, -0.18, 0, 0.18, 0.9, 1.05, 0.9);
+    addMesh(head, g.crownTallSpire, crownGoldMat, 0.11, 0.23, -0.14, -0.18, 0, -0.18, 0.9, 1.08, 0.9);
+  } else if (style.headStyle === 'hood_visor') {
     // Hooded dark cowl + pointed hood ridge + gleaming silver brow/visor rim.
     addMesh(head, g.hoodShell, clothMat, 0, 0, 0, 0, 0, 0, 1.04, 1.06, 1.08);
     addMesh(head, g.hoodPeak, clothMat, 0, 0, 0, -0.44, 0, 0);
@@ -1300,7 +1921,7 @@ export function createArticulatedRig(
     addMesh(head, g.kasaCone, armorMat);
     addMesh(head, g.visorBrow, clothMat, 0, -0.02, 0.0);
   } else if (style.headStyle === 'crown') {
-    // Cracked radiant royal crown (The Pale Sovereign): 5 uneven spires around a glowing band.
+    // Legacy crown fallback
     const crownMat = new THREE.MeshStandardMaterial({
       color: style.armorColor,
       emissive: style.armorColor,
@@ -1337,7 +1958,12 @@ export function createArticulatedRig(
     shoulder.position.set(side * style.shoulderWidth, 0.39, 0.01);
     addMesh(shoulder, g.upperArm, clothMat);
 
-    if (pauldronScale > 0.05) {
+    if (shoulderStyle === 'jagged_slab' && side < 0) {
+      // Hollow Sentinel: oversized asymmetrical jagged iron shoulder slab on left shield shoulder.
+      addMesh(shoulder, g.jaggedSlabMain, armorMat, -0.06, 0.05, 0.0, 0.06, 0.12, 0.24, 1.25, 1.18, 1.15);
+      addMesh(shoulder, g.jaggedSlabRidge, armorMat, -0.14, 0.08, -0.02, 0, 0, 0.42, 1.1, 1.2, 1.1);
+      addMesh(shoulder, g.jaggedSlabRidge, clothMat, 0.02, 0.10, 0.04, 0, 0, 0.12, 0.9, 1.0, 0.9);
+    } else if (pauldronScale > 0.05) {
       addMesh(
         shoulder,
         g.pauldronDome,
@@ -1366,6 +1992,15 @@ export function createArticulatedRig(
         pauldronScale,
         pauldronScale,
       );
+
+      if (shoulderStyle === 'traveler_mantle' && side < 0) {
+        // Player: layered asymmetric dark-cloth + bright-trimmed shoulder mantle over left shoulder.
+        addMesh(shoulder, g.travelerMantleCap, clothMat, -0.04, 0.06, -0.02, 0.12, 0.20, 0.32, 1.0, 1.0, 1.0);
+        addMesh(shoulder, g.travelerMantleTrim, armorMat, -0.04, 0.06, -0.02, 0.12, 0.20, 0.32, 1.0, 1.0, 1.0);
+      } else if (shoulderStyle === 'noble_plate') {
+        // Spire Vanguard: upright winged silver knight shoulder flanges.
+        addMesh(shoulder, g.noblePauldronWing, armorMat, side * 0.07, 0.06, -0.01, 0, 0, -side * 0.36);
+      }
     }
 
     const elbow = new THREE.Group();
@@ -1421,6 +2056,19 @@ export function createArticulatedRig(
       }
     });
     weaponMount.add(odachi);
+  } else if (weaponStyle === 'elongated_odachi') {
+    // The Ronin: elongated gracefully curved crimson-amber odachi (#ff6b4a) with circular tsuba.
+    const longOdachi = new THREE.Group();
+    longOdachi.rotation.x = -Math.PI / 2;
+    const bladeMat = createVibrantBladeMaterial(style.bladeColor ?? 0xff6b4a, 0.56);
+    ownedMaterials.push(bladeMat);
+    addMesh(longOdachi, g.odachiPommel, armorMat);
+    addMesh(longOdachi, g.odachiGrip, clothMat, 0, 0, 0, 0, 0, 0, 1, 1.15, 1);
+    addMesh(longOdachi, g.odachiLongTsuba, armorMat);
+    const blade = addMesh(longOdachi, g.odachiLongBlade, bladeMat);
+    blade.userData.isBlade = true;
+    addMesh(longOdachi, g.odachiLongFuller, clothMat);
+    weaponMount.add(longOdachi);
   } else if (weaponStyle === 'cleaver') {
     const cleaver = new THREE.Group();
     cleaver.rotation.x = -Math.PI / 2;
@@ -1472,6 +2120,21 @@ export function createArticulatedRig(
     const spearHead = addMesh(spear, g.spearHead, headMat);
     spearHead.userData.isBlade = true;
     weaponMount.add(spear);
+  } else if (weaponStyle === 'winged_longspear') {
+    // The Spire Vanguard: tall morning-gold winged longspear (#ffd45c) that brightens in Phase 2.
+    const spear = new THREE.Group();
+    spear.rotation.x = -Math.PI / 2;
+    const headMat = createVibrantBladeMaterial(style.bladeColor ?? 0xffd45c, 0.54);
+    ownedMaterials.push(headMat);
+    addMesh(spear, g.wingedSpearShaft, clothMat);
+    addMesh(spear, g.spearCollar, armorMat, 0, 0.22, 0, 0, 0, 0, 1.2, 1.2, 1.2);
+    const spearHead = addMesh(spear, g.wingedSpearHead, headMat);
+    spearHead.userData.isBlade = true;
+    const wingR = addMesh(spear, g.wingedSpearWing, headMat, 0.03, 1.94, 0, 0, 0, 0);
+    wingR.userData.isBlade = true;
+    const wingL = addMesh(spear, g.wingedSpearWing, headMat, -0.03, 1.94, 0, 0, Math.PI, 0);
+    wingL.userData.isBlade = true;
+    weaponMount.add(spear);
   } else if (weaponStyle === 'greatsword') {
     const gs = new THREE.Group();
     gs.rotation.x = -Math.PI / 2;
@@ -1487,43 +2150,100 @@ export function createArticulatedRig(
     blade.userData.isBlade = true;
     addMesh(gs, g.greatswordFuller, clothMat);
     weaponMount.add(gs);
+  } else if (weaponStyle === 'notched_greatsword') {
+    // The Hollow Sentinel: wide deeply-notched glacial-blue greatsword (#66c2ff).
+    const ngs = new THREE.Group();
+    ngs.rotation.x = -Math.PI / 2;
+    const bladeMat = createVibrantBladeMaterial(style.bladeColor ?? 0x66c2ff, 0.58);
+    ownedMaterials.push(bladeMat);
+    addMesh(ngs, g.odachiPommel, armorMat, 0, 0, 0, 0, 0, 0, 1.25, 1.25, 1.25);
+    addMesh(ngs, g.odachiGrip, clothMat, 0, 0, 0, 0, 0, 0, 1.15, 1.05, 1.15);
+    addMesh(ngs, g.notchedGreatswordGuard, armorMat);
+    const blade = addMesh(ngs, g.notchedGreatswordBlade, bladeMat);
+    blade.userData.isBlade = true;
+    addMesh(ngs, g.notchedGreatswordFuller, clothMat);
+    weaponMount.add(ngs);
   } else if (weaponStyle === 'broken_greatsword') {
+    // The Pale Sovereign: radiant fractured greatsword (#fff2b2 / #ffc947) with hovering broken tip segment.
     const bgs = new THREE.Group();
     bgs.rotation.x = -Math.PI / 2;
     const bladeMat = createVibrantBladeMaterial(style.bladeColor ?? style.armorColor, 0.52);
-    const coreMat = createVibrantBladeMaterial(style.bladeCoreColor ?? 0xffc947, 0.62);
+    const coreMat = createVibrantBladeMaterial(style.bladeCoreColor ?? 0xffc947, 0.64);
     ownedMaterials.push(bladeMat, coreMat);
-    addMesh(bgs, g.odachiPommel, armorMat);
+    addMesh(bgs, g.odachiPommel, armorMat, 0, 0, 0, 0, 0, 0, 1.2, 1.2, 1.2);
     addMesh(bgs, g.odachiGrip, clothMat);
-    addMesh(bgs, g.greatswordGuard, armorMat);
+    addMesh(bgs, g.notchedGreatswordGuard, armorMat);
     const blade = addMesh(bgs, g.brokenGreatswordBlade, bladeMat);
     blade.userData.isBlade = true;
     const core = addMesh(bgs, g.brokenGreatswordCore, coreMat, 0, 0, 0, 0, 0, 0, 1, 1, 1, true);
     core.userData.isBlade = true;
+
+    // Hovering broken tip segment levitating cleanly above the fractured blade break.
+    const floatingTipGroup = new THREE.Group();
+    floatingTipGroup.name = 'floating_broken_tip';
+    const tipBaseY = 1.92;
+    floatingTipGroup.position.set(0, tipBaseY, 0);
+    const tipMesh = addMesh(floatingTipGroup, g.brokenGreatswordFloatingTip, bladeMat);
+    tipMesh.userData.isBlade = true;
+    const tipCore = addMesh(
+      floatingTipGroup,
+      g.brokenGreatswordFloatingCore,
+      coreMat,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      1,
+      1,
+      1,
+      true,
+    );
+    tipCore.userData.isBlade = true;
+    bgs.add(floatingTipGroup);
+    visualHooks.floatingTipGroup = floatingTipGroup;
+    visualHooks.floatingTipBaseY = tipBaseY;
     weaponMount.add(bgs);
   } else if (weaponStyle === 'crescent_shears') {
-    let bladeMat: THREE.Material = armorMat;
-    if (style.bladeColor !== undefined) {
-      bladeMat = createVibrantBladeMaterial(style.bladeColor, 0.56);
-      ownedMaterials.push(bladeMat);
-    }
+    // The Blind Gardener: oversized curved jade-emerald twin crescent shears (#5cf29c).
+    // Phase 1: joined scissor-shears in rightHandSocket (two crossing curved blades + pivot pin).
+    // Phase 2: visually split into one curved blade in rightHandSocket and one in leftHandSocket!
+    const bladeMat = createVibrantBladeMaterial(style.bladeColor ?? 0x5cf29c, 0.58);
+    ownedMaterials.push(bladeMat);
+
     const rightShear = new THREE.Group();
     rightShear.rotation.x = -Math.PI / 2;
-    addMesh(rightShear, g.sickleHandle, clothMat);
-    const rBlade = addMesh(rightShear, g.shearBlade, bladeMat);
+    addMesh(rightShear, g.sickleHandle, clothMat, 0, 0, 0, 0, 0, 0, 1.15, 1.15, 1.15);
+    addMesh(rightShear, g.crescentShearPivot, armorMat, 0, 0, 0, Math.PI / 2, 0, 0);
+    const rBlade = addMesh(rightShear, g.crescentShearBlade, bladeMat);
     rBlade.userData.isBlade = true;
+
+    // Phase 1 joined opposing scissor blade (hidden once Phase 2 splits the shears).
+    const joinedSecondary = new THREE.Group();
+    joinedSecondary.name = 'joined_shear_blade';
+    joinedSecondary.rotation.set(0, Math.PI, 0.14);
+    const jBlade = addMesh(joinedSecondary, g.crescentShearBlade, bladeMat);
+    jBlade.userData.isBlade = true;
+    rightShear.add(joinedSecondary);
+    visualHooks.joinedShearBlade = joinedSecondary;
     weaponMount.add(rightShear);
 
+    // Phase 2 split offhand shear mounted directly in leftHandSocket (starts hidden in Phase 1,
+    // shares the exact same bladeMat so WebGL shader compilation warms up on frame 0).
     const leftMount = new THREE.Group();
+    leftMount.name = 'split_left_shear';
     leftMount.position.set(-0.01, -0.02, 0.04);
     leftMount.rotation.x = Math.PI;
     const leftShear = new THREE.Group();
     leftShear.rotation.set(-Math.PI / 2, Math.PI, 0);
-    addMesh(leftShear, g.sickleHandle, clothMat);
-    const lBlade = addMesh(leftShear, g.shearBlade, bladeMat);
+    addMesh(leftShear, g.sickleHandle, clothMat, 0, 0, 0, 0, 0, 0, 1.15, 1.15, 1.15);
+    const lBlade = addMesh(leftShear, g.crescentShearBlade, bladeMat);
     lBlade.userData.isBlade = true;
     leftMount.add(leftShear);
+    leftMount.visible = false;
     leftArm.handSocket.add(leftMount);
+    visualHooks.splitLeftShear = leftMount;
   }
 
   // --- Legs: leftHip -> leftKnee -> leftFoot, rightHip -> rightKnee -> rightFoot ---
@@ -1559,7 +2279,7 @@ export function createArticulatedRig(
   const leftLeg = buildLegChain(-1);
   const rightLeg = buildLegChain(1);
 
-  // --- 3-Segment Trailing Cloak Chain: torso -> cloakUpper -> cloakMid -> cloakLower ---
+  // --- 3-Segment Trailing Cloak / Back Accessory Chain: torso -> cloakUpper -> cloakMid -> cloakLower ---
   const cloakUpper = new THREE.Group();
   cloakUpper.name = 'cloakUpper';
   cloakUpper.position.set(0, 0.41, -0.145);
@@ -1572,13 +2292,104 @@ export function createArticulatedRig(
   cloakLower.name = 'cloakLower';
   cloakLower.position.set(0, -0.35 * Math.max(0.1, style.cloakLength), -0.006);
 
+  const backAcc = style.backAccessory ?? 'standard_cloak';
   if (style.cloakLength > 0.05) {
     const cw = style.cloakWidth;
     const cl = style.cloakLength;
-    addMesh(cloakUpper, g.cloakClasp, armorMat, 0, -0.01, 0.01);
-    addMesh(cloakUpper, g.cloakUpper, clothMat, 0, 0, 0, 0, 0, 0, cw, cl, 1);
-    addMesh(cloakMid, g.cloakMid, clothMat, 0, 0, 0, 0, 0, 0, cw, cl, 1);
-    addMesh(cloakLower, g.cloakLower, clothMat, 0, 0, 0, 0, 0, 0, cw, cl, 1);
+    if (backAcc === 'traveler_scarf') {
+      // Player: dark traveler cloak + expressive bright-slate 3-segment trailing scarf streamer.
+      const scarfMat = accentMat ?? armorMat;
+      addMesh(cloakUpper, g.cloakClasp, armorMat, 0, -0.01, 0.01);
+      addMesh(cloakUpper, g.cloakUpper, clothMat, 0, 0, 0, 0, 0, 0, cw, cl, 1);
+      addMesh(cloakMid, g.cloakMid, clothMat, 0, 0, 0, 0, 0, 0, cw, cl, 1);
+      addMesh(cloakLower, g.cloakLower, clothMat, 0, 0, 0, 0, 0, 0, cw, cl, 1);
+      // Expressive asymmetric scarf tail riding outside the left shoulder seam.
+      addMesh(cloakUpper, g.scarfUpper, scarfMat, -0.16, 0.01, -0.025, 0.06, 0, -0.10, 1, cl * 1.06, 1);
+      addMesh(cloakMid, g.scarfMid, scarfMat, -0.18, 0.0, -0.028, 0.08, 0, -0.12, 1, cl * 1.08, 1);
+      addMesh(cloakLower, g.scarfLower, scarfMat, -0.20, 0.0, -0.030, 0.10, 0, -0.14, 1, cl * 1.12, 1);
+    } else if (backAcc === 'tattered_cape') {
+      // Hollow Sentinel: heavy wide tattered cape with jagged notched lower hem.
+      addMesh(cloakUpper, g.cloakClasp, armorMat, 0, -0.01, 0.01, 0, 0, 0, 1.3, 1.1, 1);
+      addMesh(cloakUpper, g.cloakUpper, clothMat, 0, 0, 0, 0, 0, 0, cw * 1.12, cl, 1.1);
+      addMesh(cloakMid, g.cloakMid, clothMat, 0, 0, 0, 0, 0, 0, cw * 1.12, cl, 1.1);
+      addMesh(cloakLower, g.tatteredCapeLower, clothMat, 0, 0, 0, 0, 0, 0, cw * 1.04, cl, 1.0);
+    } else if (backAcc === 'shawl_strips') {
+      // Blind Gardener: 3 separated ragged trailing shawl strips.
+      const offsets = [-0.19, 0.0, 0.19];
+      for (let i = 0; i < offsets.length; i++) {
+        const ox = offsets[i] * cw;
+        addMesh(cloakUpper, g.shawlStripUpper, clothMat, ox, 0, 0, 0, 0, ox * 0.18, 1, cl, 1);
+        addMesh(cloakMid, g.shawlStripMid, clothMat, ox * 1.08, 0, 0, 0, 0, ox * 0.22, 1, cl, 1);
+        addMesh(
+          cloakLower,
+          g.shawlStripLower,
+          i === 1 ? armorMat : clothMat,
+          ox * 1.16,
+          0,
+          0,
+          0,
+          0,
+          ox * 0.24,
+          1,
+          cl * (i === 1 ? 1.12 : 0.94),
+          1,
+        );
+      }
+    } else if (backAcc === 'split_haori') {
+      // The Ronin: split haori coat tails that part and whip dynamically during iaijutsu dashes!
+      const tailLeft = new THREE.Group();
+      tailLeft.name = 'haori_tail_left';
+      tailLeft.position.set(-0.14 * cw, 0, 0);
+      addMesh(tailLeft, g.haoriTailUpper, clothMat, 0, 0, 0, 0, 0, 0, cw, cl, 1);
+      const tailLeftMid = new THREE.Group();
+      tailLeftMid.position.set(0, -0.34 * cl, -0.008);
+      addMesh(tailLeftMid, g.haoriTailMid, clothMat, 0, 0, 0, 0, 0, 0, cw, cl, 1);
+      const tailLeftLow = new THREE.Group();
+      tailLeftLow.position.set(0, -0.36 * cl, -0.006);
+      addMesh(tailLeftLow, g.haoriTailLower, clothMat, 0, 0, 0, 0, 0, 0, cw, cl, 1);
+      addMesh(tailLeftLow, g.cloakClasp, accentMat ?? armorMat, 0, -0.34 * cl, 0, 0, 0, 0, cw * 1.4, 0.7, 0.8);
+      tailLeftMid.add(tailLeftLow);
+      tailLeft.add(tailLeftMid);
+      cloakUpper.add(tailLeft);
+
+      const tailRight = new THREE.Group();
+      tailRight.name = 'haori_tail_right';
+      tailRight.position.set(0.14 * cw, 0, 0);
+      addMesh(tailRight, g.haoriTailUpper, clothMat, 0, 0, 0, 0, 0, 0, cw, cl, 1);
+      const tailRightMid = new THREE.Group();
+      tailRightMid.position.set(0, -0.34 * cl, -0.008);
+      addMesh(tailRightMid, g.haoriTailMid, clothMat, 0, 0, 0, 0, 0, 0, cw, cl, 1);
+      const tailRightLow = new THREE.Group();
+      tailRightLow.position.set(0, -0.36 * cl, -0.006);
+      addMesh(tailRightLow, g.haoriTailLower, clothMat, 0, 0, 0, 0, 0, 0, cw, cl, 1);
+      addMesh(tailRightLow, g.cloakClasp, accentMat ?? armorMat, 0, -0.34 * cl, 0, 0, 0, 0, cw * 1.4, 0.7, 0.8);
+      tailRightMid.add(tailRightLow);
+      tailRight.add(tailRightMid);
+      cloakUpper.add(tailRight);
+
+      visualHooks.splitTailLeft = tailLeft;
+      visualHooks.splitTailRight = tailRight;
+    } else if (backAcc === 'banner_cape') {
+      // Spire Vanguard: streaming 3-segment noble banner-cape with bright central heraldic stripe.
+      addMesh(cloakUpper, g.cloakClasp, armorMat, 0, 0.02, 0.01, 0, 0, 0, 1.35, 1.15, 1);
+      addMesh(cloakUpper, g.bannerUpper, clothMat, 0, 0.02, 0, 0, 0, 0, cw, cl, 1);
+      addMesh(cloakUpper, g.bannerStripe, armorMat, 0, 0.02, -0.008, 0, 0, 0, cw, cl, 1);
+      addMesh(cloakMid, g.bannerMid, clothMat, 0, 0, 0, 0, 0, 0, cw, cl, 1);
+      addMesh(cloakMid, g.bannerStripe, armorMat, 0, 0, -0.008, 0, 0, 0, cw, cl, 1);
+      addMesh(cloakLower, g.bannerLower, clothMat, 0, 0, 0, 0, 0, 0, cw, cl, 1);
+      addMesh(cloakLower, g.bannerStripe, armorMat, 0, 0, -0.008, 0, 0, 0, cw * 0.9, cl * 0.72, 1);
+    } else if (backAcc === 'royal_cloak') {
+      // Pale Sovereign: wide commanding tattered royal mantle with ivory-gold upper trim.
+      addMesh(cloakUpper, g.royalMantleTrim, armorMat, 0, 0.01, -0.01, 0, 0, 0, cw, 1, 1);
+      addMesh(cloakUpper, g.cloakUpper, clothMat, 0, 0, 0, 0, 0, 0, cw * 1.16, cl, 1.05);
+      addMesh(cloakMid, g.cloakMid, clothMat, 0, 0, 0, 0, 0, 0, cw * 1.18, cl, 1.05);
+      addMesh(cloakLower, g.tatteredCapeLower, clothMat, 0, 0, 0, 0, 0, 0, cw * 1.14, cl, 1.05);
+    } else {
+      addMesh(cloakUpper, g.cloakClasp, armorMat, 0, -0.01, 0.01);
+      addMesh(cloakUpper, g.cloakUpper, clothMat, 0, 0, 0, 0, 0, 0, cw, cl, 1);
+      addMesh(cloakMid, g.cloakMid, clothMat, 0, 0, 0, 0, 0, 0, cw, cl, 1);
+      addMesh(cloakLower, g.cloakLower, clothMat, 0, 0, 0, 0, 0, 0, cw, cl, 1);
+    }
   }
 
   cloakUpper.add(cloakMid);
@@ -1611,5 +2422,5 @@ export function createArticulatedRig(
     cloakLower,
   };
 
-  return new ArticulatedRig(joints, style, ownedMaterials, pelvisBaseY);
+  return new ArticulatedRig(joints, style, ownedMaterials, pelvisBaseY, visualHooks);
 }

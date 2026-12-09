@@ -4,7 +4,9 @@ import type { CollisionSystem } from '../core/CollisionSystem';
 
 export const MAX_HAZARD_PROJECTILES = 96;
 export const MAX_HAZARD_RINGS = 8;
-export const MAX_HAZARD_ZONES = 20;
+export const MAX_HAZARD_ZONES = 36;
+export const MAX_BEAM_LANES = 24;
+export const MAX_HAZARD_METEORS = 24;
 const ARENA_RING_SLOT = MAX_HAZARD_RINGS - 1;
 /** Halved radial expansion speed (0.5x) so shockwave rings roll smoothly while keeping distance-scaling AOE. */
 const SHOCKWAVE_RING_SPEED_MULT = 0.5;
@@ -18,6 +20,11 @@ const DEFLECT_DAMAGE_MULT = 2.2;
 const DEFLECT_MIN_DAMAGE = 32;
 const DEFLECT_DEFAULT_POSTURE = 35;
 const ZONE_FADE_OUT = 0.22;
+const METEOR_FALL_WINDOW = 0.28;
+const METEOR_FALL_HEIGHT = 18.0;
+const METEOR_IMPACT_BURST_TIME = 0.22;
+const METEOR_CAMERA_PUNCH = 0.08;
+const MAX_HAZARD_LUMA = 1.05;
 
 // Color-coded luminance-clamped (<= 1.05 luma) hazard palette:
 // Crimson-orange (#ff3b2f) = unparryable, Electric cyan (#7ef2ff) = parryable, Gold-white (#fff2a6) = deflected friendly.
@@ -55,6 +62,15 @@ const COL_TELE_CRIMS_R = 1.0;
 const COL_TELE_CRIMS_G = 0.196;
 const COL_TELE_CRIMS_B = 0.157;
 
+// Falling meteor lance palette (clamped <= 1.05 luma): radiant gold (#ffcf66) -> crimson-orange (#ff6b3d).
+const COL_METEOR_GOLD_R = 1.0;
+const COL_METEOR_GOLD_G = 0.812;
+const COL_METEOR_GOLD_B = 0.400;
+
+const COL_METEOR_CRIMS_R = 1.0;
+const COL_METEOR_CRIMS_G = 0.420;
+const COL_METEOR_CRIMS_B = 0.239;
+
 /**
  * Build a crisp bordered corridor outline geometry in the XZ plane (1x1 unit footprint, y = 0):
  * left/right danger rails + front/back end-caps, so linear beam lanes never render as solid squares.
@@ -77,6 +93,60 @@ function createBeamCorridorGeometry(): THREE.BufferGeometry {
   // Crisp front & rear end-cap bars framing the exact lane endpoints.
   pushQuadXZ(-0.40, 0.40, -0.5, -0.475);
   pushQuadXZ(-0.40, 0.40, 0.475, 0.5);
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.computeVertexNormals();
+  geo.computeBoundingSphere();
+  return geo;
+}
+
+/**
+ * Build a sleek tapered vertical shard/lance geometry pointing straight down (`y = 0` spear tip,
+ * flaring to radius `0.38` at `y = 0.9`, then tapering into a radiant tail up to `y = 4.6`).
+ */
+function createMeteorLanceGeometry(): THREE.BufferGeometry {
+  const positions: number[] = [];
+  const sides = 6;
+  const midY = 0.92;
+  const midR = 0.38;
+  const topY = 4.6;
+  const topR = 0.03;
+
+  for (let i = 0; i < sides; i++) {
+    const a0 = (i / sides) * Math.PI * 2;
+    const a1 = ((i + 1) / sides) * Math.PI * 2;
+    const c0 = Math.cos(a0);
+    const s0 = Math.sin(a0);
+    const c1 = Math.cos(a1);
+    const s1 = Math.sin(a1);
+
+    const mx0 = c0 * midR;
+    const mz0 = s0 * midR;
+    const mx1 = c1 * midR;
+    const mz1 = s1 * midR;
+
+    const tx0 = c0 * topR;
+    const tz0 = s0 * topR;
+    const tx1 = c1 * topR;
+    const tz1 = s1 * topR;
+
+    // Sharp downward spearhead cone (tip at origin -> mid collar).
+    positions.push(
+      0, 0, 0,
+      mx1, midY, mz1,
+      mx0, midY, mz0,
+    );
+    // Elongated tapered upper shard tail (mid collar -> needle spire).
+    positions.push(
+      mx0, midY, mz0,
+      mx1, midY, mz1,
+      tx1, topY, tz1,
+      mx0, midY, mz0,
+      tx1, topY, tz1,
+      tx0, topY, tz0,
+    );
+  }
 
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
@@ -122,15 +192,29 @@ interface ShockwaveRingSlot {
   b: number;
 }
 
-type GroundZoneKind = 'circle' | 'line';
-
 interface GroundZoneSlot {
   active: boolean;
-  kind: GroundZoneKind;
+  isMeteor: boolean;
+  impactTriggered: boolean;
+  x: number;
+  z: number;
+  radius: number;
+  telegraphTime: number;
+  activeTime: number;
+  elapsed: number;
+  damage: number;
+  hasHitPlayer: boolean;
+  hitCooldown: number;
+  r: number;
+  g: number;
+  b: number;
+}
+
+interface BeamLaneSlot {
+  active: boolean;
   x: number;
   z: number;
   rotY: number;
-  radius: number;
   width: number;
   length: number;
   telegraphTime: number;
@@ -156,6 +240,7 @@ export interface HazardPlayerState {
   onDamage: (damage: number, knockDirX: number, knockDirZ: number) => void;
   onPushback?: (impulseX: number, impulseZ: number) => void;
   onParryDeflect: (projX: number, projZ: number, dirX: number, dirZ: number) => void;
+  onCameraPunch?: (dirX: number, dirZ: number, amount: number) => void;
 }
 
 /** Lightweight enemy read/damage bridge so `HazardPool` stays decoupled from `Engine`. */
@@ -181,10 +266,12 @@ export interface HazardEnemyBridge {
 
 /**
  * Self-contained, zero-allocation combat hazard & bullet-hell pool backed by
- * 3 `THREE.InstancedMesh` draw calls total:
+ * pooled `THREE.InstancedMesh` draw calls:
  * 1. Color-coded projectiles (pool size 96): crimson unparryable, cyan parryable, gold deflected.
  * 2. Expanding ground-hugging shockwave rings (pool size 8): jump/dash-through ring hazard.
- * 3. Timed ground zones / brambles / line beams (pool size 12): telegraph pulse -> active -> fade.
+ * 3. Circular ground zones / meteor targets (pool size 36): crisp outer ring + inner fill + burst.
+ * 4. Linear beam lanes / criss-cross webs (pool size 24): bordered danger corridor + center core.
+ * 5. Falling meteor lances (pool size 24, 1 draw call): tapered vertical gold-crimson shards.
  */
 export class HazardPool {
   public readonly object3D = new THREE.Group();
@@ -192,6 +279,7 @@ export class HazardPool {
   private readonly projectiles: ProjectileSlot[] = [];
   private readonly rings: ShockwaveRingSlot[] = [];
   private readonly zones: GroundZoneSlot[] = [];
+  private readonly beamLanes: BeamLaneSlot[] = [];
 
   private readonly projectileGeo: THREE.SphereGeometry;
   private readonly projectileMat: THREE.MeshBasicMaterial;
@@ -201,7 +289,7 @@ export class HazardPool {
   private readonly ringMat: THREE.MeshBasicMaterial;
   private readonly ringMesh: THREE.InstancedMesh;
 
-  // Crisp instanced circular telegraphs: hollow outer ring + expanding inner fill + vertical burst.
+  // Crisp instanced circular telegraphs (capacity 36): hollow outer ring + expanding inner fill + vertical burst.
   private readonly circleOuterGeo: THREE.RingGeometry;
   private readonly circleOuterMat: THREE.MeshBasicMaterial;
   private readonly circleOuterMesh: THREE.InstancedMesh;
@@ -214,7 +302,7 @@ export class HazardPool {
   private readonly circleBurstMat: THREE.MeshBasicMaterial;
   private readonly circleBurstMesh: THREE.InstancedMesh;
 
-  // Crisp instanced linear beam lanes: bordered danger corridor + glowing center charge line.
+  // Crisp instanced linear beam lanes (capacity 24): bordered danger corridor + glowing center charge line.
   private readonly beamCorridorGeo: THREE.BufferGeometry;
   private readonly beamCorridorMat: THREE.MeshBasicMaterial;
   private readonly beamCorridorMesh: THREE.InstancedMesh;
@@ -223,11 +311,17 @@ export class HazardPool {
   private readonly beamCoreMat: THREE.MeshBasicMaterial;
   private readonly beamCoreMesh: THREE.InstancedMesh;
 
+  // Instanced falling meteor lances (capacity 24, 1 draw call): tapered vertical gold-crimson shard.
+  private readonly meteorGeo: THREE.BufferGeometry;
+  private readonly meteorMat: THREE.MeshBasicMaterial;
+  private readonly meteorMesh: THREE.InstancedMesh;
+
   private hadActiveProjectiles = false;
   private hadActiveRings = false;
   private hadActiveCircleZones = false;
   private hadActiveCircleBursts = false;
   private hadActiveBeamZones = false;
+  private hadActiveMeteors = false;
   private pulseClock = 0;
 
   // Pre-allocated scratch math objects (zero per-frame heap allocations).
@@ -309,17 +403,15 @@ export class HazardPool {
     this.initInstancedMesh(this.ringMesh, MAX_HAZARD_RINGS);
     this.object3D.add(this.ringMesh);
 
-    // 3. Pre-allocate 12 timed ground hazard zones (crisp circular rings + vertical burst, bordered beam lanes).
+    // 3. Pre-allocate 36 circular ground zones / meteor target telegraphs (outer ring + inner fill + burst).
     for (let i = 0; i < MAX_HAZARD_ZONES; i++) {
       this.zones.push({
         active: false,
-        kind: 'circle',
+        isMeteor: false,
+        impactTriggered: false,
         x: 0,
         z: 0,
-        rotY: 0,
         radius: 2.0,
-        width: 1.5,
-        length: 8.0,
         telegraphTime: 0.75,
         activeTime: 0.5,
         elapsed: 0,
@@ -332,7 +424,7 @@ export class HazardPool {
       });
     }
 
-    // Circular Zone Part A: Crisp hollow outer danger ring.
+    // Circular Zone Part A: Crisp hollow outer danger ring (capacity 36).
     this.circleOuterGeo = new THREE.RingGeometry(0.86, 1.0, 32);
     this.circleOuterGeo.rotateX(-Math.PI / 2);
     this.circleOuterMat = new THREE.MeshBasicMaterial({
@@ -351,7 +443,7 @@ export class HazardPool {
     this.initInstancedMesh(this.circleOuterMesh, MAX_HAZARD_ZONES);
     this.object3D.add(this.circleOuterMesh);
 
-    // Circular Zone Part B: Smoothly expanding 0% -> 100% inner fill disk.
+    // Circular Zone Part B: Smoothly expanding 0% -> 100% inner fill disk (capacity 36).
     this.circleInnerGeo = new THREE.CircleGeometry(1.0, 28);
     this.circleInnerGeo.rotateX(-Math.PI / 2);
     this.circleInnerMat = new THREE.MeshBasicMaterial({
@@ -370,7 +462,7 @@ export class HazardPool {
     this.initInstancedMesh(this.circleInnerMesh, MAX_HAZARD_ZONES);
     this.object3D.add(this.circleInnerMesh);
 
-    // Circular Zone Part C: Vertical detonation flash cylinder on activeTime.
+    // Circular Zone Part C: Vertical detonation flash cylinder on activeTime (capacity 36).
     this.circleBurstGeo = new THREE.CylinderGeometry(0.92, 1.0, 1.0, 20, 1, true);
     this.circleBurstGeo.translate(0, 0.5, 0);
     this.circleBurstMat = new THREE.MeshBasicMaterial({
@@ -389,7 +481,28 @@ export class HazardPool {
     this.initInstancedMesh(this.circleBurstMesh, MAX_HAZARD_ZONES);
     this.object3D.add(this.circleBurstMesh);
 
-    // Linear Beam Part A: Narrow bordered danger corridor rails (never a solid square).
+    // 4. Pre-allocate 24 linear beam lanes / criss-cross webs (bordered danger corridor + center core).
+    for (let i = 0; i < MAX_BEAM_LANES; i++) {
+      this.beamLanes.push({
+        active: false,
+        x: 0,
+        z: 0,
+        rotY: 0,
+        width: 1.5,
+        length: 10.0,
+        telegraphTime: 1.55,
+        activeTime: 0.24,
+        elapsed: 0,
+        damage: 18,
+        hasHitPlayer: false,
+        hitCooldown: 0,
+        r: COL_GOLD_R,
+        g: 0.82,
+        b: 0.42,
+      });
+    }
+
+    // Linear Beam Part A: Narrow bordered danger corridor rails (capacity 24).
     this.beamCorridorGeo = createBeamCorridorGeometry();
     this.beamCorridorMat = new THREE.MeshBasicMaterial({
       color: 0xffffff,
@@ -402,12 +515,12 @@ export class HazardPool {
     this.beamCorridorMesh = new THREE.InstancedMesh(
       this.beamCorridorGeo,
       this.beamCorridorMat,
-      MAX_HAZARD_ZONES,
+      MAX_BEAM_LANES,
     );
-    this.initInstancedMesh(this.beamCorridorMesh, MAX_HAZARD_ZONES);
+    this.initInstancedMesh(this.beamCorridorMesh, MAX_BEAM_LANES);
     this.object3D.add(this.beamCorridorMesh);
 
-    // Linear Beam Part B: Glowing center charge line that snaps bright on detonation.
+    // Linear Beam Part B: Glowing center charge line that snaps bright on detonation (capacity 24).
     this.beamCoreGeo = new THREE.PlaneGeometry(1, 1);
     this.beamCoreGeo.rotateX(-Math.PI / 2);
     this.beamCoreMat = new THREE.MeshBasicMaterial({
@@ -421,10 +534,28 @@ export class HazardPool {
     this.beamCoreMesh = new THREE.InstancedMesh(
       this.beamCoreGeo,
       this.beamCoreMat,
-      MAX_HAZARD_ZONES,
+      MAX_BEAM_LANES,
     );
-    this.initInstancedMesh(this.beamCoreMesh, MAX_HAZARD_ZONES);
+    this.initInstancedMesh(this.beamCoreMesh, MAX_BEAM_LANES);
     this.object3D.add(this.beamCoreMesh);
+
+    // 5. Pre-allocate 24 falling meteor lances (1 InstancedMesh draw call, radiant gold-crimson shards).
+    this.meteorGeo = createMeteorLanceGeometry();
+    this.meteorMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.94,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      toneMapped: false,
+    });
+    this.meteorMesh = new THREE.InstancedMesh(
+      this.meteorGeo,
+      this.meteorMat,
+      MAX_HAZARD_METEORS,
+    );
+    this.initInstancedMesh(this.meteorMesh, MAX_HAZARD_METEORS);
+    this.object3D.add(this.meteorMesh);
   }
 
   private initInstancedMesh(mesh: THREE.InstancedMesh, count: number): void {
@@ -461,14 +592,29 @@ export class HazardPool {
     mesh.setMatrixAt(idx, mat);
   }
 
+  private clampColorLuminance(col: THREE.Color, maxLuma = MAX_HAZARD_LUMA): void {
+    if (!Number.isFinite(col.r) || !Number.isFinite(col.g) || !Number.isFinite(col.b)) {
+      col.setRGB(1.0, 0.65, 0.25);
+      return;
+    }
+    const r = Math.max(0, col.r);
+    const g = Math.max(0, col.g);
+    const b = Math.max(0, col.b);
+    const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if (luma > maxLuma && luma > 0.0001) {
+      const s = maxLuma / luma;
+      col.setRGB(Math.min(1.05, r * s), Math.min(1.05, g * s), Math.min(1.05, b * s));
+    } else {
+      col.setRGB(Math.min(1.05, r), Math.min(1.05, g), Math.min(1.05, b));
+    }
+  }
+
   private safeSetColorAt(mesh: THREE.InstancedMesh, idx: number, col: THREE.Color): void {
     if (idx < 0 || idx >= mesh.count) return;
     if (!mesh.instanceColor) {
       mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(mesh.count * 3), 3);
     }
-    if (!Number.isFinite(col.r) || !Number.isFinite(col.g) || !Number.isFinite(col.b)) {
-      col.setRGB(1, 1, 1);
-    }
+    this.clampColorLuminance(col, MAX_HAZARD_LUMA);
     mesh.setColorAt(idx, col);
   }
 
@@ -814,13 +960,11 @@ export class HazardPool {
     if (!Number.isFinite(x) || !Number.isFinite(z)) return;
     const slot = this.acquireZoneSlot();
     slot.active = true;
-    slot.kind = 'circle';
+    slot.isMeteor = false;
+    slot.impactTriggered = false;
     slot.x = x;
     slot.z = z;
-    slot.rotY = 0;
     slot.radius = Math.max(0.5, Number.isFinite(radius) ? radius : 2.2);
-    slot.width = slot.radius * 2;
-    slot.length = slot.radius * 2;
     slot.telegraphTime = Math.max(0.1, Number.isFinite(telegraphTime) ? telegraphTime : 0.75);
     slot.activeTime = Math.max(0.1, Number.isFinite(activeTime) ? activeTime : 0.55);
     slot.elapsed = 0;
@@ -828,12 +972,48 @@ export class HazardPool {
     slot.hasHitPlayer = false;
     slot.hitCooldown = 0;
     this.colorScratch.setHex(Number.isFinite(colorHex) ? colorHex : 0xff3b2f);
+    this.clampColorLuminance(this.colorScratch, MAX_HAZARD_LUMA);
     slot.r = this.colorScratch.r;
     slot.g = this.colorScratch.g;
     slot.b = this.colorScratch.b;
   }
 
-  /** Spawn a telegraphed oriented ground beam / line strip hazard. */
+  /**
+   * Spawn a stacking meteor strike: places a crisp expanding circular ground target ring
+   * (`y = terrain + 0.10`), streaks a tapered gold-crimson vertical meteor lance down from
+   * `y + 18` during the final `0.28s` of `telegraphTime`, then detonates with a `0.22s`
+   * bright burst ring (`hasHitPlayer` guarded) and a `0.08`-unit micro camera punch.
+   */
+  public spawnMeteor(
+    x: number,
+    z: number,
+    radius = 2.15,
+    telegraphTime = 1.22,
+    colorHex = 0xffcf66,
+    damage = 21,
+  ): void {
+    if (!Number.isFinite(x) || !Number.isFinite(z)) return;
+    const slot = this.acquireZoneSlot();
+    slot.active = true;
+    slot.isMeteor = true;
+    slot.impactTriggered = false;
+    slot.x = x;
+    slot.z = z;
+    slot.radius = Math.max(0.6, Number.isFinite(radius) ? radius : 2.15);
+    slot.telegraphTime = Math.max(0.32, Number.isFinite(telegraphTime) ? telegraphTime : 1.22);
+    slot.activeTime = METEOR_IMPACT_BURST_TIME;
+    slot.elapsed = 0;
+    slot.damage = Number.isFinite(damage) ? damage : 21;
+    slot.hasHitPlayer = false;
+    slot.hitCooldown = 0;
+    this.colorScratch.setHex(Number.isFinite(colorHex) ? colorHex : 0xffcf66);
+    this.clampColorLuminance(this.colorScratch, MAX_HAZARD_LUMA);
+    slot.r = this.colorScratch.r;
+    slot.g = this.colorScratch.g;
+    slot.b = this.colorScratch.b;
+  }
+
+  /** Spawn a telegraphed oriented ground beam / line strip hazard (24-slot pool). */
   public spawnGroundLine(
     x: number,
     z: number,
@@ -846,13 +1026,11 @@ export class HazardPool {
     colorHex = 0xffd268,
   ): void {
     if (!Number.isFinite(x) || !Number.isFinite(z)) return;
-    const slot = this.acquireZoneSlot();
+    const slot = this.acquireBeamSlot();
     slot.active = true;
-    slot.kind = 'line';
     slot.x = x;
     slot.z = z;
     slot.rotY = Number.isFinite(rotY) ? rotY : 0;
-    slot.radius = width * 0.5;
     slot.width = Math.max(0.4, Number.isFinite(width) ? width : 1.6);
     slot.length = Math.max(1.0, Number.isFinite(length) ? length : 10.0);
     slot.telegraphTime = Math.max(0.1, Number.isFinite(telegraphTime) ? telegraphTime : 0.7);
@@ -862,6 +1040,7 @@ export class HazardPool {
     slot.hasHitPlayer = false;
     slot.hitCooldown = 0;
     this.colorScratch.setHex(Number.isFinite(colorHex) ? colorHex : 0xffd268);
+    this.clampColorLuminance(this.colorScratch, MAX_HAZARD_LUMA);
     slot.r = this.colorScratch.r;
     slot.g = this.colorScratch.g;
     slot.b = this.colorScratch.b;
@@ -888,11 +1067,139 @@ export class HazardPool {
     this.spawnGroundLine(x, z, rotY, width, length, clampedTele, clampedActive, damage, colorHex);
   }
 
+  /**
+   * Zero-allocation criss-cross arena web helper: stamps `laneCount` (4 to 8) sharp bordered
+   * danger lanes across `(centerX, centerZ)` that pulse for `telegraphTime` (default `1.55s`)
+   * before detonating simultaneously—leaving clear safe diamonds & wedges to double-dash into.
+   */
+  public spawnCrissCrossLanes(
+    centerX: number,
+    centerZ: number,
+    laneCount: number,
+    length = 22.0,
+    width = 1.55,
+    baseAngle = 0,
+    telegraphTime = 1.55,
+    colorHex = 0xffcf66,
+    damage = 20,
+  ): void {
+    if (!Number.isFinite(centerX) || !Number.isFinite(centerZ)) return;
+    const count = Math.max(2, Math.min(MAX_BEAM_LANES, laneCount | 0));
+    const safeLen = Math.max(6.0, Number.isFinite(length) ? length : 22.0);
+    const safeWidth = Math.max(0.75, Number.isFinite(width) ? width : 1.55);
+    const safeAngle = Number.isFinite(baseAngle) ? baseAngle : 0;
+    const safeTele = Math.max(0.9, Number.isFinite(telegraphTime) ? telegraphTime : 1.55);
+    const activeTime = 0.24;
+
+    if (count === 4) {
+      // 2x2 rotated diamond grid: crisp safe center diamond + 4 wide outer wedges.
+      const offset = 2.95;
+      for (let axis = 0; axis < 2; axis++) {
+        const ang = safeAngle + axis * (Math.PI * 0.5);
+        const dirX = Math.cos(ang);
+        const dirZ = Math.sin(ang);
+        const perpX = -dirZ;
+        const perpZ = dirX;
+        const rotY = Math.atan2(dirX, -dirZ);
+        this.spawnGroundLine(
+          centerX + perpX * offset,
+          centerZ + perpZ * offset,
+          rotY,
+          safeWidth,
+          safeLen,
+          safeTele,
+          activeTime,
+          damage,
+          colorHex,
+        );
+        this.spawnGroundLine(
+          centerX - perpX * offset,
+          centerZ - perpZ * offset,
+          rotY,
+          safeWidth,
+          safeLen,
+          safeTele,
+          activeTime,
+          damage,
+          colorHex,
+        );
+      }
+      return;
+    }
+
+    if (count === 6) {
+      // 3x3 orthogonal Sun-Grid: 6 intersecting laser lanes with 4 crisp inner safe cells.
+      const spacing = 4.25;
+      for (let axis = 0; axis < 2; axis++) {
+        const ang = safeAngle + axis * (Math.PI * 0.5);
+        const dirX = Math.cos(ang);
+        const dirZ = Math.sin(ang);
+        const perpX = -dirZ;
+        const perpZ = dirX;
+        const rotY = Math.atan2(dirX, -dirZ);
+        for (let k = -1; k <= 1; k++) {
+          const off = k * spacing;
+          this.spawnGroundLine(
+            centerX + perpX * off,
+            centerZ + perpZ * off,
+            rotY,
+            safeWidth,
+            safeLen,
+            safeTele,
+            activeTime,
+            damage,
+            colorHex,
+          );
+        }
+      }
+      return;
+    }
+
+    // Radial star-lattice (5, 7, 8, etc.): evenly spaced chord lines tangent to a safe inner core,
+    // forming a dramatic star-web with a readable center sanctuary and wide outer wedges.
+    const step = Math.PI / count;
+    const chordRadius = count >= 7 ? 2.55 : 2.35;
+    for (let i = 0; i < count; i++) {
+      const ang = safeAngle + i * step;
+      const dirX = Math.cos(ang);
+      const dirZ = Math.sin(ang);
+      const perpX = -dirZ;
+      const perpZ = dirX;
+      const side = i % 2 === 0 ? 1 : -1;
+      const rotY = Math.atan2(dirX, -dirZ);
+      this.spawnGroundLine(
+        centerX + perpX * chordRadius * side,
+        centerZ + perpZ * chordRadius * side,
+        rotY,
+        safeWidth,
+        safeLen,
+        safeTele,
+        activeTime,
+        damage,
+        colorHex,
+      );
+    }
+  }
+
   private acquireZoneSlot(): GroundZoneSlot {
     let slot = this.zones[0];
     let oldest = -1;
     for (let i = 0; i < MAX_HAZARD_ZONES; i++) {
       const s = this.zones[i];
+      if (!s.active) return s;
+      if (s.elapsed > oldest) {
+        oldest = s.elapsed;
+        slot = s;
+      }
+    }
+    return slot;
+  }
+
+  private acquireBeamSlot(): BeamLaneSlot {
+    let slot = this.beamLanes[0];
+    let oldest = -1;
+    for (let i = 0; i < MAX_BEAM_LANES; i++) {
+      const s = this.beamLanes[i];
       if (!s.active) return s;
       if (s.elapsed > oldest) {
         oldest = s.elapsed;
@@ -911,7 +1218,7 @@ export class HazardPool {
     }
   }
 
-  /** Immediately clear every active projectile, shockwave ring, and ground zone. */
+  /** Immediately clear every active projectile, shockwave ring, ground zone, beam lane, and meteor. */
   public clear(): void {
     for (let i = 0; i < MAX_HAZARD_PROJECTILES; i++) this.projectiles[i].active = false;
     for (let i = 0; i < MAX_HAZARD_RINGS; i++) {
@@ -919,6 +1226,7 @@ export class HazardPool {
       this.rings[i].persistent = false;
     }
     for (let i = 0; i < MAX_HAZARD_ZONES; i++) this.zones[i].active = false;
+    for (let i = 0; i < MAX_BEAM_LANES; i++) this.beamLanes[i].active = false;
 
     this.posScratch.set(0, -100, 0);
     this.quatScratch.identity();
@@ -961,7 +1269,7 @@ export class HazardPool {
       this.hadActiveCircleBursts = false;
     }
     if (this.hadActiveBeamZones) {
-      for (let i = 0; i < MAX_HAZARD_ZONES; i++) {
+      for (let i = 0; i < MAX_BEAM_LANES; i++) {
         this.beamCorridorMesh.setMatrixAt(i, this.matScratch);
         this.beamCoreMesh.setMatrixAt(i, this.matScratch);
       }
@@ -970,6 +1278,14 @@ export class HazardPool {
       this.beamCorridorMesh.visible = false;
       this.beamCoreMesh.visible = false;
       this.hadActiveBeamZones = false;
+    }
+    if (this.hadActiveMeteors) {
+      for (let i = 0; i < MAX_HAZARD_METEORS; i++) {
+        this.meteorMesh.setMatrixAt(i, this.matScratch);
+      }
+      this.meteorMesh.instanceMatrix.needsUpdate = true;
+      this.meteorMesh.visible = false;
+      this.hadActiveMeteors = false;
     }
   }
 
@@ -986,6 +1302,7 @@ export class HazardPool {
     this.updateProjectiles(dt, player, enemies, terrain, collision);
     this.updateRings(dt, player, terrain);
     this.updateZones(dt, player, terrain);
+    this.updateBeamLanes(dt, player, terrain);
   }
 
   private sampleGroundY(terrain: TerrainGrid | null, x: number, z: number): number {
@@ -1306,11 +1623,10 @@ export class HazardPool {
   ): void {
     let activeCircles = 0;
     let activeBursts = 0;
-    let activeBeams = 0;
+    let activeMeteors = 0;
     const mat = this.matScratch;
     const pos = this.posScratch;
     const quat = this.quatScratch;
-    const euler = this.eulerScratch;
     const scl = this.scaleScratch;
     const col = this.colorScratch;
 
@@ -1320,11 +1636,13 @@ export class HazardPool {
     for (let i = 0; i < MAX_HAZARD_ZONES; i++) {
       const z = this.zones[i];
       if (!z.active) {
-        this.hideZoneInstance(this.circleOuterMesh, i);
-        this.hideZoneInstance(this.circleInnerMesh, i);
-        this.hideZoneInstance(this.circleBurstMesh, i);
-        this.hideZoneInstance(this.beamCorridorMesh, i);
-        this.hideZoneInstance(this.beamCoreMesh, i);
+        if (this.hadActiveCircleZones) {
+          this.hideZoneInstance(this.circleOuterMesh, i);
+          this.hideZoneInstance(this.circleInnerMesh, i);
+        }
+        if (this.hadActiveCircleBursts) {
+          this.hideZoneInstance(this.circleBurstMesh, i);
+        }
         continue;
       }
 
@@ -1335,36 +1653,33 @@ export class HazardPool {
         this.hideZoneInstance(this.circleOuterMesh, i);
         this.hideZoneInstance(this.circleInnerMesh, i);
         this.hideZoneInstance(this.circleBurstMesh, i);
-        this.hideZoneInstance(this.beamCorridorMesh, i);
-        this.hideZoneInstance(this.beamCoreMesh, i);
         continue;
       }
 
       const isTelegraph = z.elapsed < z.telegraphTime;
       const isLive = !isTelegraph && z.elapsed < z.telegraphTime + z.activeTime;
-      const isPersistentZone = z.activeTime > 1.2;
+      const isPersistentZone = !z.isMeteor && z.activeTime > 1.2;
       if (z.hitCooldown > 0) z.hitCooldown = Math.max(0, z.hitCooldown - dt);
 
-      // Active damage window: respects dash i-frames; short bursts hit once, persistent brambles tick on cooldown.
+      // Meteor impact beat: fire tiny damped micro camera punch (0.08 units) exactly once on touchdown.
+      if (z.isMeteor && !isTelegraph && !z.impactTriggered) {
+        z.impactTriggered = true;
+        const pdx = px - z.x;
+        const pdz = pz - z.z;
+        const pd = Math.hypot(pdx, pdz);
+        const dirX = pd > 0.01 ? (pdx / pd) * 0.45 : 0;
+        const dirZ = pd > 0.01 ? (pdz / pd) * 0.45 - 0.85 : -1;
+        const norm = Math.hypot(dirX, dirZ) || 1;
+        player.onCameraPunch?.(dirX / norm, dirZ / norm, METEOR_CAMERA_PUNCH);
+      }
+
+      // Active damage window: respects dash i-frames; meteors & short bursts hit once, persistent brambles tick on cooldown.
       const canHit = isPersistentZone ? z.hitCooldown <= 0 : !z.hasHitPlayer;
       if (isLive && canHit && !player.isDashing) {
         const dx = px - z.x;
         const dz = pz - z.z;
-        let inside = false;
-        if (z.kind === 'circle') {
-          const hitR = z.radius + player.radius * 0.65;
-          inside = dx * dx + dz * dz <= hitR * hitR;
-        } else {
-          // Rotate player delta into Three.js line-strip local space (gameplay Z = -Three Z).
-          const c = Math.cos(z.rotY);
-          const s = Math.sin(z.rotY);
-          const lx = dx * c + dz * s;
-          const lz = dx * s - dz * c;
-          inside =
-            Math.abs(lx) <= z.width * 0.5 + player.radius * 0.5 &&
-            Math.abs(lz) <= z.length * 0.5 + player.radius * 0.5;
-        }
-        if (inside) {
+        const hitR = z.radius + player.radius * 0.65;
+        if (dx * dx + dz * dz <= hitR * hitR) {
           if (isPersistentZone) {
             z.hitCooldown = 0.85;
           } else {
@@ -1378,188 +1693,141 @@ export class HazardPool {
       }
 
       const groundY = this.sampleGroundY(terrain, z.x, z.z);
+      const ringBaseY = z.isMeteor ? groundY + 0.10 : groundY + 0.11;
+      activeCircles++;
+      quat.identity();
 
-      if (z.kind === 'circle') {
-        activeCircles++;
-        this.hideZoneInstance(this.beamCorridorMesh, i);
-        this.hideZoneInstance(this.beamCoreMesh, i);
-        quat.identity();
+      if (isTelegraph) {
+        const prog = Math.max(0, Math.min(1, z.elapsed / z.telegraphTime));
+        const remaining = z.telegraphTime - z.elapsed;
+        // Escalating pulse frequency as detonation approaches; shifts warm amber -> bright crimson.
+        const pulse = 0.74 + 0.26 * Math.sin(this.pulseClock * (14 + prog * 20) + i);
+        const cr = (COL_TELE_AMBER_R + (COL_TELE_CRIMS_R - COL_TELE_AMBER_R) * prog) * pulse;
+        const cg = (COL_TELE_AMBER_G + (COL_TELE_CRIMS_G - COL_TELE_AMBER_G) * prog) * pulse;
+        const cb = (COL_TELE_AMBER_B + (COL_TELE_CRIMS_B - COL_TELE_AMBER_B) * prog) * pulse;
 
-        if (isTelegraph) {
-          const prog = Math.max(0, Math.min(1, z.elapsed / z.telegraphTime));
-          // Escalating pulse frequency as detonation approaches; shifts warm amber -> bright crimson.
-          const pulse = 0.72 + 0.28 * Math.sin(this.pulseClock * (14 + prog * 18) + i);
-          const cr = (COL_TELE_AMBER_R + (COL_TELE_CRIMS_R - COL_TELE_AMBER_R) * prog) * pulse;
-          const cg = (COL_TELE_AMBER_G + (COL_TELE_CRIMS_G - COL_TELE_AMBER_G) * prog) * pulse;
-          const cb = (COL_TELE_AMBER_B + (COL_TELE_CRIMS_B - COL_TELE_AMBER_B) * prog) * pulse;
+        // 1. Crisp hollow outer danger ring fixed at exact full radius (`y = terrain + 0.10` for meteors).
+        pos.set(z.x, ringBaseY, -z.z);
+        scl.set(z.radius, 1, z.radius);
+        mat.compose(pos, quat, scl);
+        this.safeSetMatrixAt(this.circleOuterMesh, i, mat);
+        col.setRGB(cr, cg, cb);
+        this.safeSetColorAt(this.circleOuterMesh, i, col);
 
-          // 1. Crisp hollow outer danger ring fixed at exact full radius.
-          pos.set(z.x, groundY + 0.11, -z.z);
-          scl.set(z.radius, 1, z.radius);
-          mat.compose(pos, quat, scl);
-          this.safeSetMatrixAt(this.circleOuterMesh, i, mat);
-          col.setRGB(cr, cg, cb);
-          this.safeSetColorAt(this.circleOuterMesh, i, col);
+        // 2. Smoothly expanding inner fill ring/disk growing from 0% -> 100% over telegraphTime.
+        const innerR = Math.max(0.06, z.radius * prog);
+        pos.set(z.x, groundY + 0.08, -z.z);
+        scl.set(innerR, 1, innerR);
+        mat.compose(pos, quat, scl);
+        this.safeSetMatrixAt(this.circleInnerMesh, i, mat);
+        col.setRGB(cr * 0.85, cg * 0.82, cb * 0.82);
+        this.safeSetColorAt(this.circleInnerMesh, i, col);
 
-          // 2. Smoothly expanding inner fill ring/disk growing from 0% -> 100% over telegraphTime.
-          const innerR = Math.max(0.06, z.radius * prog);
-          pos.set(z.x, groundY + 0.08, -z.z);
-          scl.set(innerR, 1, innerR);
-          mat.compose(pos, quat, scl);
-          this.safeSetMatrixAt(this.circleInnerMesh, i, mat);
-          col.setRGB(cr * 0.85, cg * 0.82, cb * 0.82);
-          this.safeSetColorAt(this.circleInnerMesh, i, col);
-
-          // No vertical burst until detonation.
-          this.hideZoneInstance(this.circleBurstMesh, i);
-        } else if (isLive) {
-          const liveElapsed = z.elapsed - z.telegraphTime;
-          const liveFrac = Math.min(1, liveElapsed / Math.max(0.08, z.activeTime));
-          const flash = liveElapsed < 0.18 ? 1.0 - liveElapsed / 0.18 : 0;
-          const livePulse = isPersistentZone ? 0.82 + 0.18 * Math.sin(this.pulseClock * 9 + i) : 1.0;
-
-          // Outer danger ring snaps bright on detonation, then settles into zone color for persistent brambles.
-          pos.set(z.x, groundY + 0.12, -z.z);
-          scl.set(z.radius * (1.0 + 0.06 * flash), 1, z.radius * (1.0 + 0.06 * flash));
-          mat.compose(pos, quat, scl);
-          this.safeSetMatrixAt(this.circleOuterMesh, i, mat);
-          col.setRGB(
-            Math.min(1.0, z.r * livePulse + flash * 0.5),
-            Math.min(1.0, z.g * livePulse + flash * 0.48),
-            Math.min(1.0, z.b * livePulse + flash * 0.42),
-          );
-          this.safeSetColorAt(this.circleOuterMesh, i, col);
-
-          // Full inner fill flashing at detonation.
-          pos.set(z.x, groundY + 0.08, -z.z);
-          scl.set(z.radius, 1, z.radius);
-          mat.compose(pos, quat, scl);
-          this.safeSetMatrixAt(this.circleInnerMesh, i, mat);
-          col.setRGB(
-            Math.min(1.0, z.r * 0.85 + flash * 0.45),
-            Math.min(1.0, z.g * 0.85 + flash * 0.42),
-            Math.min(1.0, z.b * 0.85 + flash * 0.38),
-          );
-          this.safeSetColorAt(this.circleInnerMesh, i, col);
-
-          // Vertical flash burst cylinder on detonation (tall snap for plunge, low crackling perimeter for bramble).
-          activeBursts++;
-          const burstH = isPersistentZone
-            ? liveElapsed < 0.24
-              ? 2.2 * (1.0 - liveElapsed / 0.24) + 0.42
-              : 0.42 + 0.12 * Math.sin(this.pulseClock * 11 + i)
-            : Math.max(0.15, 2.8 * (1.0 - liveFrac));
-          pos.set(z.x, groundY + 0.06, -z.z);
-          scl.set(z.radius * (1.0 - 0.06 * liveFrac), burstH, z.radius * (1.0 - 0.06 * liveFrac));
-          mat.compose(pos, quat, scl);
-          this.safeSetMatrixAt(this.circleBurstMesh, i, mat);
-          const burstLum = isPersistentZone ? 0.72 + 0.28 * flash : Math.max(0.25, 1.0 - liveFrac * 0.75);
-          col.setRGB(
-            Math.min(1.0, (z.r + flash * 0.55) * burstLum),
-            Math.min(1.0, (z.g + flash * 0.52) * burstLum),
-            Math.min(1.0, (z.b + flash * 0.48) * burstLum),
-          );
-          this.safeSetColorAt(this.circleBurstMesh, i, col);
-        } else {
-          const fade = Math.max(0, 1 - (z.elapsed - (z.telegraphTime + z.activeTime)) / ZONE_FADE_OUT);
-          pos.set(z.x, groundY + 0.11, -z.z);
-          scl.set(z.radius * (0.94 + 0.06 * fade), 1, z.radius * (0.94 + 0.06 * fade));
-          mat.compose(pos, quat, scl);
-          this.safeSetMatrixAt(this.circleOuterMesh, i, mat);
-          col.setRGB(z.r * fade * 0.8, z.g * fade * 0.75, z.b * fade * 0.75);
-          this.safeSetColorAt(this.circleOuterMesh, i, col);
-
-          pos.set(z.x, groundY + 0.08, -z.z);
-          scl.set(z.radius * fade, 1, z.radius * fade);
-          mat.compose(pos, quat, scl);
-          this.safeSetMatrixAt(this.circleInnerMesh, i, mat);
-          col.setRGB(z.r * fade * 0.55, z.g * fade * 0.55, z.b * fade * 0.55);
-          this.safeSetColorAt(this.circleInnerMesh, i, col);
-
-          this.hideZoneInstance(this.circleBurstMesh, i);
-        }
-      } else {
-        // Linear Beam Lane: sharp bordered danger corridor + glowing center charge line.
-        activeBeams++;
-        this.hideZoneInstance(this.circleOuterMesh, i);
-        this.hideZoneInstance(this.circleInnerMesh, i);
+        // No vertical burst until detonation.
         this.hideZoneInstance(this.circleBurstMesh, i);
 
-        euler.set(0, z.rotY, 0);
-        quat.setFromEuler(euler);
+        // 3. Falling vertical meteor lance during final 0.28s: streaks down from y + 18 straight into (x, z).
+        if (z.isMeteor && remaining <= METEOR_FALL_WINDOW && activeMeteors < MAX_HAZARD_METEORS) {
+          const fallProg = Math.max(0, Math.min(1, 1 - remaining / METEOR_FALL_WINDOW));
+          const eased = 0.22 * fallProg + 0.78 * fallProg * fallProg;
+          const lanceY = groundY + METEOR_FALL_HEIGHT * (1 - eased) + 0.04;
+          const radialScale = (0.72 + 0.42 * fallProg) * Math.max(0.75, z.radius * 0.48);
+          const heightScale = 1.05 + 0.55 * fallProg;
 
-        if (isTelegraph) {
-          const prog = Math.max(0, Math.min(1, z.elapsed / z.telegraphTime));
-          const finalSnap = prog > 0.82 ? (prog - 0.82) / 0.18 : 0;
-          const pulse = 0.72 + 0.28 * Math.sin(this.pulseClock * (16 + prog * 22) + i);
-          const cr = Math.min(1.0, (COL_TELE_AMBER_R + (COL_TELE_CRIMS_R - COL_TELE_AMBER_R) * prog) * pulse + finalSnap * 0.18);
-          const cg = Math.min(1.0, (COL_TELE_AMBER_G + (COL_TELE_CRIMS_G - COL_TELE_AMBER_G) * prog) * pulse + finalSnap * 0.14);
-          const cb = Math.min(1.0, (COL_TELE_AMBER_B + (COL_TELE_CRIMS_B - COL_TELE_AMBER_B) * prog) * pulse + finalSnap * 0.12);
-
-          // 1. Bordered corridor outline showing exact beam width & length.
-          pos.set(z.x, groundY + 0.10, -z.z);
-          scl.set(z.width, 1, z.length);
+          pos.set(z.x, lanceY, -z.z);
+          scl.set(radialScale, heightScale, radialScale);
           mat.compose(pos, quat, scl);
-          this.safeSetMatrixAt(this.beamCorridorMesh, i, mat);
-          col.setRGB(cr, cg, cb);
-          this.safeSetColorAt(this.beamCorridorMesh, i, col);
+          this.safeSetMatrixAt(this.meteorMesh, activeMeteors, mat);
 
-          // 2. Thin glowing center charge line thickening subtly toward detonation.
-          pos.set(z.x, groundY + 0.12, -z.z);
-          scl.set(z.width * (0.07 + 0.18 * prog + 0.10 * finalSnap), 1, z.length * (0.35 + 0.65 * prog));
-          mat.compose(pos, quat, scl);
-          this.safeSetMatrixAt(this.beamCoreMesh, i, mat);
+          const blend = 0.25 + 0.75 * fallProg;
           col.setRGB(
-            Math.min(1.0, cr * 0.9 + 0.18 + finalSnap * 0.12),
-            Math.min(1.0, cg * 0.9 + 0.14 + finalSnap * 0.12),
-            Math.min(1.0, cb * 0.9 + 0.10 + finalSnap * 0.10),
+            COL_METEOR_GOLD_R * (1 - blend) + COL_METEOR_CRIMS_R * blend,
+            COL_METEOR_GOLD_G * (1 - blend) + COL_METEOR_CRIMS_G * blend,
+            COL_METEOR_GOLD_B * (1 - blend) + COL_METEOR_CRIMS_B * blend,
           );
-          this.safeSetColorAt(this.beamCoreMesh, i, col);
-        } else if (isLive) {
-          const liveElapsed = z.elapsed - z.telegraphTime;
-          const flash = liveElapsed < 0.16 ? 1.0 - liveElapsed / 0.16 : 0;
-
-          // Crisp corridor border lit brightly.
-          pos.set(z.x, groundY + 0.10, -z.z);
-          scl.set(z.width, 1, z.length);
-          mat.compose(pos, quat, scl);
-          this.safeSetMatrixAt(this.beamCorridorMesh, i, mat);
-          col.setRGB(
-            Math.min(1.0, z.r + flash * 0.35),
-            Math.min(1.0, z.g + flash * 0.35),
-            Math.min(1.0, z.b + flash * 0.35),
-          );
-          this.safeSetColorAt(this.beamCorridorMesh, i, col);
-
-          // Center beam snaps bright across the corridor interior on detonation.
-          pos.set(z.x, groundY + 0.13, -z.z);
-          scl.set(z.width * (0.92 - 0.16 * (1 - flash)), 1, z.length);
-          mat.compose(pos, quat, scl);
-          this.safeSetMatrixAt(this.beamCoreMesh, i, mat);
-          col.setRGB(
-            Math.min(1.0, z.r + 0.28 + flash * 0.42),
-            Math.min(1.0, z.g + 0.25 + flash * 0.42),
-            Math.min(1.0, z.b + 0.20 + flash * 0.42),
-          );
-          this.safeSetColorAt(this.beamCoreMesh, i, col);
-        } else {
-          const fade = Math.max(0, 1 - (z.elapsed - (z.telegraphTime + z.activeTime)) / ZONE_FADE_OUT);
-          pos.set(z.x, groundY + 0.10, -z.z);
-          scl.set(z.width, 1, z.length);
-          mat.compose(pos, quat, scl);
-          this.safeSetMatrixAt(this.beamCorridorMesh, i, mat);
-          col.setRGB(z.r * fade * 0.75, z.g * fade * 0.72, z.b * fade * 0.7);
-          this.safeSetColorAt(this.beamCorridorMesh, i, col);
-
-          pos.set(z.x, groundY + 0.12, -z.z);
-          scl.set(z.width * 0.65 * fade, 1, z.length);
-          mat.compose(pos, quat, scl);
-          this.safeSetMatrixAt(this.beamCoreMesh, i, mat);
-          col.setRGB(z.r * fade, z.g * fade, z.b * fade);
-          this.safeSetColorAt(this.beamCoreMesh, i, col);
+          this.safeSetColorAt(this.meteorMesh, activeMeteors, col);
+          activeMeteors++;
         }
+      } else if (isLive) {
+        const liveElapsed = z.elapsed - z.telegraphTime;
+        const liveFrac = Math.min(1, liveElapsed / Math.max(0.08, z.activeTime));
+        const flash = liveElapsed < 0.18 ? 1.0 - liveElapsed / 0.18 : 0;
+        const livePulse = isPersistentZone ? 0.82 + 0.18 * Math.sin(this.pulseClock * 9 + i) : 1.0;
+
+        // Outer danger ring snaps bright & expands cleanly on meteor/circle impact.
+        const ringExpand = z.isMeteor ? 1.0 + 0.18 * liveFrac : 1.0 + 0.06 * flash;
+        pos.set(z.x, z.isMeteor ? groundY + 0.12 : groundY + 0.12, -z.z);
+        scl.set(z.radius * ringExpand, 1, z.radius * ringExpand);
+        mat.compose(pos, quat, scl);
+        this.safeSetMatrixAt(this.circleOuterMesh, i, mat);
+        col.setRGB(
+          Math.min(1.0, z.r * livePulse + flash * 0.48),
+          Math.min(1.0, z.g * livePulse + flash * 0.42),
+          Math.min(1.0, z.b * livePulse + flash * 0.34),
+        );
+        this.safeSetColorAt(this.circleOuterMesh, i, col);
+
+        // Full inner fill flashing at detonation.
+        pos.set(z.x, groundY + 0.08, -z.z);
+        scl.set(z.radius, 1, z.radius);
+        mat.compose(pos, quat, scl);
+        this.safeSetMatrixAt(this.circleInnerMesh, i, mat);
+        col.setRGB(
+          Math.min(1.0, z.r * 0.85 + flash * 0.42),
+          Math.min(1.0, z.g * 0.85 + flash * 0.38),
+          Math.min(1.0, z.b * 0.85 + flash * 0.32),
+        );
+        this.safeSetColorAt(this.circleInnerMesh, i, col);
+
+        // Vertical flash burst cylinder on detonation (dramatic gold-crimson column for meteors).
+        activeBursts++;
+        const burstH = isPersistentZone
+          ? liveElapsed < 0.24
+            ? 2.2 * (1.0 - liveElapsed / 0.24) + 0.42
+            : 0.42 + 0.12 * Math.sin(this.pulseClock * 11 + i)
+          : Math.max(0.18, (z.isMeteor ? 3.2 : 2.8) * (1.0 - liveFrac));
+        const burstR = z.isMeteor ? z.radius * (0.94 + 0.14 * liveFrac) : z.radius * (1.0 - 0.06 * liveFrac);
+        pos.set(z.x, groundY + 0.06, -z.z);
+        scl.set(burstR, burstH, burstR);
+        mat.compose(pos, quat, scl);
+        this.safeSetMatrixAt(this.circleBurstMesh, i, mat);
+        const burstLum = isPersistentZone ? 0.72 + 0.28 * flash : Math.max(0.28, 1.0 - liveFrac * 0.72);
+        col.setRGB(
+          Math.min(1.0, (z.r + flash * 0.5) * burstLum),
+          Math.min(1.0, (z.g + flash * 0.44) * burstLum),
+          Math.min(1.0, (z.b + flash * 0.36) * burstLum),
+        );
+        this.safeSetColorAt(this.circleBurstMesh, i, col);
+      } else {
+        const fade = Math.max(0, 1 - (z.elapsed - (z.telegraphTime + z.activeTime)) / ZONE_FADE_OUT);
+        pos.set(z.x, ringBaseY, -z.z);
+        scl.set(z.radius * (0.94 + 0.06 * fade), 1, z.radius * (0.94 + 0.06 * fade));
+        mat.compose(pos, quat, scl);
+        this.safeSetMatrixAt(this.circleOuterMesh, i, mat);
+        col.setRGB(z.r * fade * 0.8, z.g * fade * 0.75, z.b * fade * 0.75);
+        this.safeSetColorAt(this.circleOuterMesh, i, col);
+
+        pos.set(z.x, groundY + 0.08, -z.z);
+        scl.set(z.radius * fade, 1, z.radius * fade);
+        mat.compose(pos, quat, scl);
+        this.safeSetMatrixAt(this.circleInnerMesh, i, mat);
+        col.setRGB(z.r * fade * 0.55, z.g * fade * 0.55, z.b * fade * 0.55);
+        this.safeSetColorAt(this.circleInnerMesh, i, col);
+
+        this.hideZoneInstance(this.circleBurstMesh, i);
       }
     }
+
+    // Hide any trailing unused meteor lance slots so zero ghost lances remain in flight.
+    if (this.hadActiveMeteors || activeMeteors > 0) {
+      for (let m = activeMeteors; m < MAX_HAZARD_METEORS; m++) {
+        this.hideZoneInstance(this.meteorMesh, m);
+      }
+      this.meteorMesh.instanceMatrix.needsUpdate = true;
+      if (this.meteorMesh.instanceColor) this.meteorMesh.instanceColor.needsUpdate = true;
+    }
+    this.meteorMesh.visible = activeMeteors > 0;
+    this.hadActiveMeteors = activeMeteors > 0;
 
     if (activeCircles > 0 || this.hadActiveCircleZones) {
       this.circleOuterMesh.instanceMatrix.needsUpdate = true;
@@ -1577,6 +1845,144 @@ export class HazardPool {
     }
     this.circleBurstMesh.visible = activeBursts > 0;
     this.hadActiveCircleBursts = activeBursts > 0;
+  }
+
+  private updateBeamLanes(
+    dt: number,
+    player: HazardPlayerState,
+    terrain: TerrainGrid | null,
+  ): void {
+    let activeBeams = 0;
+    const mat = this.matScratch;
+    const pos = this.posScratch;
+    const quat = this.quatScratch;
+    const euler = this.eulerScratch;
+    const scl = this.scaleScratch;
+    const col = this.colorScratch;
+
+    const px = player.x;
+    const pz = player.z;
+
+    for (let i = 0; i < MAX_BEAM_LANES; i++) {
+      const b = this.beamLanes[i];
+      if (!b.active) {
+        if (this.hadActiveBeamZones) {
+          this.hideZoneInstance(this.beamCorridorMesh, i);
+          this.hideZoneInstance(this.beamCoreMesh, i);
+        }
+        continue;
+      }
+
+      b.elapsed += dt;
+      const totalLife = b.telegraphTime + b.activeTime + ZONE_FADE_OUT;
+      if (b.elapsed >= totalLife) {
+        b.active = false;
+        this.hideZoneInstance(this.beamCorridorMesh, i);
+        this.hideZoneInstance(this.beamCoreMesh, i);
+        continue;
+      }
+
+      const isTelegraph = b.elapsed < b.telegraphTime;
+      const isLive = !isTelegraph && b.elapsed < b.telegraphTime + b.activeTime;
+      if (b.hitCooldown > 0) b.hitCooldown = Math.max(0, b.hitCooldown - dt);
+
+      // Active damage window: strictly guarded per instance (`hasHitPlayer`) & respects dash i-frames.
+      if (isLive && !b.hasHitPlayer && !player.isDashing) {
+        const dx = px - b.x;
+        const dz = pz - b.z;
+        // Rotate player delta into Three.js line-strip local space (gameplay Z = -Three Z).
+        const c = Math.cos(b.rotY);
+        const s = Math.sin(b.rotY);
+        const lx = dx * c + dz * s;
+        const lz = dx * s - dz * c;
+        const inside =
+          Math.abs(lx) <= b.width * 0.5 + player.radius * 0.5 &&
+          Math.abs(lz) <= b.length * 0.5 + player.radius * 0.5;
+        if (inside) {
+          b.hasHitPlayer = true;
+          const d = Math.hypot(dx, dz);
+          const kx = d > 0.0001 ? dx / d : 0;
+          const kz = d > 0.0001 ? dz / d : 1;
+          player.onDamage(b.damage, kx, kz);
+        }
+      }
+
+      const groundY = this.sampleGroundY(terrain, b.x, b.z);
+      activeBeams++;
+      euler.set(0, b.rotY, 0);
+      quat.setFromEuler(euler);
+
+      if (isTelegraph) {
+        const prog = Math.max(0, Math.min(1, b.elapsed / b.telegraphTime));
+        const finalSnap = prog > 0.82 ? (prog - 0.82) / 0.18 : 0;
+        const pulse = 0.72 + 0.28 * Math.sin(this.pulseClock * (16 + prog * 22) + i);
+        const cr = Math.min(1.0, (COL_TELE_AMBER_R + (COL_TELE_CRIMS_R - COL_TELE_AMBER_R) * prog) * pulse + finalSnap * 0.18);
+        const cg = Math.min(1.0, (COL_TELE_AMBER_G + (COL_TELE_CRIMS_G - COL_TELE_AMBER_G) * prog) * pulse + finalSnap * 0.14);
+        const cb = Math.min(1.0, (COL_TELE_AMBER_B + (COL_TELE_CRIMS_B - COL_TELE_AMBER_B) * prog) * pulse + finalSnap * 0.12);
+
+        // 1. Bordered corridor outline showing exact beam width & length.
+        pos.set(b.x, groundY + 0.10, -b.z);
+        scl.set(b.width, 1, b.length);
+        mat.compose(pos, quat, scl);
+        this.safeSetMatrixAt(this.beamCorridorMesh, i, mat);
+        col.setRGB(cr, cg, cb);
+        this.safeSetColorAt(this.beamCorridorMesh, i, col);
+
+        // 2. Thin glowing center charge line thickening subtly toward detonation.
+        pos.set(b.x, groundY + 0.12, -b.z);
+        scl.set(b.width * (0.07 + 0.18 * prog + 0.10 * finalSnap), 1, b.length * (0.35 + 0.65 * prog));
+        mat.compose(pos, quat, scl);
+        this.safeSetMatrixAt(this.beamCoreMesh, i, mat);
+        col.setRGB(
+          Math.min(1.0, cr * 0.9 + 0.16 + finalSnap * 0.12),
+          Math.min(1.0, cg * 0.9 + 0.12 + finalSnap * 0.12),
+          Math.min(1.0, cb * 0.9 + 0.08 + finalSnap * 0.10),
+        );
+        this.safeSetColorAt(this.beamCoreMesh, i, col);
+      } else if (isLive) {
+        const liveElapsed = b.elapsed - b.telegraphTime;
+        const flash = liveElapsed < 0.16 ? 1.0 - liveElapsed / 0.16 : 0;
+
+        // Crisp corridor border lit brightly (luminance clamped <= 1.05 in safeSetColorAt).
+        pos.set(b.x, groundY + 0.10, -b.z);
+        scl.set(b.width, 1, b.length);
+        mat.compose(pos, quat, scl);
+        this.safeSetMatrixAt(this.beamCorridorMesh, i, mat);
+        col.setRGB(
+          Math.min(1.0, b.r + flash * 0.32),
+          Math.min(1.0, b.g + flash * 0.32),
+          Math.min(1.0, b.b + flash * 0.32),
+        );
+        this.safeSetColorAt(this.beamCorridorMesh, i, col);
+
+        // Center beam snaps bright across the corridor interior on detonation.
+        pos.set(b.x, groundY + 0.13, -b.z);
+        scl.set(b.width * (0.92 - 0.16 * (1 - flash)), 1, b.length);
+        mat.compose(pos, quat, scl);
+        this.safeSetMatrixAt(this.beamCoreMesh, i, mat);
+        col.setRGB(
+          Math.min(1.0, b.r + 0.24 + flash * 0.38),
+          Math.min(1.0, b.g + 0.22 + flash * 0.38),
+          Math.min(1.0, b.b + 0.18 + flash * 0.38),
+        );
+        this.safeSetColorAt(this.beamCoreMesh, i, col);
+      } else {
+        const fade = Math.max(0, 1 - (b.elapsed - (b.telegraphTime + b.activeTime)) / ZONE_FADE_OUT);
+        pos.set(b.x, groundY + 0.10, -b.z);
+        scl.set(b.width, 1, b.length);
+        mat.compose(pos, quat, scl);
+        this.safeSetMatrixAt(this.beamCorridorMesh, i, mat);
+        col.setRGB(b.r * fade * 0.75, b.g * fade * 0.72, b.b * fade * 0.7);
+        this.safeSetColorAt(this.beamCorridorMesh, i, col);
+
+        pos.set(b.x, groundY + 0.12, -b.z);
+        scl.set(b.width * 0.65 * fade, 1, b.length);
+        mat.compose(pos, quat, scl);
+        this.safeSetMatrixAt(this.beamCoreMesh, i, mat);
+        col.setRGB(b.r * fade, b.g * fade, b.b * fade);
+        this.safeSetColorAt(this.beamCoreMesh, i, col);
+      }
+    }
 
     if (activeBeams > 0 || this.hadActiveBeamZones) {
       this.beamCorridorMesh.instanceMatrix.needsUpdate = true;
@@ -1590,7 +1996,7 @@ export class HazardPool {
   }
 
   /**
-   * Temporarily toggle all 7 pooled InstancedMeshes visible during `Engine.warmupShaders()`
+   * Temporarily toggle all 8 pooled InstancedMeshes visible during `Engine.warmupShaders()`
    * (inactive slots sit at scale 0, y = -100) so WebGL/ANGLE compiles every instanced shader
    * and overrideMaterial variant behind the loading curtain instead of freezing mid-combat.
    */
@@ -1603,6 +2009,7 @@ export class HazardPool {
       this.circleBurstMesh.visible = true;
       this.beamCorridorMesh.visible = true;
       this.beamCoreMesh.visible = true;
+      this.meteorMesh.visible = true;
     } else {
       this.projectileMesh.visible = this.hadActiveProjectiles;
       this.ringMesh.visible = this.hadActiveRings;
@@ -1611,6 +2018,7 @@ export class HazardPool {
       this.circleBurstMesh.visible = this.hadActiveCircleBursts;
       this.beamCorridorMesh.visible = this.hadActiveBeamZones;
       this.beamCoreMesh.visible = this.hadActiveBeamZones;
+      this.meteorMesh.visible = this.hadActiveMeteors;
     }
   }
 
@@ -1636,6 +2044,9 @@ export class HazardPool {
     this.beamCoreMesh.dispose();
     this.beamCoreGeo.dispose();
     this.beamCoreMat.dispose();
+    this.meteorMesh.dispose();
+    this.meteorGeo.dispose();
+    this.meteorMat.dispose();
     this.object3D.clear();
   }
 }

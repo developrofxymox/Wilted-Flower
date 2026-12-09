@@ -4,6 +4,7 @@ import type { TerrainGrid } from '../core/TerrainGrid';
 import {
   CLASH_SPARK_DURATION,
   ENEMY_HIT_FLASH_DURATION,
+  ENEMY_HIT_FLINCH_DURATION,
   MAX_CLASH_RINGS,
   MAX_PARRY_SPARKS,
   MAX_SHOCKWAVES,
@@ -22,7 +23,10 @@ const GLINT_AMBER_HEX = 0xffe6a8;
 const GLINT_BOSS_PARRY_HEX = 0xfff0b8;
 /** Deep crimson (#ff4a3d) unparryable gap-closer / slam / bullet-hell telegraph cue. */
 const TELEGRAPH_CRIMSON_HEX = 0xff4a3d;
-const HIT_FLASH_ALBEDO = new THREE.Color(0xe8f2ff);
+const HIT_FLASH_ALBEDO = new THREE.Color(0xf0f7ff);
+const PARRY_SPARK_COLOR = new THREE.Color(GLINT_AMBER_HEX);
+/** High-contrast cyan-silver melee hit spark color (#dcf7ff, luma <= 1.0). */
+const HIT_SPARK_COLOR = new THREE.Color(0xdcf7ff);
 
 /** Build a sharp 4-point crossed star geometry readable at 2x ASCII character density. */
 function createWindupGlintStarGeometry(): THREE.BufferGeometry {
@@ -88,22 +92,22 @@ function setWeaponGlintOffset(assetId: string, out: THREE.Vector3): void {
       out.set(0.38, 1.56, 0.52);
       break;
     case 'hollow_sentinel':
-      out.set(0.54, 1.58, 0.50);
+      out.set(0.58, 1.66, 0.52);
       break;
     case 'blind_gardener':
-      out.set(0.38, 1.46, 0.52);
+      out.set(0.42, 1.54, 0.56);
       break;
     case 'spire_vanguard':
-      out.set(0.44, 1.62, 0.56);
+      out.set(0.48, 1.74, 0.60);
       break;
     case 'pale_sovereign':
-      out.set(0.50, 1.66, 0.54);
+      out.set(0.54, 1.76, 0.56);
       break;
     case 'castle_warden':
       out.set(0.62, 1.54, 0.44);
       break;
     case 'the_ronin':
-      out.set(0.38, 1.24, 0.36);
+      out.set(0.42, 1.38, 0.44);
       break;
     case 'blight_sentinel':
       out.set(0.46, 1.32, 0.34);
@@ -159,10 +163,10 @@ export class EnemyLayer implements IRenderLayer {
   private readonly clashMeshes: THREE.Mesh[] = [];
   private readonly shockwaveMeshes: THREE.Mesh[] = [];
 
-  // Pre-allocated 1-draw-call InstancedMesh for radial parry spark bursts (zero per-hit allocations).
+  // Pre-allocated 1-draw-call InstancedMesh for parry & directional melee hit sparks (zero allocations).
   private readonly sparkGeometry = new THREE.BoxGeometry(0.06, 0.06, 1.0);
   private readonly sparkMaterial = new THREE.MeshBasicMaterial({
-    color: GLINT_AMBER_HEX,
+    color: 0xffffff,
     toneMapped: false,
   });
   private readonly parrySparkMesh: THREE.InstancedMesh;
@@ -217,8 +221,12 @@ export class EnemyLayer implements IRenderLayer {
     );
     for (let i = 0; i < MAX_PARRY_SPARKS; i++) {
       this.parrySparkMesh.setMatrixAt(i, this.sparkMatScratch);
+      this.parrySparkMesh.setColorAt(i, PARRY_SPARK_COLOR);
     }
     this.parrySparkMesh.instanceMatrix.needsUpdate = true;
+    if (this.parrySparkMesh.instanceColor) {
+      this.parrySparkMesh.instanceColor.needsUpdate = true;
+    }
     this.object3D.add(this.parrySparkMesh);
   }
 
@@ -363,6 +371,8 @@ export class EnemyLayer implements IRenderLayer {
     const phaseTransition = enemy.state === 'phase_transition';
     const isParryableMove = enemy.bossController ? enemy.bossController.isCurrentMoveParryable : true;
     const isCrimsonToAmber = enemy.bossController ? enemy.bossController.isCurrentMoveCrimsonToAmber : false;
+    const isCrimsonGoldCast =
+      (telegraph || attacking) && enemy.bossController?.isCurrentMoveCrimsonGoldCast === true;
     const telegraphPulse = 0.5 + 0.5 * Math.sin(ctx.elapsed * 24);
     const glint = telegraph && isParryableMove && enemy.stateTimer <= MELEE_TELEGRAPH_GLINT_WINDOW;
     const unparryableTelegraph = telegraph && (!isParryableMove || (isCrimsonToAmber && !glint));
@@ -383,7 +393,7 @@ export class EnemyLayer implements IRenderLayer {
     const isBoss = enemy.bossController !== undefined || enemy.group === 'boss';
     const inPunishWindow = enemy.bossController?.isInPunishWindow === true;
     const hasRig = entry.rig !== undefined;
-    const pullBack = telegraph ? coilNorm * (isRonin || hasRig ? 0.08 : 0.16) : 0;
+    const pullBack = telegraph ? coilNorm * (isRonin || hasRig ? 0.11 : 0.16) : 0;
     model.position.set(enemy.x - fwdX * pullBack, groundY, -(enemy.y - fwdY * pullBack));
     model.rotation.x = hasRig
       ? 0
@@ -428,10 +438,10 @@ export class EnemyLayer implements IRenderLayer {
       const ref = entry.materials[i];
       const mat = ref.mat;
       if (flash > 0) {
-        // Crisp 2-frame silver-white rim + albedo lift readable even in dark moonlit ruins.
-        mat.color.copy(ref.baseColor).lerp(HIT_FLASH_ALBEDO, flash * 0.82);
-        mat.emissive.setRGB(0.88, 0.94, 1.0);
-        mat.emissiveIntensity = Math.min(1.1, ref.baseIntensity + flash * 1.02);
+        // Crisp 2-frame (0.085s) bright silver-white rim/emissive flash readable even in dark ruins.
+        mat.color.copy(ref.baseColor).lerp(HIT_FLASH_ALBEDO, flash * 0.88);
+        mat.emissive.setRGB(0.92, 0.96, 1.0);
+        mat.emissiveIntensity = Math.min(1.08, ref.baseIntensity + flash * 1.05);
       } else {
         mat.color.copy(ref.baseColor);
         if (phaseTransition) {
@@ -443,6 +453,15 @@ export class EnemyLayer implements IRenderLayer {
           // Eerie spectral ghostfire cyan-teal shimmer during mage blink telegraph.
           mat.emissive.setRGB(0.37, 0.95, 0.90);
           mat.emissiveIntensity = Math.min(1.02, ref.baseIntensity + 0.42 + 0.56 * blinkNorm);
+        } else if (isCrimsonGoldCast) {
+          // Radiant crimson-gold cast glow for lane_web & meteor_shower (clamped <= 1.05 luma).
+          const cgMix = 0.5 + 0.5 * Math.sin(ctx.elapsed * 20);
+          mat.emissive.setRGB(
+            1.0,
+            0.30 + 0.50 * cgMix,
+            0.22 + 0.16 * cgMix,
+          );
+          mat.emissiveIntensity = Math.min(1.04, ref.baseIntensity + 0.42 + 0.46 * cgMix);
         } else if (telegraph) {
           if (unparryableTelegraph) {
             // Distinct deep crimson (#ff4a3d) telegraph pulse on unparryable slams / gap-closers / casts.
@@ -476,6 +495,21 @@ export class EnemyLayer implements IRenderLayer {
           if (ref.isBlade && enemy.assetId === 'the_ronin') {
             const glow = enemy.roninGlow ?? 0;
             mat.emissiveIntensity = Math.min(1.02, ref.baseIntensity + glow * 0.22);
+          } else if (
+            ref.isBlade &&
+            enemy.assetId === 'spire_vanguard' &&
+            (enemy.bossController?.currentPhaseIndex ?? 0) >= 1
+          ) {
+            // The Spire Vanguard's morning-gold winged spearhead brightens distinctly in Phase 2.
+            mat.emissiveIntensity = Math.min(1.04, ref.baseIntensity + 0.36);
+          } else if (
+            ref.isBlade &&
+            enemy.assetId === 'pale_sovereign' &&
+            (enemy.bossController?.currentPhaseIndex ?? 0) >= 1
+          ) {
+            // The Pale Sovereign's fractured greatsword brightens across Phase 2 & 3 (clamped <= 1.05).
+            const boost = (enemy.bossController?.currentPhaseIndex ?? 0) >= 2 ? 0.32 : 0.18;
+            mat.emissiveIntensity = Math.min(1.05, ref.baseIntensity + boost);
           }
         }
       }
@@ -505,6 +539,13 @@ export class EnemyLayer implements IRenderLayer {
       star.scale.setScalar((0.55 + blinkNorm * 0.95) / baseScale);
       star.rotation.z = ctx.elapsed * 9.0;
       starMat.opacity = 0.55 + 0.45 * Math.sin(blinkNorm * Math.PI);
+    } else if (isCrimsonGoldCast) {
+      const pulse = 0.5 + 0.5 * Math.sin(ctx.elapsed * 22);
+      starMat.color.setHex(pulse > 0.5 ? 0xffcf66 : 0xff6b3d);
+      star.visible = true;
+      star.scale.setScalar((0.46 + pulse * 0.58) / baseScale);
+      star.rotation.z = ctx.elapsed * 5.2;
+      starMat.opacity = 0.56 + 0.40 * pulse;
     } else if (unparryableTelegraph) {
       const pulse = 0.5 + 0.5 * Math.sin(ctx.elapsed * 28);
       starMat.color.setHex(TELEGRAPH_CRIMSON_HEX);
@@ -531,6 +572,13 @@ export class EnemyLayer implements IRenderLayer {
       ring.position.set(enemy.x, groundY + 0.15, -enemy.y);
       ring.scale.setScalar(1.25 - blinkNorm * 0.85);
       ringMat.opacity = 0.78 * (1 - blinkNorm * 0.35);
+    } else if (isCrimsonGoldCast) {
+      const pulse = 0.5 + 0.5 * Math.sin(ctx.elapsed * 22);
+      ringMat.color.setHex(pulse > 0.5 ? 0xffcf66 : 0xff6b3d);
+      ring.visible = true;
+      ring.position.set(enemy.x, groundY + 0.15, -enemy.y);
+      ring.scale.setScalar(1.05 + pulse * 0.85);
+      ringMat.opacity = 0.44 + 0.40 * pulse;
     } else if (unparryableTelegraph) {
       ringMat.color.setHex(TELEGRAPH_CRIMSON_HEX);
       ring.visible = true;
@@ -677,14 +725,18 @@ export class EnemyLayer implements IRenderLayer {
       } else {
         quatScratch.identity();
       }
-      const thick = 0.65 + 0.55 * fade;
+      const thick = sp.kind === 'hit' ? 0.78 + 0.62 * fade : 0.65 + 0.55 * fade;
       scaleScratch.set(thick, thick, sp.len * (0.35 + 0.65 * fade));
       matScratch.compose(posScratch, quatScratch, scaleScratch);
       this.parrySparkMesh.setMatrixAt(i, matScratch);
+      this.parrySparkMesh.setColorAt(i, sp.kind === 'hit' ? HIT_SPARK_COLOR : PARRY_SPARK_COLOR);
     }
 
     if (activeCount > 0 || this.hadActiveSparks) {
       this.parrySparkMesh.instanceMatrix.needsUpdate = true;
+      if (this.parrySparkMesh.instanceColor) {
+        this.parrySparkMesh.instanceColor.needsUpdate = true;
+      }
     }
     this.parrySparkMesh.visible = activeCount > 0;
     this.hadActiveSparks = activeCount > 0;
@@ -729,8 +781,14 @@ export class EnemyLayer implements IRenderLayer {
     anim.dt = dt;
     anim.turnRate = dt > 0 ? dYaw / dt : 0;
     anim.speedRatio = Math.min(1.5, speed / 4.8);
+    const flinchNorm =
+      enemy.hitFlinchTimer > 0
+        ? Math.min(1, enemy.hitFlinchTimer / ENEMY_HIT_FLINCH_DURATION)
+        : 0;
+    anim.hitFlinch = flinchNorm > 0 ? Math.sin(flinchNorm * Math.PI) * (enemy.hitFlinchDir || 1) : 0;
 
     if (enemy.bossController) {
+      rig.setPhaseVisual(enemy.bossController.currentPhaseIndex);
       enemy.bossController.fillRigAnimState(this.bossRigStateScratch);
       anim.state = this.bossRigStateScratch.state;
       anim.stateProgress = this.bossRigStateScratch.progress;

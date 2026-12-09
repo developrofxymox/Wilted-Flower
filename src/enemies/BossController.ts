@@ -13,6 +13,8 @@ export type BossAttackKind =
   | 'double_spiral'
   | 'sweeping_wall'
   | 'multi_beam'
+  | 'lane_web'
+  | 'meteor_shower'
   | 'leap_slam'
   | 'dash_slash'
   | 'pushback_pulse'
@@ -108,8 +110,18 @@ export interface BossMoveDef {
   beamTelegraphTime?: number;
   /** Corridor width of each `'multi_beam'` lane in world units (default 1.75). */
   beamWidth?: number;
-  /** Corridor length of each `'multi_beam'` lane in world units (default 18.0). */
+  /** Corridor length of each `'multi_beam'` or `'lane_web'` lane in world units (default 18.0 / 22.0). */
   beamLength?: number;
+  /** Number of criss-crossing lanes for `'lane_web'` (4 to 8, plus 1 lane aimed through the player). */
+  laneCount?: number;
+  /** Number of staggered stacking meteors for `'meteor_shower'` (e.g. 10 in P2, 16 in P3). */
+  meteorCount?: number;
+  /** Delay in seconds between stamped meteor telegraphs during `'meteor_shower'` (default 0.14s). */
+  meteorInterval?: number;
+  /** Impact radius of each meteor circle during `'meteor_shower'` (default 2.15). */
+  meteorRadius?: number;
+  /** Telegraph duration before each meteor lance impacts (default 1.20s). */
+  meteorTelegraphTime?: number;
   /** If true, places a telegraphed ground circle at the target landing spot during windup before slam_ring impact. */
   plungeTelegraph?: boolean;
   zoneColorHex?: number;
@@ -265,6 +277,15 @@ export class BossController {
   private multiBeamAccum = 0;
   private multiBeamStamped = 0;
   private multiBeamBaseAngle = 0;
+  private meteorRemaining = 0;
+  private meteorAccum = 0;
+  private meteorSpawned = 0;
+  private meteorSeedAngle = 0;
+  private prevPlayerX = 0;
+  private prevPlayerZ = 0;
+  private hasPrevPlayerPos = false;
+  private playerVelX = 0;
+  private playerVelZ = 0;
   private kitingTimer = 0;
   private closeRangeTimer = 0;
   private consecutiveMeleeCount = 0;
@@ -404,6 +425,12 @@ export class BossController {
     return this.activeMove?.crimsonToAmberFlash === true;
   }
 
+  /** True when executing a high-spectacle crimson-gold cast (`lane_web` or `meteor_shower`). */
+  public get isCurrentMoveCrimsonGoldCast(): boolean {
+    const k = this.activeMove?.attackKind;
+    return k === 'lane_web' || k === 'meteor_shower';
+  }
+
   /** Notify the boss that the player just drank a healing flask so it can queue a punisher. */
   public notifyPlayerFlask(): void {
     if (
@@ -520,6 +547,15 @@ export class BossController {
     this.multiBeamAccum = 0;
     this.multiBeamStamped = 0;
     this.multiBeamBaseAngle = 0;
+    this.meteorRemaining = 0;
+    this.meteorAccum = 0;
+    this.meteorSpawned = 0;
+    this.meteorSeedAngle = 0;
+    this.prevPlayerX = 0;
+    this.prevPlayerZ = 0;
+    this.hasPrevPlayerPos = false;
+    this.playerVelX = 0;
+    this.playerVelZ = 0;
     this.kitingTimer = 0;
     this.closeRangeTimer = 0;
     this.consecutiveMeleeCount = 0;
@@ -586,6 +622,7 @@ export class BossController {
       this.moveHitConsumed = true;
       this.inPunishWindow = false;
       this.multiBeamRemaining = 0;
+      this.meteorRemaining = 0;
 
       enemy.staggerTimer = Math.max(enemy.staggerTimer, STAGGER_DURATION);
       enemy.state = 'idle';
@@ -654,7 +691,9 @@ export class BossController {
         kind === 'spiral_barrage' ||
         kind === 'double_spiral' ||
         kind === 'sweeping_wall' ||
-        kind === 'multi_beam'
+        kind === 'multi_beam' ||
+        kind === 'lane_web' ||
+        kind === 'meteor_shower'
       ) {
         out.state = 'spiral_cast';
         out.progress = u * 0.25;
@@ -685,7 +724,9 @@ export class BossController {
         kind === 'spiral_barrage' ||
         kind === 'double_spiral' ||
         kind === 'sweeping_wall' ||
-        kind === 'multi_beam'
+        kind === 'multi_beam' ||
+        kind === 'lane_web' ||
+        kind === 'meteor_shower'
       ) {
         out.state = 'spiral_cast';
         out.progress = 0.25 + u * 0.75;
@@ -758,6 +799,24 @@ export class BossController {
     }
     if (!Number.isFinite(this.stateTimer)) {
       this.stateTimer = 0;
+    }
+
+    // Track smoothed player movement vector (zero allocations) for leading meteor barrages.
+    if (Number.isFinite(ctx.playerX) && Number.isFinite(ctx.playerZ)) {
+      if (this.hasPrevPlayerPos && dt > 0.0001) {
+        const rawVx = (ctx.playerX - this.prevPlayerX) / dt;
+        const rawVz = (ctx.playerZ - this.prevPlayerZ) / dt;
+        if (Number.isFinite(rawVx) && Number.isFinite(rawVz)) {
+          const clampedVx = Math.max(-18, Math.min(18, rawVx));
+          const clampedVz = Math.max(-18, Math.min(18, rawVz));
+          const blend = Math.min(1, dt * 10);
+          this.playerVelX += (clampedVx - this.playerVelX) * blend;
+          this.playerVelZ += (clampedVz - this.playerVelZ) * blend;
+        }
+      }
+      this.prevPlayerX = ctx.playerX;
+      this.prevPlayerZ = ctx.playerZ;
+      this.hasPrevPlayerPos = true;
     }
 
     const dx = ctx.playerX - enemy.x;
@@ -1002,6 +1061,8 @@ export class BossController {
             this.tickDoubleSpiral(dt, move, enemy, ctx);
           } else if (move.attackKind === 'multi_beam') {
             this.tickMultiBeam(dt, move, enemy, ctx);
+          } else if (move.attackKind === 'meteor_shower') {
+            this.tickMeteorShower(dt, move, enemy, ctx);
           }
         }
 
@@ -1055,7 +1116,13 @@ export class BossController {
             }
           }
           // Preserve full Souls-style punish windows on high-commitment moves; tighten only light neutral recovery in P2/P3.
-          const punishRec = move?.punishRecovery;
+          const defaultPunish =
+            move?.attackKind === 'meteor_shower'
+              ? 1.35
+              : move?.attackKind === 'lane_web'
+                ? 1.20
+                : undefined;
+          const punishRec = move?.punishRecovery ?? defaultPunish;
           const isPunish = punishRec !== undefined && punishRec > 0;
           const phaseCadenceMult = this.phaseIndex >= 2 ? 0.65 : this.phaseIndex === 1 ? 0.75 : 1.0;
           const rec = isPunish
@@ -1069,6 +1136,7 @@ export class BossController {
           this.activeMoveHitRadius = 0;
           this.moveHitConsumed = true;
           this.multiBeamRemaining = 0;
+          this.meteorRemaining = 0;
           enemy.state = 'recover';
           enemy.stateTimer = rec;
           enemy.attackHitRadius = 0;
@@ -1126,6 +1194,7 @@ export class BossController {
     this.moveHitConsumed = true;
     this.inPunishWindow = false;
     this.multiBeamRemaining = 0;
+    this.meteorRemaining = 0;
     this.posture = 0;
     this.kitingTimer = 0;
     this.closeRangeTimer = 0;
@@ -1182,6 +1251,7 @@ export class BossController {
     this.moveHitConsumed = false;
     this.inPunishWindow = false;
     this.multiBeamRemaining = 0;
+    this.meteorRemaining = 0;
     this.state = 'windup';
     this.stateDuration = windup;
     this.stateTimer = windup;
@@ -1235,6 +1305,10 @@ export class BossController {
       const count = Math.max(1, move.beamCount ?? 4);
       const interval = Math.max(0.12, move.beamInterval ?? 0.26);
       activeDur = Math.max(move.active, (count - 1) * interval + 0.14);
+    } else if (move.attackKind === 'meteor_shower') {
+      const count = Math.max(1, move.meteorCount ?? 10);
+      const interval = Math.max(0.08, move.meteorInterval ?? 0.14);
+      activeDur = Math.max(move.active, (count - 1) * interval + 0.18);
     }
     this.state = 'active';
     this.stateDuration = activeDur;
@@ -1467,6 +1541,49 @@ export class BossController {
       this.multiBeamBaseAngle = aimAngle;
       enemy.vx = 0;
       enemy.vy = 0;
+    } else if (move.attackKind === 'lane_web') {
+      // Stamp a crisp criss-cross web of telegraphed AOE lanes across the arena
+      // PLUS 1 lane aimed directly through the player's current spot.
+      const laneCount = Math.max(4, Math.min(8, move.laneCount ?? 5));
+      const laneLen = move.beamLength ?? Math.max(21.0, this.arenaRadius * 1.9);
+      const laneWidth = move.beamWidth ?? 1.55;
+      const telegraph = move.beamTelegraphTime ?? 1.55;
+      const colorHex = move.zoneColorHex ?? this.def.weaponColor;
+      const baseAngle = aimAngle + (this.nextRand() - 0.5) * 0.45;
+      ctx.hazardPool.spawnCrissCrossLanes(
+        this.arenaX,
+        this.arenaZ,
+        laneCount,
+        laneLen,
+        laneWidth,
+        baseAngle,
+        telegraph,
+        colorHex,
+        dmg,
+      );
+      const aimedRotY = Math.atan2(nx, -nz);
+      ctx.hazardPool.spawnGroundLine(
+        ctx.playerX,
+        ctx.playerZ,
+        aimedRotY,
+        laneWidth,
+        laneLen,
+        telegraph,
+        0.24,
+        dmg,
+        colorHex,
+      );
+      enemy.vx = 0;
+      enemy.vy = 0;
+    } else if (move.attackKind === 'meteor_shower') {
+      const count = Math.max(1, move.meteorCount ?? 10);
+      const interval = Math.max(0.08, move.meteorInterval ?? 0.14);
+      this.meteorRemaining = count;
+      this.meteorSpawned = 0;
+      this.meteorAccum = interval;
+      this.meteorSeedAngle = aimAngle + this.nextRand() * Math.PI * 2;
+      enemy.vx = 0;
+      enemy.vy = 0;
     }
   }
 
@@ -1609,6 +1726,71 @@ export class BossController {
     }
   }
 
+  /**
+   * Rapidly stack `meteorCount` (10 to 16) overlapping/staggered meteor telegraphs at
+   * `meteorInterval` (`0.14s`) apart—alternating between leading the player's movement
+   * vector and blanketing the sanctum in a golden-angle spiral so rings pile up and
+   * detonate in a rolling cascade of impacts (zero heap allocations).
+   */
+  private tickMeteorShower(
+    dt: number,
+    move: BossMoveDef,
+    enemy: Enemy,
+    ctx: BossCombatContext,
+  ): void {
+    if (this.meteorRemaining <= 0) return;
+    const totalCount = Math.max(1, move.meteorCount ?? 10);
+    const interval = Math.max(0.08, move.meteorInterval ?? 0.14);
+    const radius = move.meteorRadius ?? 2.15;
+    const telegraph = move.meteorTelegraphTime ?? 1.20;
+    const dmg = move.damage ?? enemy.damageOverride ?? 21;
+    const colorHex = move.zoneColorHex ?? 0xffcf66;
+    const safeArenaR = this.arenaConstricted
+      ? Math.max(5.5, this.arenaRadius - 3.8)
+      : Math.max(6.5, this.arenaRadius - 1.6);
+    const blanketSlots = Math.max(1, Math.floor(totalCount * 0.5));
+
+    this.meteorAccum += dt;
+    while (this.meteorAccum >= interval && this.meteorRemaining > 0) {
+      this.meteorAccum -= interval;
+      const idx = this.meteorSpawned;
+      this.meteorSpawned += 1;
+      this.meteorRemaining -= 1;
+
+      let targetX: number;
+      let targetZ: number;
+
+      if (idx % 2 === 0) {
+        // Even meteors lead the player's live movement vector to force curve/double-dash reads.
+        const leadSec = idx === 0 ? 0.25 : idx % 4 === 0 ? 0.42 : 0.70;
+        const jitterAng = this.meteorSeedAngle + idx * 2.399963;
+        const jitterR = idx === 0 ? 0 : 0.72;
+        targetX = ctx.playerX + this.playerVelX * leadSec + Math.cos(jitterAng) * jitterR;
+        targetZ = ctx.playerZ + this.playerVelZ * leadSec + Math.sin(jitterAng) * jitterR;
+      } else {
+        // Odd meteors blanket the sanctum evenly along a golden-angle spiral with crisp dodge gaps.
+        const bIdx = idx >> 1;
+        const frac = (bIdx + 0.5) / blanketSlots;
+        const ringR = safeArenaR * (0.24 + 0.70 * Math.sqrt(Math.min(1, frac)));
+        const ang = this.meteorSeedAngle + bIdx * 2.399963;
+        targetX = this.arenaX + Math.cos(ang) * ringR;
+        targetZ = this.arenaZ + Math.sin(ang) * ringR;
+      }
+
+      // Clamp target cleanly inside the playable sanctum (respecting Phase 3 sunlit constriction).
+      const offX = targetX - this.arenaX;
+      const offZ = targetZ - this.arenaZ;
+      const offD = Math.hypot(offX, offZ);
+      if (offD > safeArenaR && offD > 0.0001) {
+        const s = safeArenaR / offD;
+        targetX = this.arenaX + offX * s;
+        targetZ = this.arenaZ + offZ * s;
+      }
+
+      ctx.hazardPool.spawnMeteor(targetX, targetZ, radius, telegraph, colorHex, dmg);
+    }
+  }
+
   /** Zero-allocation weighted roll over a move's dynamic combo `branches`. */
   private pickBranchMove(
     branches: readonly BossComboBranch[],
@@ -1671,6 +1853,8 @@ export class BossController {
       m.attackKind === 'spiral_barrage' ||
       m.attackKind === 'double_spiral' ||
       m.attackKind === 'multi_beam' ||
+      m.attackKind === 'lane_web' ||
+      m.attackKind === 'meteor_shower' ||
       m.attackKind === 'bramble'
     );
   }
@@ -1752,7 +1936,9 @@ export class BossController {
       m.attackKind !== 'radial_burst' &&
       m.attackKind !== 'spiral_barrage' &&
       m.attackKind !== 'double_spiral' &&
-      m.attackKind !== 'sweeping_wall'
+      m.attackKind !== 'sweeping_wall' &&
+      m.attackKind !== 'lane_web' &&
+      m.attackKind !== 'meteor_shower'
     );
   }
 

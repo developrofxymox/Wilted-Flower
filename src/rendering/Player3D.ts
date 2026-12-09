@@ -4,6 +4,7 @@ import type { GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { createDarkSteelMaterial } from './Characters';
 import {
   createArticulatedRig,
+  getCrescentSlashArcGeometry,
   PLAYER_TRAVELER_RIG_STYLE,
   type ArticulatedRig,
   type RigAnimationParams,
@@ -13,6 +14,9 @@ import { disposeModelTree } from './modelUtils';
 import { applyV2SurfacePatch } from './ProceduralNormals';
 
 const PORTRAIT_SIZE = 64;
+const DEFAULT_ARC_HALF_ANGLE = Math.PI / 2.4;
+/** Cyan-white (#aef2ff, perceived luma ~0.875 <= 1.05) additive slash-arc crescent. */
+const SLASH_ARC_COLOR_HEX = 0xaef2ff;
 
 /**
  * Places the articulated Wilted Traveler / Moonlit Knight directly in the world
@@ -36,6 +40,11 @@ export class Player3D {
   private readonly portraitPixels = new Uint8Array(PORTRAIT_SIZE * PORTRAIT_SIZE * 4);
   private readonly portraitPrevColor = new THREE.Color();
   private readonly contactShadow: THREE.Mesh;
+  /** Pre-allocated 3D flat tapered crescent slash-arc mesh (visible only during active slash frames). */
+  private readonly slashArcMesh: THREE.Mesh;
+  private readonly slashArcMat: THREE.MeshBasicMaterial;
+  private combatReach = 1.9;
+  private combatArcHalfAngle = DEFAULT_ARC_HALF_ANGLE;
 
   // Optional GLB hook state.
   private gltfRoot: THREE.Group | null = null;
@@ -122,7 +131,56 @@ export class Player3D {
     this.contactShadow.position.set(0, 0.03, 0);
     this.group.add(this.contactShadow);
 
+    // Pre-allocated flat tapered crescent slash-arc mesh backed by the shared ArticulatedRig cache.
+    // Peak opacity is clamped < 0.85 so AsciiPostProcess always renders it as translucent VFX.
+    this.slashArcMat = new THREE.MeshBasicMaterial({
+      color: SLASH_ARC_COLOR_HEX,
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      toneMapped: false,
+      vertexColors: true,
+    });
+    this.slashArcMesh = new THREE.Mesh(getCrescentSlashArcGeometry(), this.slashArcMat);
+    this.slashArcMesh.name = 'player_crescent_slash_arc';
+    this.slashArcMesh.position.set(0, 1.02, 0.06);
+    this.slashArcMesh.castShadow = false;
+    this.slashArcMesh.receiveShadow = false;
+    this.slashArcMesh.frustumCulled = false;
+    this.slashArcMesh.visible = false;
+    this.slashArcMesh.userData.sharedGeometry = true;
+    this.rig.root.add(this.slashArcMesh);
+    this.syncBladeTipAnchor();
+
     this.tryLoadGltf();
+  }
+
+  /** Sync true-scale blade tip anchor & crescent strike-zone dimensions (zero allocations). */
+  public setCombatArc(reach: number, arcHalfAngle: number): void {
+    if (reach === this.combatReach && arcHalfAngle === this.combatArcHalfAngle) return;
+    this.combatReach = reach;
+    this.combatArcHalfAngle = arcHalfAngle;
+    this.syncBladeTipAnchor();
+  }
+
+  private syncBladeTipAnchor(): void {
+    // True-scale tip reaches ~88% of effective 2D melee hit radius (reach + avg enemy radius ~0.72).
+    const tipFromHand = Math.max(1.2, (this.combatReach + 0.72) * 0.88 - 0.46);
+    this.rig.joints.bladeTipAnchor.position.set(0, 0, -tipFromHand);
+  }
+
+  /** Temporarily expose the additive crescent slash arc during shader warm-up (zero hitch on first swing). */
+  public setWarmupVisible(warmup: boolean): void {
+    if (warmup) {
+      this.slashArcMat.opacity = 0.01;
+      this.slashArcMesh.scale.setScalar(0.001);
+      this.slashArcMesh.visible = true;
+    } else {
+      this.slashArcMesh.visible = false;
+      this.slashArcMat.opacity = 0;
+    }
   }
 
   /** Exposed right-hand socket joint for external VFX / trail hooks. */
@@ -306,7 +364,7 @@ export class Player3D {
     }
 
     const speedRatio = dashing
-      ? 1.55
+      ? 1.85
       : moving
         ? Math.min(1.2, speed * (sprint ? 1.05 : 0.62) * (wading ? 0.55 : 1.0))
         : 0;
@@ -319,6 +377,34 @@ export class Player3D {
     ap.stateProgress = stateProgress;
     ap.legsYawOffset = this.legsYaw;
     this.rig.updateAnimation(ap);
+
+    // Sweep & fade the pre-allocated 3D crescent slash arc across the exact horizontal strike zone
+    // during active slash frames (visible = false when idle; zero per-frame allocations).
+    if (state === 'slash' && swingProgress >= 0.20 && swingProgress <= 0.68) {
+      const activeStart = 0.21;
+      const activeEnd = 0.56;
+      const fadeEnd = 0.68;
+      const sweepT = Math.max(0, Math.min(1, (swingProgress - activeStart) / (activeEnd - activeStart)));
+      let alpha: number;
+      if (swingProgress < 0.28) {
+        alpha = (swingProgress - 0.20) / 0.08;
+      } else if (swingProgress <= 0.50) {
+        alpha = 1.0;
+      } else {
+        alpha = Math.max(0, 1 - (swingProgress - 0.50) / (fadeEnd - 0.50));
+      }
+      // Keep peak opacity <= 0.82 (< 0.85) so AsciiPostProcess always renders as luminous VFX.
+      this.slashArcMat.opacity = alpha * 0.82;
+      const arcRadius = this.combatReach + 0.36;
+      const radScale = arcRadius * (0.86 + 0.16 * Math.sin(sweepT * Math.PI * 0.65));
+      const arcWidthRatio = this.combatArcHalfAngle / DEFAULT_ARC_HALF_ANGLE;
+      this.slashArcMesh.scale.set(radScale * arcWidthRatio, 1, radScale);
+      this.slashArcMesh.rotation.y = (-0.36 + sweepT * 0.64) * this.combatArcHalfAngle;
+      this.slashArcMesh.visible = true;
+    } else if (this.slashArcMesh.visible) {
+      this.slashArcMesh.visible = false;
+      this.slashArcMat.opacity = 0;
+    }
 
     this.updateGltf(dt, moving, swinging, sink);
 
@@ -420,6 +506,7 @@ export class Player3D {
     // Dispose per-instance rig materials ONLY (never the shared cached GPU geometries).
     this.rig.dispose();
     this.portraitRig.dispose();
+    this.slashArcMat.dispose();
     this.contactShadow.geometry.dispose();
     (this.contactShadow.material as THREE.Material).dispose();
     this.portraitRT.dispose();

@@ -55,9 +55,22 @@ export class Weapon {
     this.swordModel = createMoonlitOdachiModel(PLAYER_BLADE_COLOR);
     // Lay the blade flat so its +Y "up" points forward (+Z) inside the flipped weaponMount.
     this.swordModel.rotation.x = -Math.PI / 2;
+    this.applyBladeTrueScale();
     setCastShadow(this.swordModel, true);
     this.handPivot.add(this.swordModel);
     this.cacheSwordMaterials();
+  }
+
+  /**
+   * Scale the player's equipped sword visually so its tip reaches ~88% of the actual
+   * 2D melee hit radius (`reach + avgEnemyRadius`) during the horizontal sweep.
+   */
+  private applyBladeTrueScale(): void {
+    const baseTipLength = this.equippedAssetId === 'weapon_lantern_blade' ? 1.52 : 1.68;
+    const targetTipFromHand = Math.max(1.2, (this.reach + 0.72) * 0.88 - 0.46);
+    const lengthScale = targetTipFromHand / baseTipLength;
+    const widthScale = this.equippedAssetId === 'weapon_lantern_blade' ? 1.0 : 1.08;
+    this.swordModel.scale.set(widthScale, lengthScale, widthScale);
   }
 
   private cacheSwordMaterials(): void {
@@ -218,6 +231,7 @@ export class Weapon {
         ? createLanternBladeModel()
         : createMoonlitOdachiModel(PLAYER_BLADE_COLOR);
     this.swordModel.rotation.x = -Math.PI / 2;
+    this.applyBladeTrueScale();
     setCastShadow(this.swordModel, true);
     this.handPivot.add(this.swordModel);
     this.cacheSwordMaterials();
@@ -225,7 +239,10 @@ export class Weapon {
 
   /** Update the combat reach / arc from the equipped weapon. */
   public setCombat(reach: number, arcHalfAngle: number): void {
-    this.reach = reach;
+    if (this.reach !== reach) {
+      this.reach = reach;
+      this.applyBladeTrueScale();
+    }
     this.arcHalfAngle = arcHalfAngle;
   }
 

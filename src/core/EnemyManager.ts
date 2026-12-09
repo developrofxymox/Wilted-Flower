@@ -1,3 +1,4 @@
+import * as THREE from 'three';
 import type { Engine } from './Engine';
 import type { PlacedEntity } from '../data/levelTypes';
 import { AssetRegistry } from '../data/AssetRegistry';
@@ -34,6 +35,10 @@ export interface Enemy {
   state: EnemyState;
   stateTimer: number;
   hitFlashTimer: number;
+  /** Remaining seconds of the non-interrupting 0.09s melee torso flinch/recoil twist. */
+  hitFlinchTimer: number;
+  /** Signed direction (-1 | +1) of the torso flinch twist. */
+  hitFlinchDir: number;
   /** Remaining seconds of a Radiant Burst stun; pauses AI while > 0. */
   stunTimer: number;
   /** Remaining seconds of a parry stagger (silver tint, pauses AI while > 0). */
@@ -130,9 +135,10 @@ export interface ClashSpark {
   age: number;
 }
 
-/** A pre-allocated radial metallic spark particle emitted on perfect parry. */
+/** A pre-allocated metallic spark particle emitted on perfect parry or melee blade hit. */
 export interface ParrySpark {
   active: boolean;
+  kind: 'parry' | 'hit';
   x: number;
   y: number;
   h: number;
@@ -147,8 +153,10 @@ export interface ParrySpark {
 const PLAYER_KNOCKBACK = 3.2;
 const ENEMY_KNOCKBACK = 11.5;
 const ENEMY_KNOCKBACK_HEAVY = 16.5;
-/** Crisp 2-frame (~70ms) silver-white hit flash on struck enemies. */
-export const ENEMY_HIT_FLASH_DURATION = 0.07;
+/** Crisp 2-frame (~85ms) bright silver-white rim/emissive hit flash on struck enemies. */
+export const ENEMY_HIT_FLASH_DURATION = 0.085;
+/** Subtle 0.09s non-interrupting torso flinch/recoil twist on struck enemies & bosses. */
+export const ENEMY_HIT_FLINCH_DURATION = 0.09;
 const LUNGE_SPEED = 16;
 const LUNGE_DURATION = 0.18;
 
@@ -166,7 +174,7 @@ const KNOCKBACK_FRICTION = 16;
 const PARRY_KNOCKBACK = 22;
 export const CLASH_SPARK_DURATION = 0.22;
 export const MAX_CLASH_RINGS = 8;
-export const MAX_PARRY_SPARKS = 36;
+export const MAX_PARRY_SPARKS = 48;
 export const MAX_SHOCKWAVES = 8;
 const PARRY_BURST_COUNT = 14;
 const PROJECTILE_SPEED = 6.5;
@@ -216,6 +224,7 @@ export class EnemyManager implements HazardEnemyBridge {
   private readonly clashes: ClashSpark[] = [];
   private readonly parrySparks: ParrySpark[] = [];
   private readonly shockwaves: Shockwave[] = [];
+  private readonly bladeTipScratch = new THREE.Vector3();
   private readonly bossCtxScratch: BossCombatContext;
   private spawns: Array<{
     assetId: string;
@@ -251,6 +260,7 @@ export class EnemyManager implements HazardEnemyBridge {
     for (let i = 0; i < MAX_PARRY_SPARKS; i++) {
       this.parrySparks.push({
         active: false,
+        kind: 'parry',
         x: 0,
         y: 0,
         h: 0,
@@ -338,6 +348,8 @@ export class EnemyManager implements HazardEnemyBridge {
 
     enemy.hp -= Math.round(damage * dmgMult);
     enemy.hitFlashTimer = ENEMY_HIT_FLASH_DURATION;
+    enemy.hitFlinchTimer = ENEMY_HIT_FLINCH_DURATION;
+    enemy.hitFlinchDir = enemy.hitFlinchDir >= 0 ? -1 : 1;
     enemy.kbx += hitDirX * ENEMY_KNOCKBACK;
     enemy.kby += hitDirZ * ENEMY_KNOCKBACK;
 
@@ -584,6 +596,8 @@ export class EnemyManager implements HazardEnemyBridge {
       state: 'idle',
       stateTimer: 0,
       hitFlashTimer: 0,
+      hitFlinchTimer: 0,
+      hitFlinchDir: 1,
       stunTimer: 0,
       staggerTimer: 0,
       lastHitSwingId: -1,
@@ -658,6 +672,7 @@ export class EnemyManager implements HazardEnemyBridge {
     for (const enemy of this.enemies) {
       const archetype = AssetRegistry.getEnemyArchetype(enemy.assetId);
       if (enemy.hitFlashTimer > 0) enemy.hitFlashTimer = Math.max(0, enemy.hitFlashTimer - dt);
+      if (enemy.hitFlinchTimer > 0) enemy.hitFlinchTimer = Math.max(0, enemy.hitFlinchTimer - dt);
 
       const dx = px - enemy.x;
       const dy = py - enemy.y;
@@ -1749,6 +1764,8 @@ export class EnemyManager implements HazardEnemyBridge {
       if (dmgMult <= 0) continue;
       enemy.hp -= Math.round(this.swordDamage * dmgMult);
       enemy.hitFlashTimer = ENEMY_HIT_FLASH_DURATION;
+      enemy.hitFlinchTimer = ENEMY_HIT_FLINCH_DURATION;
+      enemy.hitFlinchDir = (weapon.swingId & 1) === 0 ? 1 : -1;
 
       const isHeavyOrKill = weapon.isHeavyFinisher || dmgMult > 1 || enemy.hp <= 0;
       const sx = dist > 0.001 ? dx / dist : aimDirX;
@@ -1756,6 +1773,30 @@ export class EnemyManager implements HazardEnemyBridge {
       const kbImpulse = isHeavyOrKill ? ENEMY_KNOCKBACK_HEAVY : ENEMY_KNOCKBACK;
       enemy.kbx += sx * kbImpulse;
       enemy.kby += sy * kbImpulse;
+
+      // Emit 5-7 directional impact sparks from the exact midpoint between player blade tip
+      // and enemy center, spraying outward along the swing direction (reuses spark pool, 0 allocs).
+      this.engine.getPlayerBladeTipWorld(this.bladeTipScratch);
+      const tipX = this.bladeTipScratch.x;
+      const tipY = -this.bladeTipScratch.z;
+      const midX = (tipX + enemy.x) * 0.5;
+      const midY = (tipY + enemy.y) * 0.5;
+      const groundY = this.engine.getGroundHeightAt(midX, midY);
+      const midH = Math.max(0.75, Math.min(1.38, this.bladeTipScratch.y - groundY));
+      // Horizontal slash tangent (sweeping from -arc to +arc across aimDir) blended with impact push.
+      const swingTanX = aimDirY;
+      const swingTanY = -aimDirX;
+      let sprayX = swingTanX * 0.82 + sx * 0.52;
+      let sprayY = swingTanY * 0.82 + sy * 0.52;
+      const sprayLen = Math.hypot(sprayX, sprayY);
+      if (sprayLen > 0.001) {
+        sprayX /= sprayLen;
+        sprayY /= sprayLen;
+      } else {
+        sprayX = sx;
+        sprayY = sy;
+      }
+      this.spawnHitSparks(midX, midY, midH, sprayX, sprayY, isHeavyOrKill ? 7 : 5);
 
       this.engine.onMeleeHit(sx, sy, isHeavyOrKill);
     }
@@ -1953,6 +1994,7 @@ export class EnemyManager implements HazardEnemyBridge {
         (this.nextSparkRand() - 0.5) * 0.34;
       const speed = 5.5 + this.nextSparkRand() * 6.0;
       sparkSlot.active = true;
+      sparkSlot.kind = 'parry';
       sparkSlot.x = mx;
       sparkSlot.y = my;
       sparkSlot.h = 1.0 + (this.nextSparkRand() - 0.5) * 0.22;
@@ -1962,6 +2004,50 @@ export class EnemyManager implements HazardEnemyBridge {
       sparkSlot.age = 0;
       sparkSlot.life = 0.17 + this.nextSparkRand() * 0.11;
       sparkSlot.len = 0.26 + this.nextSparkRand() * 0.22;
+    }
+  }
+
+  /**
+   * Emit a directional burst of 5-7 high-contrast impact sparks from the exact blade-contact
+   * midpoint spraying outward along the swing direction (reuses pre-allocated spark pool, zero allocs).
+   */
+  public spawnHitSparks(
+    originX: number,
+    originY: number,
+    originH: number,
+    dirX: number,
+    dirY: number,
+    count = 6,
+  ): void {
+    const baseAngle = Math.atan2(dirY, dirX);
+    for (let s = 0; s < count; s++) {
+      let sparkSlot = this.parrySparks[0];
+      let oldestSparkAge = -1;
+      for (let i = 0; i < this.parrySparks.length; i++) {
+        const sp = this.parrySparks[i];
+        if (!sp.active) {
+          sparkSlot = sp;
+          break;
+        }
+        if (sp.age > oldestSparkAge) {
+          oldestSparkAge = sp.age;
+          sparkSlot = sp;
+        }
+      }
+      const spreadNorm = count > 1 ? s / (count - 1) - 0.5 : 0;
+      const ang = baseAngle + spreadNorm * 0.96 + (this.nextSparkRand() - 0.5) * 0.24;
+      const speed = 6.8 + this.nextSparkRand() * 5.2;
+      sparkSlot.active = true;
+      sparkSlot.kind = 'hit';
+      sparkSlot.x = originX;
+      sparkSlot.y = originY;
+      sparkSlot.h = originH + (this.nextSparkRand() - 0.5) * 0.16;
+      sparkSlot.vx = Math.cos(ang) * speed;
+      sparkSlot.vy = Math.sin(ang) * speed;
+      sparkSlot.vh = 1.2 + this.nextSparkRand() * 3.0;
+      sparkSlot.age = 0;
+      sparkSlot.life = 0.13 + this.nextSparkRand() * 0.08;
+      sparkSlot.len = 0.34 + this.nextSparkRand() * 0.22;
     }
   }
 

@@ -345,25 +345,30 @@ export function createBlightSentinelModel(): THREE.Group {
 
 /**
  * hollow_sentinel (Level 1 Boss — The Hollow Sentinel)
- * Broad hunched knight (#14181f cloth, #9aa8ba jagged plate & heavy greatsword).
+ * Broad heavy hunched frame, horned greathelm, oversized asymmetrical jagged shoulder slab,
+ * tattered heavy cape, and wide notched glacial-blue greatsword (#66c2ff).
  */
 export function createHollowSentinelModel(): THREE.Group {
   const rig = createArticulatedRig({
     heightScale: 1.0,
-    shoulderWidth: 0.34,
-    torsoWidth: 1.30,
-    hunchPitch: 0.22,
+    shoulderWidth: 0.36,
+    torsoWidth: 1.34,
+    waistWidth: 1.24,
+    hunchPitch: 0.26,
     clothColor: 0x14181f,
     armorColor: 0x9aa8ba,
-    bladeColor: 0x66c2ff, // Cold glacial frost-blue blade (#66c2ff)
+    bladeColor: 0x66c2ff, // Cold glacial frost-blue notched greatsword (#66c2ff)
     headStyle: 'helm',
-    leftPauldronScale: 1.42,
-    rightPauldronScale: 1.32,
-    cloakLength: 1.05,
-    cloakWidth: 1.24,
+    headAccessory: 'horned_greathelm',
+    shoulderStyle: 'jagged_slab',
+    backAccessory: 'tattered_cape',
+    leftPauldronScale: 1.48,
+    rightPauldronScale: 1.24,
+    cloakLength: 1.08,
+    cloakWidth: 1.26,
     hasHipLantern: false,
     attachOdachi: false,
-    weaponStyle: 'greatsword',
+    weaponStyle: 'notched_greatsword',
   });
   rig.root.name = 'hollow_sentinel';
   rig.root.userData.articulatedRig = rig;
@@ -372,22 +377,27 @@ export function createHollowSentinelModel(): THREE.Group {
 
 /**
  * blind_gardener (Level 2 Boss — The Blind Gardener)
- * Tall gaunt hooded figure (#161b18 tattered robe, #5cf29c blight-jade crescent shears).
+ * Tall gaunt forward-leaning frame, deep blindfolded/pointed cowl, trailing ragged shawl strips,
+ * and oversized curved jade-emerald twin crescent shears (#5cf29c) that split in Phase 2.
  */
 export function createBlindGardenerModel(): THREE.Group {
   const rig = createArticulatedRig({
-    heightScale: 1.04,
-    shoulderWidth: 0.22,
-    torsoWidth: 0.82,
-    hunchPitch: 0.14,
+    heightScale: 1.08,
+    shoulderWidth: 0.21,
+    torsoWidth: 0.78,
+    waistWidth: 0.72,
+    hunchPitch: 0.20,
     clothColor: 0x161b18,
     armorColor: 0xb8c7b0,
-    bladeColor: 0x5cf29c, // Eerie pale-emerald / blight-jade shears (#5cf29c)
+    bladeColor: 0x5cf29c, // Eerie jade-emerald twin crescent shears (#5cf29c)
     headStyle: 'hood',
-    leftPauldronScale: 0.58,
-    rightPauldronScale: 0.58,
-    cloakLength: 1.32,
-    cloakWidth: 1.02,
+    headAccessory: 'blind_cowl',
+    shoulderStyle: 'ragged_shawl',
+    backAccessory: 'shawl_strips',
+    leftPauldronScale: 0.42,
+    rightPauldronScale: 0.42,
+    cloakLength: 1.34,
+    cloakWidth: 1.08,
     hasHipLantern: false,
     attachOdachi: false,
     weaponStyle: 'crescent_shears',
@@ -399,27 +409,31 @@ export function createBlindGardenerModel(): THREE.Group {
 
 /**
  * the_ronin (Level 3 Boss — The Ronin)
- * Wide kasa hat, billowing dark coat (#12141a), lacquered silver-crimson trim (#d8c2a8),
- * burning crimson-amber odachi (#ff6b4a), backed by ArticulatedRig's shared geometry cache.
+ * Iconic wide woven kasa hat (bright rim + dark under-shadow), layered haori collar,
+ * dynamic split haori coat tails, and elongated curved crimson-amber odachi (#ff6b4a).
  */
 export function createRoninBossModel(): THREE.Group {
   const rig = createArticulatedRig({
     heightScale: 1.04,
     shoulderWidth: 0.26,
     torsoWidth: 0.96,
+    waistWidth: 0.88,
     hunchPitch: 0.04,
     clothColor: 0x12141a,
     armorColor: 0xd8c2a8,
     accentColor: 0x8f2428,
-    bladeColor: 0xff6b4a, // Burning crimson-amber odachi (#ff6b4a)
+    bladeColor: 0xff6b4a, // Elongated curved crimson-amber odachi (#ff6b4a)
     headStyle: 'kasa',
-    leftPauldronScale: 0.72,
-    rightPauldronScale: 0.72,
-    cloakLength: 1.26,
-    cloakWidth: 1.22,
+    headAccessory: 'wide_kasa',
+    shoulderStyle: 'layered_collar',
+    backAccessory: 'split_haori',
+    leftPauldronScale: 0.64,
+    rightPauldronScale: 0.64,
+    cloakLength: 1.24,
+    cloakWidth: 1.14,
     hasHipLantern: false,
     attachOdachi: false,
-    weaponStyle: 'odachi',
+    weaponStyle: 'elongated_odachi',
   });
   rig.root.name = 'the_ronin';
   rig.root.userData.articulatedRig = rig;
@@ -428,25 +442,30 @@ export function createRoninBossModel(): THREE.Group {
 
 /**
  * spire_vanguard (Level 4 Boss — The Spire Vanguard)
- * Tall silver-armored knight (#1e232c banner-cloak, #ffd45c radiant morning-gold spearhead).
+ * Tall upright noble proportions, crested silver knight helm, streaming 3-segment banner-cape,
+ * and tall morning-gold winged longspear (#ffd45c) that brightens in Phase 2.
  */
 export function createSpireVanguardModel(): THREE.Group {
   const rig = createArticulatedRig({
-    heightScale: 1.04,
+    heightScale: 1.08,
     shoulderWidth: 0.29,
-    torsoWidth: 1.08,
+    torsoWidth: 1.04,
+    waistWidth: 0.90,
     hunchPitch: 0.0,
     clothColor: 0x1e232c,
     armorColor: 0xe6d8b8,
-    bladeColor: 0xffd45c, // Radiant morning-gold spearhead (#ffd45c)
+    bladeColor: 0xffd45c, // Morning-gold winged longspear (#ffd45c)
     headStyle: 'helm',
-    leftPauldronScale: 1.32,
+    headAccessory: 'crested_helm',
+    shoulderStyle: 'noble_plate',
+    backAccessory: 'banner_cape',
+    leftPauldronScale: 1.30,
     rightPauldronScale: 1.22,
-    cloakLength: 1.28,
-    cloakWidth: 1.18,
+    cloakLength: 1.32,
+    cloakWidth: 1.10,
     hasHipLantern: false,
     attachOdachi: false,
-    weaponStyle: 'longspear',
+    weaponStyle: 'winged_longspear',
   });
   rig.root.name = 'spire_vanguard';
   rig.root.userData.articulatedRig = rig;
@@ -455,24 +474,29 @@ export function createSpireVanguardModel(): THREE.Group {
 
 /**
  * pale_sovereign (Level 5 Boss — The Pale Sovereign)
- * Tattered ivory-charcoal royal mantle (#1c1a18), radiant pale-gold cracked crown
- * & solar-ivory greatsword (#fff2b2 with bright gold core #ffc947).
+ * Commanding royal silhouette, tall cracked crown of twisted branches & gold,
+ * wide tattered royal mantle with ivory/gold shoulder clasps, and radiant fractured
+ * greatsword (#fff2b2 / #ffc947) with hovering broken tip segment.
  */
 export function createPaleSovereignModel(): THREE.Group {
   const rig = createArticulatedRig({
-    heightScale: 1.04,
-    shoulderWidth: 0.31,
-    torsoWidth: 1.14,
-    hunchPitch: 0.02,
+    heightScale: 1.06,
+    shoulderWidth: 0.33,
+    torsoWidth: 1.18,
+    waistWidth: 1.02,
+    hunchPitch: 0.0,
     clothColor: 0x1c1a18,
     armorColor: 0xfff0c2,
     accentColor: 0xfff0c2,
     bladeColor: 0xfff2b2,     // Solar-ivory blade (#fff2b2)
     bladeCoreColor: 0xffc947, // Bright gold core (#ffc947)
     headStyle: 'crown',
-    leftPauldronScale: 1.36,
-    rightPauldronScale: 1.36,
-    cloakLength: 1.36,
+    headAccessory: 'cracked_crown',
+    shoulderStyle: 'royal_mantle',
+    backAccessory: 'royal_cloak',
+    leftPauldronScale: 1.34,
+    rightPauldronScale: 1.34,
+    cloakLength: 1.38,
     cloakWidth: 1.30,
     hasHipLantern: false,
     attachOdachi: false,
