@@ -12,6 +12,7 @@ export type BossAttackKind =
   | 'spiral_barrage'
   | 'double_spiral'
   | 'sweeping_wall'
+  | 'multi_beam'
   | 'leap_slam'
   | 'dash_slash'
   | 'pushback_pulse'
@@ -97,6 +98,18 @@ export interface BossMoveDef {
   /** If true (and `phaseIndex >= beamMinPhase`), leaves a delayed golden light-beam trail along thrust vector. */
   spawnBeamTrail?: boolean;
   beamMinPhase?: number;
+  /** Explicit Souls-style post-attack punish window duration (0.95s-1.35s, uninterruptible). */
+  punishRecovery?: number;
+  /** Number of staggered telegraphed beam strikes for `'multi_beam'` (default 4). */
+  beamCount?: number;
+  /** Delay in seconds between stamped beam telegraphs during `'multi_beam'` (default 0.26s). */
+  beamInterval?: number;
+  /** Telegraph duration before each `'multi_beam'` strike detonates (default 1.58s; 1.45s-1.75s). */
+  beamTelegraphTime?: number;
+  /** Corridor width of each `'multi_beam'` lane in world units (default 1.75). */
+  beamWidth?: number;
+  /** Corridor length of each `'multi_beam'` lane in world units (default 18.0). */
+  beamLength?: number;
   /** If true, places a telegraphed ground circle at the target landing spot during windup before slam_ring impact. */
   plungeTelegraph?: boolean;
   zoneColorHex?: number;
@@ -156,7 +169,7 @@ export interface BossCombatContext {
 const PHASE_SHIFT_DURATION = 0.85;
 const STAGGER_DURATION = 1.6;
 const STAGGER_DAMAGE_MULT = 1.5;
-const POSTURE_DECAY_DELAY = 3.8;
+const POSTURE_DECAY_DELAY = 5.5;
 const POSTURE_DECAY_RATIO_PER_SEC = 0.08;
 const SPIRAL_STEP_INTERVAL = 0.085;
 const SPIRAL_RAD_PER_STEP = 0.44;
@@ -166,10 +179,10 @@ const KITING_RANGE_THRESHOLD = 9.5;
 const KITING_TRIGGER_SECONDS = 1.7;
 const PUNISH_COOLDOWN_SECONDS = 2.6;
 
-// Swing zenith hit/parry window (centered at 0.50 of active sweep).
-const ZENITH_PARRY_START = 0.35;
-const ZENITH_PARRY_END = 0.65;
-const ZENITH_DAMAGE_START = 0.50;
+// Swing zenith hit/parry window (widened earlier before zenith and later after zenith for crisp visual sync).
+const ZENITH_PARRY_START = 0.24;
+const ZENITH_PARRY_END = 0.74;
+const ZENITH_DAMAGE_START = 0.52;
 const ZENITH_UNPARRYABLE_START = 0.42;
 
 // Close-range anti-hug AI constants (Task 2).
@@ -247,6 +260,11 @@ export class BossController {
   private spiralAngleCCW = 0;
   private spiralAccum = 0;
   private spiralStepCount = 0;
+  private inPunishWindow = false;
+  private multiBeamRemaining = 0;
+  private multiBeamAccum = 0;
+  private multiBeamStamped = 0;
+  private multiBeamBaseAngle = 0;
   private kitingTimer = 0;
   private closeRangeTimer = 0;
   private consecutiveMeleeCount = 0;
@@ -321,6 +339,21 @@ export class BossController {
 
   public get isStaggered(): boolean {
     return this.state === 'stagger';
+  }
+
+  /** True during an explicit Souls-style post-attack punish window (relaxed pose, never interrupted). */
+  public get isInPunishWindow(): boolean {
+    return this.state === 'recovery' && this.inPunishWindow;
+  }
+
+  /** Exact posture damage per clean melee parry so 2 parries reliably trigger the 1.6s Stagger. */
+  public get meleeParryPostureDamage(): number {
+    return Math.ceil(this.def.maxPosture / 2);
+  }
+
+  /** Default posture damage per deflected cyan projectile (~0.40 * maxPosture -> 2-3 deflections stagger). */
+  public get deflectPostureDamage(): number {
+    return Math.round(this.def.maxPosture * 0.40);
   }
 
   /** True while the boss stands poised at arena center before standoff dialogue starts. */
@@ -482,6 +515,11 @@ export class BossController {
     this.spiralAngleCCW = 0;
     this.spiralAccum = 0;
     this.spiralStepCount = 0;
+    this.inPunishWindow = false;
+    this.multiBeamRemaining = 0;
+    this.multiBeamAccum = 0;
+    this.multiBeamStamped = 0;
+    this.multiBeamBaseAngle = 0;
     this.kitingTimer = 0;
     this.closeRangeTimer = 0;
     this.consecutiveMeleeCount = 0;
@@ -506,7 +544,8 @@ export class BossController {
   ): boolean {
     this.moveHitConsumed = true;
     enemy.attackHitRadius = 0;
-    const broke = this.addPostureDamage(postureAmount, enemy, sourceX, sourceZ, ctx);
+    const effectivePosture = Math.max(postureAmount, this.meleeParryPostureDamage);
+    const broke = this.addPostureDamage(effectivePosture, enemy, sourceX, sourceZ, ctx);
     if (!broke) {
       // Crisp micro-shove on parried steel while preserving rhythmic combo follow-ups.
       const dx = enemy.x - sourceX;
@@ -545,6 +584,8 @@ export class BossController {
       this.activeMove = null;
       this.moveFired = false;
       this.moveHitConsumed = true;
+      this.inPunishWindow = false;
+      this.multiBeamRemaining = 0;
 
       enemy.staggerTimer = Math.max(enemy.staggerTimer, STAGGER_DURATION);
       enemy.state = 'idle';
@@ -612,7 +653,8 @@ export class BossController {
         kind === 'fan_volley' ||
         kind === 'spiral_barrage' ||
         kind === 'double_spiral' ||
-        kind === 'sweeping_wall'
+        kind === 'sweeping_wall' ||
+        kind === 'multi_beam'
       ) {
         out.state = 'spiral_cast';
         out.progress = u * 0.25;
@@ -642,7 +684,8 @@ export class BossController {
         kind === 'fan_volley' ||
         kind === 'spiral_barrage' ||
         kind === 'double_spiral' ||
-        kind === 'sweeping_wall'
+        kind === 'sweeping_wall' ||
+        kind === 'multi_beam'
       ) {
         out.state = 'spiral_cast';
         out.progress = 0.25 + u * 0.75;
@@ -655,7 +698,7 @@ export class BossController {
     }
 
     if (this.state === 'recovery') {
-      out.state = 'idle';
+      out.state = this.inPunishWindow ? 'punish_recover' : 'idle';
       out.progress = u;
       return;
     }
@@ -727,13 +770,14 @@ export class BossController {
     const rateMult = Math.max(0.25, phase.attackRateMult);
     const allowBulletHell = phase.enableBulletHell === true;
 
-    // Track kiting & close-range melee hugging timers during active combat.
+    // Track kiting & close-range melee hugging timers during active combat (paused during punish windows).
     if (
       this.state !== 'standoff' &&
       this.state !== 'ready_beat' &&
       this.state !== 'idle' &&
       this.state !== 'phase_shift' &&
-      this.state !== 'stagger'
+      this.state !== 'stagger' &&
+      !this.inPunishWindow
     ) {
       if (dist > KITING_RANGE_THRESHOLD) {
         this.kitingTimer += dt;
@@ -956,6 +1000,8 @@ export class BossController {
             this.tickSpiralBarrage(dt, move, enemy, ctx);
           } else if (move.attackKind === 'double_spiral') {
             this.tickDoubleSpiral(dt, move, enemy, ctx);
+          } else if (move.attackKind === 'multi_beam') {
+            this.tickMultiBeam(dt, move, enemy, ctx);
           }
         }
 
@@ -1008,15 +1054,21 @@ export class BossController {
               break;
             }
           }
-          // Tighten neutral recovery cadence by ~25% in Phase 2 and ~35% in Phase 3.
+          // Preserve full Souls-style punish windows on high-commitment moves; tighten only light neutral recovery in P2/P3.
+          const punishRec = move?.punishRecovery;
+          const isPunish = punishRec !== undefined && punishRec > 0;
           const phaseCadenceMult = this.phaseIndex >= 2 ? 0.65 : this.phaseIndex === 1 ? 0.75 : 1.0;
-          const rec = ((move ? move.recovery : 0.62) * phaseCadenceMult) / rateMult;
+          const rec = isPunish
+            ? punishRec
+            : ((move ? move.recovery : 0.62) * phaseCadenceMult) / rateMult;
           this.state = 'recovery';
+          this.inPunishWindow = isPunish;
           this.stateDuration = rec;
           this.stateTimer = rec;
           this.activeMove = null;
           this.activeMoveHitRadius = 0;
           this.moveHitConsumed = true;
+          this.multiBeamRemaining = 0;
           enemy.state = 'recover';
           enemy.stateTimer = rec;
           enemy.attackHitRadius = 0;
@@ -1034,8 +1086,10 @@ export class BossController {
         this.stateTimer -= dt;
         enemy.stateTimer = Math.max(0, this.stateTimer);
 
-        // Allow reactive flask / kiting punishers to interrupt the final 40% of recovery.
+        // Allow reactive flask / kiting punishers to interrupt the final 40% of light recovery,
+        // NEVER during an explicit Souls-style post-attack punish window!
         if (
+          !this.inPunishWindow &&
           this.punishCooldown <= 0 &&
           this.stateDuration > 0 &&
           this.stateTimer <= this.stateDuration * 0.40 &&
@@ -1052,6 +1106,7 @@ export class BossController {
         }
 
         if (this.stateTimer <= 0) {
+          this.inPunishWindow = false;
           this.state = dist <= aggroRange * 1.6 ? 'chase' : 'idle';
           enemy.state = this.state;
         }
@@ -1069,6 +1124,8 @@ export class BossController {
     this.activeMoveHitRadius = 0;
     this.moveFired = false;
     this.moveHitConsumed = true;
+    this.inPunishWindow = false;
+    this.multiBeamRemaining = 0;
     this.posture = 0;
     this.kitingTimer = 0;
     this.closeRangeTimer = 0;
@@ -1123,6 +1180,8 @@ export class BossController {
     this.activeMoveHitRadius = 0;
     this.moveFired = false;
     this.moveHitConsumed = false;
+    this.inPunishWindow = false;
+    this.multiBeamRemaining = 0;
     this.state = 'windup';
     this.stateDuration = windup;
     this.stateTimer = windup;
@@ -1171,7 +1230,12 @@ export class BossController {
     rateMult: number,
     ctx: BossCombatContext,
   ): void {
-    const activeDur = Math.max(0.14, move.active / rateMult);
+    let activeDur = Math.max(0.14, move.active / rateMult);
+    if (move.attackKind === 'multi_beam') {
+      const count = Math.max(1, move.beamCount ?? 4);
+      const interval = Math.max(0.12, move.beamInterval ?? 0.26);
+      activeDur = Math.max(move.active, (count - 1) * interval + 0.14);
+    }
     this.state = 'active';
     this.stateDuration = activeDur;
     this.stateTimer = activeDur;
@@ -1352,7 +1416,7 @@ export class BossController {
         move.parryEveryN ?? 4,
         dmg,
         enemy.id,
-        move.postureOnDeflect,
+        move.postureOnDeflect ?? this.deflectPostureDamage,
       );
     } else if (move.attackKind === 'fan_volley') {
       const parrySpec = move.fanParryMode ?? (move.parryable ? 'center' : 'none');
@@ -1366,7 +1430,7 @@ export class BossController {
         parrySpec,
         dmg,
         enemy.id,
-        move.postureOnDeflect,
+        move.postureOnDeflect ?? this.deflectPostureDamage,
       );
     } else if (move.attackKind === 'sweeping_wall') {
       const count = move.bulletCount ?? 7;
@@ -1383,7 +1447,7 @@ export class BossController {
         secondIdx,
         dmg,
         enemy.id,
-        move.postureOnDeflect,
+        move.postureOnDeflect ?? this.deflectPostureDamage,
       );
     } else if (move.attackKind === 'spiral_barrage') {
       this.spiralAngle = aimAngle;
@@ -1394,6 +1458,15 @@ export class BossController {
       this.spiralAngleCCW = aimAngle + Math.PI * 0.5;
       this.spiralAccum = DOUBLE_SPIRAL_STEP_INTERVAL;
       this.spiralStepCount = 0;
+    } else if (move.attackKind === 'multi_beam') {
+      const count = Math.max(1, move.beamCount ?? 4);
+      const interval = Math.max(0.12, move.beamInterval ?? 0.26);
+      this.multiBeamRemaining = count;
+      this.multiBeamStamped = 0;
+      this.multiBeamAccum = interval;
+      this.multiBeamBaseAngle = aimAngle;
+      enemy.vx = 0;
+      enemy.vy = 0;
     }
   }
 
@@ -1418,7 +1491,7 @@ export class BossController {
         isParryable,
         dmg,
         enemy.id,
-        move.postureOnDeflect,
+        move.postureOnDeflect ?? this.deflectPostureDamage,
       );
       this.spiralAngle += SPIRAL_RAD_PER_STEP;
       this.spiralStepCount += 1;
@@ -1447,11 +1520,92 @@ export class BossController {
         isParryable,
         dmg,
         enemy.id,
-        move.postureOnDeflect,
+        move.postureOnDeflect ?? this.deflectPostureDamage,
       );
       this.spiralAngle += DOUBLE_SPIRAL_RAD_PER_STEP;
       this.spiralAngleCCW -= DOUBLE_SPIRAL_RAD_PER_STEP;
       this.spiralStepCount += 1;
+    }
+  }
+
+  /**
+   * Rapidly stamp `beamCount` (3-5) telegraphed multi-point beam strikes at `beamInterval` apart,
+   * alternating between locking onto the player's current position and flanking angled lanes
+   * across the arena (zero allocations).
+   */
+  private tickMultiBeam(
+    dt: number,
+    move: BossMoveDef,
+    enemy: Enemy,
+    ctx: BossCombatContext,
+  ): void {
+    if (this.multiBeamRemaining <= 0) return;
+    const interval = Math.max(0.12, move.beamInterval ?? 0.26);
+    const telegraph = move.beamTelegraphTime ?? 1.58;
+    const width = move.beamWidth ?? 1.75;
+    const length = move.beamLength ?? 18.0;
+    const dmg = move.damage ?? enemy.damageOverride ?? 20;
+    const colorHex = move.zoneColorHex ?? this.def.weaponColor;
+
+    this.multiBeamAccum += dt;
+    while (this.multiBeamAccum >= interval && this.multiBeamRemaining > 0) {
+      this.multiBeamAccum -= interval;
+      const idx = this.multiBeamStamped;
+      this.multiBeamStamped += 1;
+      this.multiBeamRemaining -= 1;
+
+      const toPx = ctx.playerX - enemy.x;
+      const toPz = ctx.playerZ - enemy.y;
+      const toPLen = Math.hypot(toPx, toPz);
+      const liveAngle = toPLen > 0.001 ? Math.atan2(toPz, toPx) : this.multiBeamBaseAngle;
+
+      let centerX: number;
+      let centerZ: number;
+      let dirX: number;
+      let dirZ: number;
+
+      if (idx % 2 === 0) {
+        // Even strikes lock directly through the player's live position.
+        const ang = idx === 0 ? liveAngle : liveAngle + (idx % 4 === 2 ? 0.24 : -0.24);
+        dirX = Math.cos(ang);
+        dirZ = Math.sin(ang);
+        centerX = ctx.playerX;
+        centerZ = ctx.playerZ;
+      } else {
+        // Odd strikes cut across flanking angled lanes near the player to encourage double-dash weaving.
+        const side = idx % 4 === 1 ? 1 : -1;
+        const ang = liveAngle + side * (Math.PI * 0.34);
+        dirX = Math.cos(ang);
+        dirZ = Math.sin(ang);
+        const perpX = -Math.sin(liveAngle);
+        const perpZ = Math.cos(liveAngle);
+        const flankOffset = side * 2.6;
+        centerX = ctx.playerX * 0.65 + this.arenaX * 0.35 + perpX * flankOffset;
+        centerZ = ctx.playerZ * 0.65 + this.arenaZ * 0.35 + perpZ * flankOffset;
+      }
+
+      const offX = centerX - this.arenaX;
+      const offZ = centerZ - this.arenaZ;
+      const offD = Math.hypot(offX, offZ);
+      const maxOff = Math.max(4.0, this.arenaRadius * 0.65);
+      if (offD > maxOff) {
+        const s = maxOff / offD;
+        centerX = this.arenaX + offX * s;
+        centerZ = this.arenaZ + offZ * s;
+      }
+
+      const rotY = Math.atan2(dirX, -dirZ);
+      ctx.hazardPool.spawnBeamStrike(
+        centerX,
+        centerZ,
+        rotY,
+        width,
+        length,
+        telegraph,
+        0.22,
+        dmg,
+        colorHex,
+      );
     }
   }
 
@@ -1516,6 +1670,7 @@ export class BossController {
       m.attackKind === 'sweeping_wall' ||
       m.attackKind === 'spiral_barrage' ||
       m.attackKind === 'double_spiral' ||
+      m.attackKind === 'multi_beam' ||
       m.attackKind === 'bramble'
     );
   }

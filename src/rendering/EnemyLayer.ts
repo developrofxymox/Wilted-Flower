@@ -18,6 +18,8 @@ import { applyV2SurfacePatch, type ProceduralNormalKind } from './ProceduralNorm
 
 /** Silver-amber (#ffe6a8) parry cue & spark color (clamped <= 1.1 luminance, zero bloom fireflies). */
 const GLINT_AMBER_HEX = 0xffe6a8;
+/** Crisper warm-gold (#fff0b8, ~0.93 luma <= 1.1) pre-zenith boss weapon parry glint. */
+const GLINT_BOSS_PARRY_HEX = 0xfff0b8;
 /** Deep crimson (#ff4a3d) unparryable gap-closer / slam / bullet-hell telegraph cue. */
 const TELEGRAPH_CRIMSON_HEX = 0xff4a3d;
 const HIT_FLASH_ALBEDO = new THREE.Color(0xe8f2ff);
@@ -375,8 +377,11 @@ export class EnemyLayer implements IRenderLayer {
       ? Math.max(0, Math.min(1, 1 - enemy.stateTimer / Math.max(0.08, enemy.telegraphDuration ?? 0.22)))
       : 0;
 
-    // Slight coiled pull-back pose along -facing during windup, then forward lunge pitch on attack.
+    // Slight coiled pull-back pose along -facing during windup, forward lunge pitch on attack,
+    // and subtle relaxed slouch on non-rigged fallbacks during punish windows.
     const isRonin = enemy.assetId === 'the_ronin';
+    const isBoss = enemy.bossController !== undefined || enemy.group === 'boss';
+    const inPunishWindow = enemy.bossController?.isInPunishWindow === true;
     const hasRig = entry.rig !== undefined;
     const pullBack = telegraph ? coilNorm * (isRonin || hasRig ? 0.08 : 0.16) : 0;
     model.position.set(enemy.x - fwdX * pullBack, groundY, -(enemy.y - fwdY * pullBack));
@@ -388,7 +393,9 @@ export class EnemyLayer implements IRenderLayer {
           ? isRonin
             ? 0.08
             : 0.24
-          : 0;
+          : inPunishWindow
+            ? 0.16
+            : 0;
 
     let baseScale = enemy.scaleOverride ?? 1.0;
     if (enemy.scaleOverride === undefined) {
@@ -442,9 +449,16 @@ export class EnemyLayer implements IRenderLayer {
             mat.emissive.setRGB(1.0, 0.290, 0.239);
             mat.emissiveIntensity = Math.min(1.02, ref.baseIntensity + 0.36 + telegraphPulse * 0.58);
           } else if (glint) {
-            // Silver-amber #ffe6a8 windup cue building right at windup peak (clamped <= 1.05 luma).
-            mat.emissive.setRGB(1.0, 0.902, 0.659);
-            mat.emissiveIntensity = Math.min(1.02, ref.baseIntensity + (0.34 + 0.66 * glintBuild));
+            if (isBoss) {
+              // Crisper #fff0b8 pre-zenith weapon parry cue (clamped safely <= 1.1 luma).
+              mat.emissive.setRGB(1.0, 0.941, 0.722);
+              const glintBoost = ref.isBlade ? 0.52 + 0.56 * glintBuild : 0.34 + 0.66 * glintBuild;
+              mat.emissiveIntensity = Math.min(1.08, ref.baseIntensity + glintBoost);
+            } else {
+              // Silver-amber #ffe6a8 windup cue building right at windup peak (clamped <= 1.05 luma).
+              mat.emissive.setRGB(1.0, 0.902, 0.659);
+              mat.emissiveIntensity = Math.min(1.02, ref.baseIntensity + (0.34 + 0.66 * glintBuild));
+            }
           } else {
             mat.emissive.setRGB(0.95, 0.82, 0.48);
             mat.emissiveIntensity = Math.min(0.65, ref.baseIntensity + telegraphPulse * 0.42);
@@ -480,11 +494,11 @@ export class EnemyLayer implements IRenderLayer {
     const starMat = star.material as THREE.MeshBasicMaterial;
     if (glint) {
       const pop = Math.pow(Math.max(0.05, glintBuild), 0.7);
-      starMat.color.setHex(GLINT_AMBER_HEX);
+      starMat.color.setHex(isBoss ? GLINT_BOSS_PARRY_HEX : GLINT_AMBER_HEX);
       star.visible = true;
-      star.scale.setScalar((0.36 + pop * 0.82) / baseScale);
+      star.scale.setScalar((isBoss ? 0.52 + pop * 1.14 : 0.36 + pop * 0.82) / baseScale);
       star.rotation.z = glintNorm * Math.PI * 0.75;
-      starMat.opacity = 0.45 + 0.55 * pop;
+      starMat.opacity = isBoss ? 0.62 + 0.38 * pop : 0.45 + 0.55 * pop;
     } else if (blinking) {
       starMat.color.setHex(0x5ef2e6);
       star.visible = true;
@@ -506,11 +520,11 @@ export class EnemyLayer implements IRenderLayer {
     const ring = entry.glintRing;
     const ringMat = ring.material as THREE.MeshBasicMaterial;
     if (glint) {
-      ringMat.color.setHex(GLINT_AMBER_HEX);
+      ringMat.color.setHex(isBoss ? GLINT_BOSS_PARRY_HEX : GLINT_AMBER_HEX);
       ring.visible = true;
       ring.position.set(enemy.x, groundY + 0.15, -enemy.y);
-      ring.scale.setScalar(0.55 + glintNorm * 1.15);
-      ringMat.opacity = (0.28 + 0.54 * glintBuild);
+      ring.scale.setScalar(isBoss ? 0.62 + glintNorm * 1.28 : 0.55 + glintNorm * 1.15);
+      ringMat.opacity = isBoss ? 0.36 + 0.56 * glintBuild : 0.28 + 0.54 * glintBuild;
     } else if (blinking) {
       ringMat.color.setHex(0x5ef2e6);
       ring.visible = true;
@@ -787,8 +801,11 @@ export class EnemyLayer implements IRenderLayer {
       return;
     }
 
-    // Phase 2 punish pause: lowered blade, calm breath, inviting a punish.
-    if (enemy.roninPunish !== undefined && enemy.roninPunish > 0) {
+    // Punish pause (BossController punish window or legacy Phase 2 punish): lowered blade, calm breath.
+    if (
+      enemy.bossController?.isInPunishWindow ||
+      (enemy.roninPunish !== undefined && enemy.roninPunish > 0)
+    ) {
       const breathe = Math.sin(t * 2.6) * 0.02;
       rig.hips.position.y = 0.92 + breathe;
       rig.torso.rotation.x = 0.08;

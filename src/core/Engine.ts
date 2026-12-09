@@ -91,11 +91,11 @@ const RADIANT_HEAL = 25;
 const RADIANT_STUN_DURATION = 1.2;
 const RADIANT_BURST_DURATION = 2.5;
 
-// Right-click parry tuning.
+// Right-click parry tuning (widened +45ms total acceptance window across pre/post zenith).
 const PARRY_COOLDOWN = 0.55;
-const PARRY_WINDOW = 0.30;
-/** Extra +30ms reactive grace around boss swing zeniths so parrying on visual arrival feels crisp. */
-const PARRY_ZENITH_GRACE = 0.030;
+const PARRY_WINDOW = 0.330;
+/** Extra +45ms reactive grace around boss swing zeniths so parrying on visual arrival feels crisp. */
+const PARRY_ZENITH_GRACE = 0.045;
 const PARRY_STAMINA_COST = 10;
 const PARRY_SUCCESS_COOLDOWN = 0.15;
 const PARRY_STAMINA_REFUND = 35;
@@ -574,6 +574,8 @@ export class Engine {
       virtue: 0,
       dashUnlocked: false,
       dashReady: true,
+      dashCharges: 2,
+      dashMaxCharges: 2,
       dashCooldownFraction: 0,
       dashCooldownSeconds: 0,
       radiantUnlocked: false,
@@ -1954,7 +1956,7 @@ export class Engine {
     hp.aimZ = aimY;
     hp.radius = PLAYER_RADIUS;
     hp.isDashing = this.stats.isDashing;
-    hp.isParryActive = this.parryActiveTimer > 0;
+    hp.isParryActive = this.isParryActive(true);
     this.hazardPool.update(dt, hp, this.enemies, this.terrain, this.collision);
 
     const prevParryTimer = this.parryActiveTimer;
@@ -2099,6 +2101,8 @@ export class Engine {
     hs.virtue = this.progression.virtue / 100;
     hs.dashUnlocked = this.stats.isBlightDash;
     hs.dashReady = this.stats.dashReady;
+    hs.dashCharges = this.stats.dashCharges;
+    hs.dashMaxCharges = this.stats.maxDashCharges;
     hs.dashCooldownFraction = this.stats.dashCooldownFraction;
     hs.dashCooldownSeconds = this.stats.dashCooldownRemaining;
     hs.radiantUnlocked = this.progression.virtue >= 25;
@@ -2280,6 +2284,9 @@ export class Engine {
     }
     this.dashDirX = dx;
     this.dashDirY = dy;
+    // Clear lingering pushback impulse so dashing immediately repositions after a boss shove.
+    this.pushbackX = 0;
+    this.pushbackY = 0;
     this.levelManager?.triggerWaterSplash(this.playerPos.x, this.playerPos.y, dx, dy);
     return true;
   }

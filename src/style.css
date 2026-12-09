@@ -1480,3 +1480,40 @@ body,
   opacity: 0;
   pointer-events: none;
 }
+
+
+/* --- 2-charge Double Dash pips (strictly dirty-checked in Hud.ts) ---------- */
+
+.hud-ability__footer {
+  position: relative;
+  z-index: 1;
+  margin-top: 5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.hud-ability__footer .hud-ability__state {
+  margin-top: 0;
+}
+
+.hud-dash-pips {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.hud-dash-pip {
+  width: 20px;
+  height: 6px;
+  border: 1px solid #4a4a4a;
+  background: rgba(16, 16, 20, 0.9);
+  box-shadow: inset 1px 1px 0 #000;
+}
+
+.hud-dash-pip.is-filled {
+  border-color: #cfcfcf;
+  background: linear-gradient(180deg, #ffffff 0 50%, #bcbcbc 50% 100%);
+  box-shadow: 1px 1px 0 #000;
+}

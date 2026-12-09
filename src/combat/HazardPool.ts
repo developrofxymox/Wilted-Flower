@@ -4,8 +4,10 @@ import type { CollisionSystem } from '../core/CollisionSystem';
 
 export const MAX_HAZARD_PROJECTILES = 96;
 export const MAX_HAZARD_RINGS = 8;
-export const MAX_HAZARD_ZONES = 12;
+export const MAX_HAZARD_ZONES = 20;
 const ARENA_RING_SLOT = MAX_HAZARD_RINGS - 1;
+/** Halved radial expansion speed (0.5x) so shockwave rings roll smoothly while keeping distance-scaling AOE. */
+const SHOCKWAVE_RING_SPEED_MULT = 0.5;
 
 export type FanParryMode = 'none' | 'center' | 'center_flanks' | 'two_cyan';
 export type HazardProjectileStyle = 'orb' | 'ghostfire';
@@ -747,7 +749,8 @@ export class HazardPool {
     slot.radius = 0.6;
     slot.maxRadius = Math.max(1.5, Number.isFinite(maxRadius) ? maxRadius : 11.0);
     slot.safeRadius = 0;
-    slot.expandSpeed = Math.max(1.0, Number.isFinite(expandSpeed) ? expandSpeed : 9.0);
+    const rawSpeed = Number.isFinite(expandSpeed) ? expandSpeed : 9.0;
+    slot.expandSpeed = Math.max(0.8, rawSpeed * SHOCKWAVE_RING_SPEED_MULT);
     slot.thickness = Math.max(0.25, Number.isFinite(thickness) ? thickness : 0.65);
     slot.damage = Number.isFinite(damage) ? damage : 0;
     slot.pushbackImpulse = Number.isFinite(pushbackImpulse) ? pushbackImpulse : 0;
@@ -862,6 +865,27 @@ export class HazardPool {
     slot.r = this.colorScratch.r;
     slot.g = this.colorScratch.g;
     slot.b = this.colorScratch.b;
+  }
+
+  /**
+   * Spawn a crisp multi-point beam strike: locks onto a world center & heading angle,
+   * pulses a bordered danger-lane telegraph for `1.45s-1.75s`, then snaps into a fast
+   * `0.22s` beam detonation (`hasHitPlayer` guarded, zero heap allocations).
+   */
+  public spawnBeamStrike(
+    x: number,
+    z: number,
+    rotY: number,
+    width = 1.7,
+    length = 18.0,
+    telegraphTime = 1.58,
+    activeTime = 0.22,
+    damage = 20,
+    colorHex = 0xffd45c,
+  ): void {
+    const clampedTele = Math.max(1.45, Math.min(1.75, Number.isFinite(telegraphTime) ? telegraphTime : 1.58));
+    const clampedActive = Math.max(0.16, Math.min(0.32, Number.isFinite(activeTime) ? activeTime : 0.22));
+    this.spawnGroundLine(x, z, rotY, width, length, clampedTele, clampedActive, damage, colorHex);
   }
 
   private acquireZoneSlot(): GroundZoneSlot {
@@ -1331,11 +1355,11 @@ export class HazardPool {
           const hitR = z.radius + player.radius * 0.65;
           inside = dx * dx + dz * dz <= hitR * hitR;
         } else {
-          // Rotate player delta into line-strip local space (rotY matches Three.js Y rotation).
+          // Rotate player delta into Three.js line-strip local space (gameplay Z = -Three Z).
           const c = Math.cos(z.rotY);
           const s = Math.sin(z.rotY);
-          const lx = dx * c - dz * s;
-          const lz = dx * s + dz * c;
+          const lx = dx * c + dz * s;
+          const lz = dx * s - dz * c;
           inside =
             Math.abs(lx) <= z.width * 0.5 + player.radius * 0.5 &&
             Math.abs(lz) <= z.length * 0.5 + player.radius * 0.5;
@@ -1466,10 +1490,11 @@ export class HazardPool {
 
         if (isTelegraph) {
           const prog = Math.max(0, Math.min(1, z.elapsed / z.telegraphTime));
-          const pulse = 0.72 + 0.28 * Math.sin(this.pulseClock * (16 + prog * 18) + i);
-          const cr = (COL_TELE_AMBER_R + (COL_TELE_CRIMS_R - COL_TELE_AMBER_R) * prog) * pulse;
-          const cg = (COL_TELE_AMBER_G + (COL_TELE_CRIMS_G - COL_TELE_AMBER_G) * prog) * pulse;
-          const cb = (COL_TELE_AMBER_B + (COL_TELE_CRIMS_B - COL_TELE_AMBER_B) * prog) * pulse;
+          const finalSnap = prog > 0.82 ? (prog - 0.82) / 0.18 : 0;
+          const pulse = 0.72 + 0.28 * Math.sin(this.pulseClock * (16 + prog * 22) + i);
+          const cr = Math.min(1.0, (COL_TELE_AMBER_R + (COL_TELE_CRIMS_R - COL_TELE_AMBER_R) * prog) * pulse + finalSnap * 0.18);
+          const cg = Math.min(1.0, (COL_TELE_AMBER_G + (COL_TELE_CRIMS_G - COL_TELE_AMBER_G) * prog) * pulse + finalSnap * 0.14);
+          const cb = Math.min(1.0, (COL_TELE_AMBER_B + (COL_TELE_CRIMS_B - COL_TELE_AMBER_B) * prog) * pulse + finalSnap * 0.12);
 
           // 1. Bordered corridor outline showing exact beam width & length.
           pos.set(z.x, groundY + 0.10, -z.z);
@@ -1481,13 +1506,13 @@ export class HazardPool {
 
           // 2. Thin glowing center charge line thickening subtly toward detonation.
           pos.set(z.x, groundY + 0.12, -z.z);
-          scl.set(z.width * (0.07 + 0.15 * prog), 1, z.length * (0.35 + 0.65 * prog));
+          scl.set(z.width * (0.07 + 0.18 * prog + 0.10 * finalSnap), 1, z.length * (0.35 + 0.65 * prog));
           mat.compose(pos, quat, scl);
           this.safeSetMatrixAt(this.beamCoreMesh, i, mat);
           col.setRGB(
-            Math.min(1.0, cr * 0.9 + 0.18),
-            Math.min(1.0, cg * 0.9 + 0.14),
-            Math.min(1.0, cb * 0.9 + 0.1),
+            Math.min(1.0, cr * 0.9 + 0.18 + finalSnap * 0.12),
+            Math.min(1.0, cg * 0.9 + 0.14 + finalSnap * 0.12),
+            Math.min(1.0, cb * 0.9 + 0.10 + finalSnap * 0.10),
           );
           this.safeSetColorAt(this.beamCoreMesh, i, col);
         } else if (isLive) {
@@ -1508,13 +1533,13 @@ export class HazardPool {
 
           // Center beam snaps bright across the corridor interior on detonation.
           pos.set(z.x, groundY + 0.13, -z.z);
-          scl.set(z.width * (0.82 - 0.12 * (1 - flash)), 1, z.length);
+          scl.set(z.width * (0.92 - 0.16 * (1 - flash)), 1, z.length);
           mat.compose(pos, quat, scl);
           this.safeSetMatrixAt(this.beamCoreMesh, i, mat);
           col.setRGB(
-            Math.min(1.0, z.r + 0.25 + flash * 0.4),
-            Math.min(1.0, z.g + 0.22 + flash * 0.4),
-            Math.min(1.0, z.b + 0.18 + flash * 0.4),
+            Math.min(1.0, z.r + 0.28 + flash * 0.42),
+            Math.min(1.0, z.g + 0.25 + flash * 0.42),
+            Math.min(1.0, z.b + 0.20 + flash * 0.42),
           );
           this.safeSetColorAt(this.beamCoreMesh, i, col);
         } else {

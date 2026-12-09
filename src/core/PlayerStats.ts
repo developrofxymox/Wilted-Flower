@@ -3,10 +3,10 @@ const INVULN_DURATION = 0.6;
 /** Visual hit-recoil stagger duration fed to the articulated character rig. */
 const STAGGER_VISUAL_DURATION = 0.28;
 
-// Dash tuning.
+// Dash tuning (2-charge chainable Double Dash, zero cooldown between Dash 1 & Dash 2).
 const DASH_DURATION = 0.16;
-const DASH_COOLDOWN = 0.65;
-const BLIGHT_DASH_COOLDOWN = 0.5;
+const MAX_DASH_CHARGES = 2;
+const DASH_RECHARGE_TIME = 0.78;
 const DASH_STAMINA_COST = 20;
 const DASH_SPEED = 24;
 const BLIGHT_DASH_SPEED_MULTIPLIER = 1.35;
@@ -43,6 +43,10 @@ export class PlayerStats {
   /** Apply persistent run boon multiplier to dash speed & stamina/dash recovery (L4 Sunken Vault). */
   setDashRecoveryMultiplier(mult: number): void {
     this.dashRecoveryMult = Math.max(1.0, mult);
+    const maxRecharge = this.dashRechargeDuration;
+    if (this.dashRechargeTimer > maxRecharge) {
+      this.dashRechargeTimer = maxRecharge;
+    }
   }
 
   // Playtest tuning overrides (persisted by the Engine). These sit *beneath*
@@ -62,8 +66,11 @@ export class PlayerStats {
   private invulnTimer = 0;
   private staggerTimer = 0;
   private dashTimer = 0;
-  private dashCooldown = 0;
   private dashActive = false;
+  /** 2-charge chainable Double Dash state. */
+  public readonly maxDashCharges = MAX_DASH_CHARGES;
+  public dashCharges = MAX_DASH_CHARGES;
+  public dashRechargeTimer = 0;
 
   get maxHealth(): number {
     return this.baseMaxHealth + this.bonusMaxHp;
@@ -159,19 +166,24 @@ export class PlayerStats {
     return base * this.dashRecoveryMult;
   }
 
-  /** 0..1 of the remaining dash cooldown (0 when ready). */
+  /** Duration in seconds to recharge 1 dash charge (0.78s base, scaled faster by L4 Stamina boon). */
+  get dashRechargeDuration(): number {
+    return DASH_RECHARGE_TIME / this.dashRecoveryMult;
+  }
+
+  /** 0..1 of the remaining recharge progress for the currently regenerating dash charge (0 when full). */
   get dashCooldownFraction(): number {
-    const max = (this.isBlightDash ? BLIGHT_DASH_COOLDOWN : DASH_COOLDOWN) / this.dashRecoveryMult;
-    return this.dashCooldown > 0 ? this.dashCooldown / max : 0;
+    if (this.dashCharges >= this.maxDashCharges || this.dashRechargeTimer <= 0) return 0;
+    return Math.max(0, Math.min(1, this.dashRechargeTimer / this.dashRechargeDuration));
   }
 
   get dashCooldownRemaining(): number {
-    return this.dashCooldown;
+    return this.dashCharges < this.maxDashCharges ? this.dashRechargeTimer : 0;
   }
 
-  /** True when a dash can be started right now (cooldown + stamina gate). */
+  /** True when at least 1 dash charge is ready right now (zero delay between chained Dash 1 & Dash 2). */
   get dashReady(): boolean {
-    return this.dashCooldown <= 0 && !this.dashActive && this.stamina >= DASH_STAMINA_COST;
+    return this.dashCharges > 0 && !this.dashActive && this.stamina >= DASH_STAMINA_COST;
   }
 
   /**
@@ -211,29 +223,46 @@ export class PlayerStats {
     this.stamina = Math.min(this.maxStamina, this.stamina + amount);
   }
 
-  /** Start a dash if cooldown + stamina allow; returns true when it began. */
+  /** Start a dash if at least 1 charge + stamina allow; chains Dash 2 with zero delay once Dash 1 finishes. */
   tryStartDash(): boolean {
-    if (this.dashCooldown > 0 || this.dashActive) return false;
+    if (this.dashActive || this.dashCharges <= 0) return false;
     if (this.stamina < DASH_STAMINA_COST) return false;
     this.stamina -= DASH_STAMINA_COST;
+    this.dashCharges -= 1;
     this.dashActive = true;
     this.dashTimer = DASH_DURATION;
-    this.dashCooldown = (this.isBlightDash ? BLIGHT_DASH_COOLDOWN : DASH_COOLDOWN) / this.dashRecoveryMult;
+    if (this.dashRechargeTimer <= 0) {
+      this.dashRechargeTimer = this.dashRechargeDuration;
+    }
     return true;
   }
 
-  /** Advance dash timers (called each gameplay frame). */
+  /** Advance active dash impulse & per-charge recharge timers (called each gameplay frame). */
   updateDash(dt: number): void {
     if (this.dashTimer > 0) {
       this.dashTimer = Math.max(0, this.dashTimer - dt);
       if (this.dashTimer <= 0) this.dashActive = false;
     }
-    if (this.dashCooldown > 0) {
-      this.dashCooldown = Math.max(0, this.dashCooldown - dt);
+    if (this.dashCharges < this.maxDashCharges) {
+      const rechargeDur = this.dashRechargeDuration;
+      if (this.dashRechargeTimer <= 0) {
+        this.dashRechargeTimer = rechargeDur;
+      }
+      this.dashRechargeTimer -= dt;
+      while (this.dashRechargeTimer <= 0 && this.dashCharges < this.maxDashCharges) {
+        this.dashCharges += 1;
+        if (this.dashCharges < this.maxDashCharges) {
+          this.dashRechargeTimer += rechargeDur;
+        } else {
+          this.dashRechargeTimer = 0;
+        }
+      }
+    } else {
+      this.dashRechargeTimer = 0;
     }
   }
 
-  /** Restore full health/stamina and clear transient timers (respawn / level load). */
+  /** Restore full health/stamina, full 2 dash charges, and clear transient timers (respawn / level load). */
   reset(): void {
     this.health = this.maxHealth;
     this.stamina = this.maxStamina;
@@ -241,8 +270,9 @@ export class PlayerStats {
     this.invulnTimer = 0;
     this.staggerTimer = 0;
     this.dashTimer = 0;
-    this.dashCooldown = 0;
     this.dashActive = false;
+    this.dashCharges = this.maxDashCharges;
+    this.dashRechargeTimer = 0;
   }
 
   /**

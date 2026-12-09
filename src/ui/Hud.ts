@@ -10,6 +10,9 @@ export interface HudState {
   /** Blight Dash unlock (label/colour switch). */
   dashUnlocked: boolean;
   dashReady: boolean;
+  /** Discrete dash charges remaining (0..dashMaxCharges). */
+  dashCharges: number;
+  dashMaxCharges: number;
   /** 0..1 */
   dashCooldownFraction: number;
   dashCooldownSeconds: number;
@@ -116,6 +119,8 @@ export class Hud {
   private readonly dashSweep: HTMLDivElement;
   private readonly dashName: HTMLSpanElement;
   private readonly dashState: HTMLSpanElement;
+  private readonly dashPip0: HTMLSpanElement;
+  private readonly dashPip1: HTMLSpanElement;
 
   private readonly burstBadge: HTMLDivElement;
   private readonly burstSweep: HTMLDivElement;
@@ -156,8 +161,10 @@ export class Hud {
   private lastStaminaLow = false;
   private lastDashUnlocked: boolean | null = null;
   private lastBurstUnlocked: boolean | null = null;
+  private lastDashCharges = -1;
   private lastDashSweep = -1;
   private lastDashState = '';
+  private lastDashReady: boolean | null = null;
   private lastBurstSweep = -1;
   private lastBurstState = '';
   private lastParrySweep = -1;
@@ -256,7 +263,13 @@ export class Hud {
                 <span class="hud-ability__key">[SPC]</span>
                 <span class="hud-ability__name hud-ability__name--dash">Dash</span>
               </div>
-              <div class="hud-ability__state hud-ability__state--dash">RDY</div>
+              <div class="hud-ability__footer">
+                <div class="hud-dash-pips" aria-hidden="true">
+                  <span class="hud-dash-pip hud-dash-pip--0 is-filled"></span>
+                  <span class="hud-dash-pip hud-dash-pip--1 is-filled"></span>
+                </div>
+                <div class="hud-ability__state hud-ability__state--dash">2/2</div>
+              </div>
             </div>
             <div class="hud-ability hud-ability--burst">
               <div class="hud-ability__sweep"></div>
@@ -331,6 +344,8 @@ export class Hud {
     this.dashSweep = this.dashBadge.querySelector('.hud-ability__sweep') as HTMLDivElement;
     this.dashName = this.dashBadge.querySelector('.hud-ability__name--dash') as HTMLSpanElement;
     this.dashState = this.dashBadge.querySelector('.hud-ability__state--dash') as HTMLSpanElement;
+    this.dashPip0 = this.dashBadge.querySelector('.hud-dash-pip--0') as HTMLSpanElement;
+    this.dashPip1 = this.dashBadge.querySelector('.hud-dash-pip--1') as HTMLSpanElement;
 
     this.burstBadge = this.element.querySelector('.hud-ability--burst') as HTMLDivElement;
     this.burstSweep = this.burstBadge.querySelector('.hud-ability__sweep') as HTMLDivElement;
@@ -430,14 +445,23 @@ export class Hud {
       this.staminaFill.classList.toggle('is-low', sLow);
     }
 
-    // Dash plate: name switches to Blight Dash once unlocked.
+    // Dash plate: 2 discrete charge pips + recharge sweep (strictly dirty-checked).
     if (state.dashUnlocked !== this.lastDashUnlocked) {
       this.lastDashUnlocked = state.dashUnlocked;
       this.dashName.textContent = state.dashUnlocked ? 'Blight Dash' : 'Dash';
       this.dashBadge.classList.toggle('is-unlocked', state.dashUnlocked);
     }
+    const charges = Math.max(0, Math.min(state.dashMaxCharges, state.dashCharges | 0));
+    if (charges !== this.lastDashCharges) {
+      this.lastDashCharges = charges;
+      this.dashPip0.classList.toggle('is-filled', charges >= 1);
+      this.dashPip1.classList.toggle('is-filled', charges >= 2);
+    }
     const dashSweepPct = Math.round(Math.max(0, Math.min(1, state.dashCooldownFraction)) * 100);
-    const dashLabel = state.dashReady ? 'RDY' : `${state.dashCooldownSeconds.toFixed(1)}s`;
+    const dashLabel =
+      charges > 0
+        ? `${charges}/${state.dashMaxCharges}`
+        : `${state.dashCooldownSeconds.toFixed(1)}s`;
     if (dashSweepPct !== this.lastDashSweep) {
       this.lastDashSweep = dashSweepPct;
       this.dashSweep.style.width = `${dashSweepPct}%`;
@@ -445,6 +469,9 @@ export class Hud {
     if (dashLabel !== this.lastDashState) {
       this.lastDashState = dashLabel;
       this.dashState.textContent = dashLabel;
+    }
+    if (state.dashReady !== this.lastDashReady) {
+      this.lastDashReady = state.dashReady;
       this.dashBadge.classList.toggle('is-on-cooldown', !state.dashReady);
       this.dashState.classList.toggle('is-ready', state.dashReady);
     }

@@ -11,7 +11,8 @@ export type RigAnimationState =
   | 'spiral_cast'
   | 'phase_shift'
   | 'parry'
-  | 'stagger';
+  | 'stagger'
+  | 'punish_recover';
 export type RigHeadStyle = 'hood_visor' | 'helm' | 'kasa' | 'hood' | 'crown';
 export type RigWeaponStyle =
   | 'none'
@@ -628,7 +629,8 @@ export class ArticulatedRig {
       state !== 'stagger' &&
       state !== 'phase_shift' &&
       state !== 'slam' &&
-      state !== 'spiral_cast';
+      state !== 'spiral_cast' &&
+      state !== 'punish_recover';
     const targetRunBlend = moving ? clamp(speedRatio, 0, 1) : 0;
     this.runBlend += (targetRunBlend - this.runBlend) * dampMed;
 
@@ -756,6 +758,20 @@ export class ArticulatedRig {
       rHipX = -0.18 * recoil;
       lKneeX = 0.32 * recoil;
       rKneeX = 0.28 * recoil;
+    } else if (state === 'punish_recover') {
+      // Relaxed wide-rooted recovery stance during a post-attack punish window.
+      const hold =
+        progress < 0.80
+          ? smoothstep(0, 0.16, progress)
+          : 1 - smoothstep(0.80, 1.0, progress);
+      const heave = Math.sin(this.elapsed * 3.4) * 0.018 * hold;
+      pelvisYOffset = -0.10 * hold + heave;
+      lHipX = -0.14 * hold;
+      rHipX = 0.14 * hold;
+      lKneeX = 0.14 + 0.22 * hold;
+      rKneeX = 0.14 + 0.22 * hold;
+      lFootX = -lKneeX * 0.35;
+      rFootX = -rKneeX * 0.35;
     }
 
     j.pelvis.position.y = this.pelvisBaseY + pelvisYOffset;
@@ -1058,6 +1074,33 @@ export class ArticulatedRig {
       rsZ = -0.88 * recoil;
       reX = -0.18;
       cloakExtraPitch = -0.12 * recoil;
+    } else if (state === 'punish_recover') {
+      // Visibly relaxed Souls-style punish pose: forward slouch + lowered weapon arm.
+      poseDamp = 1 - Math.exp(-10 * dt);
+      const hold =
+        progress < 0.80
+          ? smoothstep(0, 0.16, progress)
+          : 1 - smoothstep(0.80, 1.0, progress);
+      const heave = Math.sin(this.elapsed * 3.4) * 0.032 * hold;
+      tPitch = baseHunch + 0.32 * hold + heave;
+      tYaw = -pelvisYaw * 0.5;
+      tRoll = 0.04 * hold;
+      hPitch = 0.20 * hold;
+      hYaw = 0;
+
+      rsX = lerp(-0.18, 0.30, hold);
+      rsY = lerp(-0.14, 0.18, hold);
+      rsZ = lerp(-0.18, -0.28, hold);
+      reX = lerp(-0.36, -0.12, hold);
+      rhX = lerp(0.16, 0.56, hold);
+      rhY = lerp(-0.22, -0.05, hold);
+      rhZ = lerp(0.18, 0.26, hold);
+
+      lsX = lerp(0.08, 0.26, hold);
+      lsY = 0;
+      lsZ = lerp(0.14, 0.22, hold);
+      leX = lerp(-0.24, -0.14, hold);
+      cloakExtraPitch = -0.08 * hold;
     }
 
     // Smooth scalar damping into joints.

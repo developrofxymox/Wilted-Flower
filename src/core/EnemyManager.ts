@@ -765,7 +765,8 @@ export class EnemyManager implements HazardEnemyBridge {
               this.bossCtxScratch.playerX = px;
               this.bossCtxScratch.playerZ = py;
               this.bossCtxScratch.foundRoninShrine = this.engine.hasFoundRoninShrine();
-              enemy.bossController.onMeleeAttackParried(34, enemy, px, py, this.bossCtxScratch);
+              const parryPosture = enemy.bossController.meleeParryPostureDamage;
+              enemy.bossController.onMeleeAttackParried(parryPosture, enemy, px, py, this.bossCtxScratch);
             } else {
               enemy.comboStep = 0;
               this.staggerEnemy(
@@ -1724,11 +1725,12 @@ export class EnemyManager implements HazardEnemyBridge {
         enemy.bossController.interruptStandoffToCombat(enemy, this.bossCtxScratch);
       }
 
-      // Anti-spam: a 2nd+ consecutive hit on the Ronin is parried and punished (unless staggered!).
+      // Anti-spam: a 2nd+ consecutive hit on the Ronin is parried and punished (unless staggered or in a punish window!).
       if (
         enemy.assetId === 'the_ronin' &&
         enemy.staggerTimer <= 0 &&
-        !(enemy.bossController?.isStaggered)
+        !(enemy.bossController?.isStaggered) &&
+        !(enemy.bossController?.isInPunishWindow)
       ) {
         enemy.roninHits = (enemy.roninHits ?? 0) + 1;
         enemy.roninHitsTimer = RONIN_HITS_DECAY;
