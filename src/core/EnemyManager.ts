@@ -150,6 +150,41 @@ export interface ParrySpark {
   len: number;
 }
 
+/** Pre-allocated Blind Gardener Blight Clone slot (max 3 active, zero runtime allocations). */
+export interface BlightClone {
+  active: boolean;
+  index: number;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  aimX: number;
+  aimY: number;
+  state: 'telegraph' | 'attack' | 'recover';
+  stateTimer: number;
+  telegraphDuration: number;
+  attackDuration: number;
+  attackHitRadius: number;
+  damage: number;
+  hasHitPlayer: boolean;
+  lastHitSwingId: number;
+  lifeTimer: number;
+  shimmerPhase: number;
+}
+
+/** Pre-allocated Spire Vanguard Phase 2 destructible Sun-Banner state (zero allocations). */
+export interface SunBannerState {
+  active: boolean;
+  x: number;
+  y: number;
+  hp: number;
+  maxHp: number;
+  hitFlashTimer: number;
+  lastHitSwingId: number;
+  beamCount: number;
+  pulseAge: number;
+}
+
 const PLAYER_KNOCKBACK = 3.2;
 const ENEMY_KNOCKBACK = 11.5;
 const ENEMY_KNOCKBACK_HEAVY = 16.5;
@@ -176,6 +211,11 @@ export const CLASH_SPARK_DURATION = 0.22;
 export const MAX_CLASH_RINGS = 8;
 export const MAX_PARRY_SPARKS = 48;
 export const MAX_SHOCKWAVES = 8;
+export const MAX_BLIGHT_CLONES = 3;
+const BLIGHT_POOL_RADIUS = 2.8;
+const BLIGHT_POOL_DURATION = 4.0;
+const SUN_BANNER_MAX_HITS = 4;
+const SUN_BANNER_HIT_RADIUS = 1.15;
 const PARRY_BURST_COUNT = 14;
 const PROJECTILE_SPEED = 6.5;
 const PROJECTILE_LIFE = 3.5;
@@ -220,10 +260,22 @@ export class EnemyManager implements HazardEnemyBridge {
   private enemies: Enemy[] = [];
   private projectiles: EnemyProjectile[] = [];
   private friendly: FriendlyProjectile[] = [];
-  /** Pre-allocated fixed-size pools (zero allocations on parry/clash/shockwave). */
+  /** Pre-allocated fixed-size pools (zero allocations on parry/clash/shockwave/clones/banner). */
   private readonly clashes: ClashSpark[] = [];
   private readonly parrySparks: ParrySpark[] = [];
   private readonly shockwaves: Shockwave[] = [];
+  private readonly blightClones: BlightClone[] = [];
+  private readonly sunBanner: SunBannerState = {
+    active: false,
+    x: 0,
+    y: 0,
+    hp: 0,
+    maxHp: SUN_BANNER_MAX_HITS,
+    hitFlashTimer: 0,
+    lastHitSwingId: -1,
+    beamCount: 2,
+    pulseAge: 0,
+  };
   private readonly bladeTipScratch = new THREE.Vector3();
   private readonly bossCtxScratch: BossCombatContext;
   private spawns: Array<{
@@ -275,6 +327,28 @@ export class EnemyManager implements HazardEnemyBridge {
     for (let i = 0; i < MAX_SHOCKWAVES; i++) {
       this.shockwaves.push({ active: false, x: 0, y: 0, age: 0, life: SHOCKWAVE_LIFE, r: 1, g: 1, b: 1 });
     }
+    for (let i = 0; i < MAX_BLIGHT_CLONES; i++) {
+      this.blightClones.push({
+        active: false,
+        index: i,
+        x: 0,
+        y: 0,
+        vx: 0,
+        vy: 0,
+        aimX: 0,
+        aimY: 1,
+        state: 'telegraph',
+        stateTimer: 0,
+        telegraphDuration: 0.6,
+        attackDuration: 0.22,
+        attackHitRadius: 2.0,
+        damage: 16,
+        hasHitPlayer: false,
+        lastHitSwingId: -1,
+        lifeTimer: 0,
+        shimmerPhase: i * 2.1,
+      });
+    }
     this.bossCtxScratch = {
       playerX: 0,
       playerZ: 0,
@@ -316,6 +390,28 @@ export class EnemyManager implements HazardEnemyBridge {
         this.engine.triggerHitstop(0.095);
         this.engine.triggerShake(0.24, 0.22);
         this.engine.playClang();
+      },
+      onCloneVanishPuff: (bx, bz) => {
+        this.spawnShockwave(bx, bz, 0.56, 0.72, 0.62);
+      },
+      onSpawnBlightClones: (boss, cloneCount, px, pz, arenaX, arenaZ, arenaRadius, phaseIndex, baseAngle) => {
+        this.spawnBlightCloneRing(boss, cloneCount, px, pz, arenaX, arenaZ, arenaRadius, phaseIndex, baseAngle);
+      },
+      onShatterBlightClones: (spawnPools) => {
+        this.shatterAllBlightClones(spawnPools);
+      },
+      onPlantSunBanner: (bx, bz, beamCount, arenaRadius) => {
+        this.plantSunBanner(bx, bz, beamCount, arenaRadius);
+      },
+      onUpdateSunBannerBeams: (beamCount, arenaRadius) => {
+        this.updateSunBannerBeams(beamCount, arenaRadius);
+      },
+      onShatterSunBanner: (dealBossPosture) => {
+        this.shatterSunBanner(dealBossPosture);
+      },
+      isSunBannerActive: () => this.sunBanner.active,
+      onSkyJoustPass: (bx, bz) => {
+        this.spawnShockwave(bx, bz, 1.0, 0.85, 0.42);
       },
     };
   }
@@ -406,6 +502,34 @@ export class EnemyManager implements HazardEnemyBridge {
     return this.shockwaves;
   }
 
+  /** Pre-allocated Blind Gardener Blight Clone pool (max 3 active, zero allocations). */
+  getBlightClones(): readonly BlightClone[] {
+    return this.blightClones;
+  }
+
+  /** Pre-allocated Spire Vanguard Phase 2 destructible Sun-Banner state. */
+  getSunBanner(): Readonly<SunBannerState> {
+    return this.sunBanner;
+  }
+
+  public hasActiveBlightClones(): boolean {
+    for (let i = 0; i < MAX_BLIGHT_CLONES; i++) {
+      if (this.blightClones[i].active) return true;
+    }
+    return false;
+  }
+
+  /** Immediately clear any active Boss 2 Blight Clones and Boss 4 Sun-Banner / rotating beams. */
+  public clearBossSummons(): void {
+    for (let i = 0; i < MAX_BLIGHT_CLONES; i++) {
+      this.blightClones[i].active = false;
+    }
+    this.sunBanner.active = false;
+    this.sunBanner.hp = 0;
+    this.sunBanner.hitFlashTimer = 0;
+    this.engine.hazardPool.clearRotatingBeams();
+  }
+
   /** The living Castle Warden / Ronin boss, or undefined when dead / absent. */
   getBoss(): Enemy | undefined {
     for (let i = 0; i < this.enemies.length; i++) {
@@ -484,6 +608,7 @@ export class EnemyManager implements HazardEnemyBridge {
     for (let i = 0; i < this.clashes.length; i++) this.clashes[i].active = false;
     for (let i = 0; i < this.parrySparks.length; i++) this.parrySparks[i].active = false;
     for (let i = 0; i < this.shockwaves.length; i++) this.shockwaves[i].active = false;
+    this.clearBossSummons();
     this.roninPhase2Pending = false;
   }
 
@@ -530,6 +655,8 @@ export class EnemyManager implements HazardEnemyBridge {
     const py = this.engine.playerPos.y;
 
     this.updateEnemies(dt, px, py);
+    this.updateBlightClones(dt, px, py);
+    this.updateSunBanner(dt);
     this.resolveSwordHits(px, py);
     this.updateProjectiles(dt, px, py);
     this.updateFriendlyProjectiles(dt);
@@ -731,22 +858,25 @@ export class EnemyManager implements HazardEnemyBridge {
       }
 
       // Move and settle against trees / buildings / boulders directly in-place (zero allocation).
-      enemy.x += (enemy.vx + enemy.kbx) * dt;
-      enemy.y += (enemy.vy + enemy.kby) * dt;
-      this.engine.collision.resolve(enemy, archetype.radius);
+      // Skip velocity integration & ground wall collision while Sky-Joust / Sun-Clock leap controls position directly.
+      if (!enemy.bossController?.controlsPositionDirectly) {
+        enemy.x += (enemy.vx + enemy.kbx) * dt;
+        enemy.y += (enemy.vy + enemy.kby) * dt;
+        this.engine.collision.resolve(enemy, archetype.radius);
 
-      // Friction so lunge / chase velocities ease out instead of sliding forever.
-      const friction = Math.exp(-5 * dt);
-      enemy.vx *= friction;
-      enemy.vy *= friction;
+        // Friction so lunge / chase velocities ease out instead of sliding forever.
+        const friction = Math.exp(-5 * dt);
+        enemy.vx *= friction;
+        enemy.vy *= friction;
 
-      // High-friction exponential knockback decay: crisp directional shove, clean stop.
-      const kbDecay = Math.exp(-KNOCKBACK_FRICTION * dt);
-      enemy.kbx *= kbDecay;
-      enemy.kby *= kbDecay;
-      if (Math.abs(enemy.kbx) < 0.01 && Math.abs(enemy.kby) < 0.01) {
-        enemy.kbx = 0;
-        enemy.kby = 0;
+        // High-friction exponential knockback decay: crisp directional shove, clean stop.
+        const kbDecay = Math.exp(-KNOCKBACK_FRICTION * dt);
+        enemy.kbx *= kbDecay;
+        enemy.kby *= kbDecay;
+        if (Math.abs(enemy.kbx) < 0.01 && Math.abs(enemy.kby) < 0.01) {
+          enemy.kbx = 0;
+          enemy.kby = 0;
+        }
       }
 
       // Melee contact: only an active lunge bites (boss melee fires strictly at swing zenith 0.35..0.65).
@@ -780,8 +910,23 @@ export class EnemyManager implements HazardEnemyBridge {
               this.bossCtxScratch.playerX = px;
               this.bossCtxScratch.playerZ = py;
               this.bossCtxScratch.foundRoninShrine = this.engine.hasFoundRoninShrine();
+              const hadClones =
+                enemy.bossController.def.id === 'blind_gardener' && this.hasActiveBlightClones();
               const parryPosture = enemy.bossController.meleeParryPostureDamage;
-              enemy.bossController.onMeleeAttackParried(parryPosture, enemy, px, py, this.bossCtxScratch);
+              const broke = enemy.bossController.onMeleeAttackParried(
+                parryPosture,
+                enemy,
+                px,
+                py,
+                this.bossCtxScratch,
+              );
+              if (hadClones) {
+                // High-reward Boss 2 counterplay: parrying the real Gardener shatters ALL clones (no pools) + opens punish window!
+                this.shatterAllBlightClones(false);
+                if (!broke) {
+                  enemy.bossController.openPunishWindow(enemy, 1.15);
+                }
+              }
             } else {
               enemy.comboStep = 0;
               this.staggerEnemy(
@@ -796,11 +941,286 @@ export class EnemyManager implements HazardEnemyBridge {
               );
             }
           } else if (!enemy.bossController || enemy.bossController.isMeleeZenithDamageWindow) {
-            enemy.bossController?.consumeActiveMeleeHit();
-            this.hitPlayer(enemy, archetype);
+            const shove = enemy.bossController?.activeMoveShoveImpulse ?? 0;
+            const moveDmg = enemy.bossController?.currentMove?.damage;
+            if (shove > 0 && (moveDmg ?? 0) <= 0) {
+              // Non-damaging close-range shove (e.g. Ronin Pommel Shove -> Riposte).
+              enemy.bossController?.consumeActiveMeleeHit();
+              if (!this.engine.stats.isDashing) {
+                const sdx = px - enemy.x;
+                const sdy = py - enemy.y;
+                const sd = Math.hypot(sdx, sdy);
+                const snx = sd > 0.0001 ? sdx / sd : 0;
+                const sny = sd > 0.0001 ? sdy / sd : 1;
+                this.engine.applyPlayerPushback(snx * shove, sny * shove);
+                this.engine.triggerShake(0.14, 0.14);
+                this.spawnClashSpark(px, py, enemy.x, enemy.y);
+              }
+            } else {
+              enemy.bossController?.consumeActiveMeleeHit();
+              this.hitPlayer(enemy, archetype);
+            }
           }
         }
       }
+    }
+  }
+
+  // --- Boss 2 (Blind Gardener) Pre-Allocated Blight Clone Pool (Zero Allocations) ---
+
+  private spawnBlightCloneRing(
+    boss: Enemy,
+    cloneCount: number,
+    px: number,
+    pz: number,
+    arenaX: number,
+    arenaZ: number,
+    arenaRadius: number,
+    phaseIndex: number,
+    baseAngle: number,
+  ): void {
+    const clampedClones = Math.max(1, Math.min(MAX_BLIGHT_CLONES, cloneCount | 0));
+    const totalSlots = clampedClones + 1;
+    const realSlot = Math.floor(this.nextSparkRand() * totalSlots) % totalSlots;
+    const safeArenaR = Math.max(5.5, arenaRadius - 1.6);
+    const step = (Math.PI * 2) / totalSlots;
+    let cloneCursor = 0;
+
+    for (let i = 0; i < MAX_BLIGHT_CLONES; i++) {
+      this.blightClones[i].active = false;
+    }
+
+    for (let s = 0; s < totalSlots; s++) {
+      const ang = baseAngle + s * step + (this.nextSparkRand() - 0.5) * 0.24;
+      const ringDist = 7.4 + this.nextSparkRand() * 1.4; // 7.4 - 8.8 units around the player
+      let tx = px + Math.cos(ang) * ringDist;
+      let tz = pz + Math.sin(ang) * ringDist;
+
+      // Clamp cleanly inside boss arena bounds.
+      const ox = tx - arenaX;
+      const oz = tz - arenaZ;
+      const od = Math.hypot(ox, oz);
+      if (od > safeArenaR && od > 0.0001) {
+        const scale = safeArenaR / od;
+        tx = arenaX + ox * scale;
+        tz = arenaZ + oz * scale;
+      }
+
+      if (s === realSlot) {
+        boss.x = tx;
+        boss.y = tz;
+        boss.vx = 0;
+        boss.vy = 0;
+        boss.kbx = 0;
+        boss.kby = 0;
+        this.engine.collision.resolve(boss, 0.92);
+        this.spawnShockwave(boss.x, boss.y, 0.36, 0.95, 0.62);
+      } else if (cloneCursor < MAX_BLIGHT_CLONES) {
+        const clone = this.blightClones[cloneCursor];
+        cloneCursor += 1;
+        clone.active = true;
+        clone.x = tx;
+        clone.y = tz;
+        clone.vx = 0;
+        clone.vy = 0;
+        const toPx = px - tx;
+        const toPz = pz - tz;
+        const toPLen = Math.hypot(toPx, toPz) || 1;
+        clone.aimX = toPx / toPLen;
+        clone.aimY = toPz / toPLen;
+        // Staggered scissor-dashes toward the player (Phase 2 tightens cadence slightly).
+        const stagger = cloneCursor * (phaseIndex >= 1 ? 0.14 : 0.18);
+        clone.telegraphDuration = 0.56 + stagger;
+        clone.state = 'telegraph';
+        clone.stateTimer = clone.telegraphDuration;
+        clone.attackDuration = 0.22;
+        clone.attackHitRadius = 2.05;
+        clone.damage = phaseIndex >= 1 ? 17 : 15;
+        clone.hasHitPlayer = false;
+        clone.lastHitSwingId = -1;
+        clone.lifeTimer = 3.2;
+        clone.shimmerPhase = s * 1.9 + this.nextSparkRand() * Math.PI;
+        this.engine.collision.resolve(clone, 0.85);
+        this.spawnShockwave(clone.x, clone.y, 0.44, 0.50, 0.48);
+      }
+    }
+  }
+
+  /** Shatter all active Blight Clones (spawnPools = false when the real Gardener is hit/parried). */
+  public shatterAllBlightClones(spawnPools: boolean): void {
+    for (let i = 0; i < MAX_BLIGHT_CLONES; i++) {
+      const c = this.blightClones[i];
+      if (!c.active) continue;
+      c.active = false;
+      this.spawnShockwave(c.x, c.y, 0.52, 0.62, 0.58);
+      this.spawnHitSparks(c.x, c.y, 1.0, c.aimX, c.aimY, 4);
+      if (spawnPools) {
+        this.engine.hazardPool.spawnBlightPool(c.x, c.y, BLIGHT_POOL_RADIUS, BLIGHT_POOL_DURATION);
+      }
+    }
+  }
+
+  /** Advance pre-allocated Blight Clones: telegraph -> scissor-dash lunge -> recover -> dissolve (zero allocs). */
+  private updateBlightClones(dt: number, px: number, py: number): void {
+    const friction = Math.exp(-5 * dt);
+    for (let i = 0; i < MAX_BLIGHT_CLONES; i++) {
+      const c = this.blightClones[i];
+      if (!c.active) continue;
+
+      c.lifeTimer -= dt;
+      if (c.lifeTimer <= 0) {
+        c.active = false;
+        this.spawnShockwave(c.x, c.y, 0.45, 0.52, 0.48);
+        continue;
+      }
+
+      const dx = px - c.x;
+      const dy = py - c.y;
+      const dist = Math.hypot(dx, dy);
+      const nx = dist > 0.0001 ? dx / dist : c.aimX;
+      const ny = dist > 0.0001 ? dy / dist : c.aimY;
+
+      c.stateTimer -= dt;
+      if (c.state === 'telegraph') {
+        c.vx = 0;
+        c.vy = 0;
+        c.aimX = nx;
+        c.aimY = ny;
+        if (c.stateTimer <= 0) {
+          c.state = 'attack';
+          c.stateTimer = c.attackDuration;
+          c.hasHitPlayer = false;
+          c.vx = nx * 21.5;
+          c.vy = ny * 21.5;
+        }
+      } else if (c.state === 'attack') {
+        if (!c.hasHitPlayer && dist < c.attackHitRadius + PLAYER_RADIUS) {
+          if (this.engine.isParryActive(true)) {
+            // Parrying a clone's lunge shatters that clone cleanly without spawning a Blight Pool!
+            c.hasHitPlayer = true;
+            c.active = false;
+            this.engine.onParrySuccess();
+            this.engine.onMeleeParry(nx, ny);
+            this.spawnClashSpark(px, py, c.x, c.y);
+            this.spawnShockwave(c.x, c.y, 0.52, 0.60, 0.56);
+            continue;
+          } else {
+            c.hasHitPlayer = true;
+            if (this.engine.stats.takeDamage(c.damage)) {
+              this.engine.applyPlayerKnockback(nx * PLAYER_KNOCKBACK, ny * PLAYER_KNOCKBACK);
+              this.engine.triggerShake(0.20);
+            }
+          }
+        }
+        if (c.stateTimer <= 0) {
+          c.state = 'recover';
+          c.stateTimer = 0.72;
+          c.vx = 0;
+          c.vy = 0;
+        }
+      } else {
+        c.vx = 0;
+        c.vy = 0;
+        if (c.stateTimer <= 0) {
+          c.active = false;
+          this.spawnShockwave(c.x, c.y, 0.45, 0.52, 0.48);
+          continue;
+        }
+      }
+
+      c.x += c.vx * dt;
+      c.y += c.vy * dt;
+      this.engine.collision.resolve(c, 0.85);
+      c.vx *= friction;
+      c.vy *= friction;
+    }
+  }
+
+  // --- Boss 4 (Spire Vanguard) Phase 2 Destructible Sun-Clock Banner (Zero Allocations) ---
+
+  private plantSunBanner(x: number, z: number, beamCount: number, arenaRadius: number): void {
+    this.sunBanner.active = true;
+    this.sunBanner.x = x;
+    this.sunBanner.y = z;
+    this.sunBanner.hp = SUN_BANNER_MAX_HITS;
+    this.sunBanner.maxHp = SUN_BANNER_MAX_HITS;
+    this.sunBanner.hitFlashTimer = 0;
+    this.sunBanner.lastHitSwingId = -1;
+    this.sunBanner.beamCount = beamCount;
+    this.sunBanner.pulseAge = 0;
+
+    const beamLen = Math.max(15.0, arenaRadius);
+    this.engine.hazardPool.setRotatingBeams(
+      true,
+      x,
+      z,
+      beamCount,
+      beamLen,
+      1.05,
+      0.42,
+      18,
+      0xffd45c,
+      0.95,
+    );
+    this.spawnShockwave(x, z, 1.0, 0.88, 0.45);
+    this.engine.triggerShake(0.20, 0.18);
+    this.engine.playClang();
+  }
+
+  private updateSunBannerBeams(beamCount: number, arenaRadius: number): void {
+    if (!this.sunBanner.active) return;
+    this.sunBanner.beamCount = beamCount;
+    const beamLen = Math.max(15.0, arenaRadius);
+    this.engine.hazardPool.setRotatingBeams(
+      true,
+      this.sunBanner.x,
+      this.sunBanner.y,
+      beamCount,
+      beamLen,
+      1.05,
+      0.42,
+      18,
+      0xffd45c,
+      0.85,
+    );
+    this.spawnShockwave(this.sunBanner.x, this.sunBanner.y, 1.0, 0.90, 0.50);
+  }
+
+  /** Shatter the active Sun-Banner, extinguish all rotating beams, and deal posture damage to the Vanguard. */
+  public shatterSunBanner(dealBossPosture: boolean): void {
+    if (!this.sunBanner.active) return;
+    const bx = this.sunBanner.x;
+    const bz = this.sunBanner.y;
+    this.sunBanner.active = false;
+    this.sunBanner.hp = 0;
+    this.sunBanner.hitFlashTimer = 0;
+
+    this.engine.hazardPool.clearRotatingBeams();
+    this.spawnShockwave(bx, bz, 1.0, 0.88, 0.44);
+    this.spawnClashSpark(bx, bz, bx, bz);
+    this.engine.triggerScreenFlash(0.10);
+    this.engine.triggerShake(0.24, 0.22);
+    this.engine.playClang();
+
+    const boss = this.getBoss();
+    if (boss && boss.bossController && boss.bossController.def.id === 'spire_vanguard') {
+      boss.bossController.notifySunBannerDestroyed();
+      if (dealBossPosture) {
+        this.bossCtxScratch.playerX = this.engine.playerPos.x;
+        this.bossCtxScratch.playerZ = this.engine.playerPos.y;
+        this.bossCtxScratch.foundRoninShrine = this.engine.hasFoundRoninShrine();
+        const postureChunk = Math.round(boss.bossController.def.maxPosture * 0.45);
+        boss.bossController.addPostureDamage(postureChunk, boss, bx, bz, this.bossCtxScratch);
+        this.engine.showToast('Sun-Banner shattered!');
+      }
+    }
+  }
+
+  private updateSunBanner(dt: number): void {
+    if (!this.sunBanner.active) return;
+    this.sunBanner.pulseAge += dt;
+    if (this.sunBanner.hitFlashTimer > 0) {
+      this.sunBanner.hitFlashTimer = Math.max(0, this.sunBanner.hitFlashTimer - dt);
     }
   }
 
@@ -1698,13 +2118,70 @@ export class EnemyManager implements HazardEnemyBridge {
     }
   }
 
-  /** Player sword sweeps damage each enemy at most once per swing, strictly during active frames. */
+  /** Player sword sweeps damage each enemy, clone, or Sun-Banner at most once per swing during active frames. */
   private resolveSwordHits(px: number, py: number): void {
     const weapon = this.engine.weapon;
     if (!weapon.isAttackActive) return;
 
     const aimDirX = Math.sin(weapon.aimAngle);
     const aimDirY = Math.cos(weapon.aimAngle);
+
+    // 1. Check hits against Boss 2 (Blind Gardener) Blight Clones: 1 hit shatters into a 4.0s Blight Pool!
+    for (let cIdx = 0; cIdx < MAX_BLIGHT_CLONES; cIdx++) {
+      const clone = this.blightClones[cIdx];
+      if (!clone.active || clone.lastHitSwingId === weapon.swingId) continue;
+      const cdx = clone.x - px;
+      const cdy = clone.y - py;
+      const cdist = Math.hypot(cdx, cdy);
+      if (cdist > weapon.reach + 0.92) continue;
+
+      const cAngle = Math.atan2(cdx, cdy);
+      let cDiff = cAngle - weapon.aimAngle;
+      while (cDiff > Math.PI) cDiff -= Math.PI * 2;
+      while (cDiff < -Math.PI) cDiff += Math.PI * 2;
+      if (Math.abs(cDiff) > weapon.arcHalfAngle) continue;
+
+      clone.lastHitSwingId = weapon.swingId;
+      clone.active = false;
+      const csx = cdist > 0.001 ? cdx / cdist : aimDirX;
+      const csy = cdist > 0.001 ? cdy / cdist : aimDirY;
+      this.spawnHitSparks(clone.x, clone.y, 1.0, csx, csy, 6);
+      this.spawnShockwave(clone.x, clone.y, 0.36, 0.72, 0.48);
+      this.engine.hazardPool.spawnBlightPool(
+        clone.x,
+        clone.y,
+        BLIGHT_POOL_RADIUS,
+        BLIGHT_POOL_DURATION,
+      );
+      this.engine.onMeleeHit(csx, csy, false);
+    }
+
+    // 2. Check hits against Boss 4 (Spire Vanguard) destructible Sun-Banner (3-4 sword hits to shatter!).
+    if (this.sunBanner.active && this.sunBanner.lastHitSwingId !== weapon.swingId) {
+      const bdx = this.sunBanner.x - px;
+      const bdy = this.sunBanner.y - py;
+      const bdist = Math.hypot(bdx, bdy);
+      if (bdist <= weapon.reach + SUN_BANNER_HIT_RADIUS) {
+        const bAngle = Math.atan2(bdx, bdy);
+        let bDiff = bAngle - weapon.aimAngle;
+        while (bDiff > Math.PI) bDiff -= Math.PI * 2;
+        while (bDiff < -Math.PI) bDiff += Math.PI * 2;
+        if (Math.abs(bDiff) <= weapon.arcHalfAngle) {
+          this.sunBanner.lastHitSwingId = weapon.swingId;
+          const hitWeight = weapon.isHeavyFinisher ? 2 : 1;
+          this.sunBanner.hp -= hitWeight;
+          this.sunBanner.hitFlashTimer = ENEMY_HIT_FLASH_DURATION;
+          const bsx = bdist > 0.001 ? bdx / bdist : aimDirX;
+          const bsy = bdist > 0.001 ? bdy / bdist : aimDirY;
+          this.spawnHitSparks(this.sunBanner.x, this.sunBanner.y, 1.25, bsx, bsy, 6);
+          this.engine.playClang();
+          this.engine.onMeleeHit(bsx, bsy, this.sunBanner.hp <= 0 || weapon.isHeavyFinisher);
+          if (this.sunBanner.hp <= 0) {
+            this.shatterSunBanner(true);
+          }
+        }
+      }
+    }
 
     for (let i = 0; i < this.enemies.length; i++) {
       const enemy = this.enemies[i];
@@ -1740,13 +2217,35 @@ export class EnemyManager implements HazardEnemyBridge {
         enemy.bossController.interruptStandoffToCombat(enemy, this.bossCtxScratch);
       }
 
-      // Anti-spam: a 2nd+ consecutive hit on the Ronin is parried and punished (unless staggered or in a punish window!).
-      if (
-        enemy.assetId === 'the_ronin' &&
-        enemy.staggerTimer <= 0 &&
-        !(enemy.bossController?.isStaggered) &&
-        !(enemy.bossController?.isInPunishWindow)
-      ) {
+      // Level 3 (The Ronin): Sekiro-style Deflect & Counter-Riposte!
+      // After 2 consecutive melee hits while NOT staggered and NOT in a deep punish window,
+      // roll 55% (P1) / 75% (P2) to deflect the next swing with 0 damage & snap into a crisp parryable Counter-Riposte.
+      if (enemy.assetId === 'the_ronin' && enemy.bossController) {
+        if (!enemy.bossController.isStaggered && !enemy.bossController.isInPunishWindow) {
+          if ((enemy.roninHits ?? 0) >= 2) {
+            this.bossCtxScratch.playerX = px;
+            this.bossCtxScratch.playerZ = py;
+            this.bossCtxScratch.foundRoninShrine = this.engine.hasFoundRoninShrine();
+            if (enemy.bossController.tryRoninDeflect(enemy, px, py, this.bossCtxScratch)) {
+              enemy.roninHits = 0;
+              enemy.roninHitsTimer = 0;
+              enemy.hitFlashTimer = 0;
+              this.spawnClashSpark(px, py, enemy.x, enemy.y);
+              this.engine.playClang();
+              this.engine.triggerHitstop(0.06);
+              this.engine.triggerScreenFlash(0.08);
+              const rdx = px - enemy.x;
+              const rdy = py - enemy.y;
+              const rd = Math.hypot(rdx, rdy) || 1;
+              this.engine.triggerCameraPunch(rdx / rd, rdy / rd, 0.22);
+              continue;
+            }
+          }
+          enemy.roninHits = (enemy.roninHits ?? 0) + 1;
+          enemy.roninHitsTimer = 2.2;
+        }
+      } else if (enemy.assetId === 'the_ronin' && enemy.staggerTimer <= 0) {
+        // Legacy non-BossController Ronin fallback.
         enemy.roninHits = (enemy.roninHits ?? 0) + 1;
         enemy.roninHitsTimer = RONIN_HITS_DECAY;
         if ((enemy.roninHits ?? 0) >= 2) {
@@ -1766,6 +2265,15 @@ export class EnemyManager implements HazardEnemyBridge {
       enemy.hitFlashTimer = ENEMY_HIT_FLASH_DURATION;
       enemy.hitFlinchTimer = ENEMY_HIT_FLINCH_DURATION;
       enemy.hitFlinchDir = (weapon.swingId & 1) === 0 ? 1 : -1;
+
+      // High-reward Boss 2 counterplay: hitting the REAL Gardener shatters ALL active clones (no pools) + opens punish window!
+      if (
+        enemy.bossController?.def.id === 'blind_gardener' &&
+        this.hasActiveBlightClones()
+      ) {
+        this.shatterAllBlightClones(false);
+        enemy.bossController.openPunishWindow(enemy, 1.15);
+      }
 
       const isHeavyOrKill = weapon.isHeavyFinisher || dmgMult > 1 || enemy.hp <= 0;
       const sx = dist > 0.001 ? dx / dist : aimDirX;

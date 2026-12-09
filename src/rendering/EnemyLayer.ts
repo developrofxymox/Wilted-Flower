@@ -5,6 +5,7 @@ import {
   CLASH_SPARK_DURATION,
   ENEMY_HIT_FLASH_DURATION,
   ENEMY_HIT_FLINCH_DURATION,
+  MAX_BLIGHT_CLONES,
   MAX_CLASH_RINGS,
   MAX_PARRY_SPARKS,
   MAX_SHOCKWAVES,
@@ -21,8 +22,13 @@ import { applyV2SurfacePatch, type ProceduralNormalKind } from './ProceduralNorm
 const GLINT_AMBER_HEX = 0xffe6a8;
 /** Crisper warm-gold (#fff0b8, ~0.93 luma <= 1.1) pre-zenith boss weapon parry glint. */
 const GLINT_BOSS_PARRY_HEX = 0xfff0b8;
+/** Bright cyan (#7ef2ff, ~0.86 luma <= 1.1) Spire Vanguard anti-air Sky-Joust diving plunge parry cue. */
+const GLINT_CYAN_PARRY_HEX = 0x7ef2ff;
 /** Deep crimson (#ff4a3d) unparryable gap-closer / slam / bullet-hell telegraph cue. */
 const TELEGRAPH_CRIMSON_HEX = 0xff4a3d;
+/** Desaturated ash-grey (#5a6360) silhouette & dull blade color for Blind Gardener Blight Clones. */
+const CLONE_ASH_COLOR = new THREE.Color(0x5a6360);
+const CLONE_ASH_EMISSIVE = new THREE.Color(0x161c1a);
 const HIT_FLASH_ALBEDO = new THREE.Color(0xf0f7ff);
 const PARRY_SPARK_COLOR = new THREE.Color(GLINT_AMBER_HEX);
 /** High-contrast cyan-silver melee hit spark color (#dcf7ff, luma <= 1.0). */
@@ -140,6 +146,21 @@ interface EnemyModelEntry {
   glintStar: THREE.Mesh;
 }
 
+interface BlightCloneVisual {
+  model: THREE.Group;
+  rig?: ArticulatedRig;
+  materials: Array<THREE.MeshStandardMaterial | THREE.MeshPhongMaterial>;
+  glintRing: THREE.Mesh;
+  prevYaw: number;
+}
+
+interface SunBannerVisual {
+  group: THREE.Group;
+  pennant: THREE.Mesh;
+  baseRing: THREE.Mesh;
+  materials: EnemyMaterialRef[];
+}
+
 /**
  * Spawns real 3D enemy models directly in the world scene, facing their
  * movement/target direction, with ASCII-readable windup glint stars, coiled
@@ -162,6 +183,9 @@ export class EnemyLayer implements IRenderLayer {
   private readonly glintStarGeometry = createWindupGlintStarGeometry();
   private readonly clashMeshes: THREE.Mesh[] = [];
   private readonly shockwaveMeshes: THREE.Mesh[] = [];
+  // Pre-allocated Boss 2 (Blind Gardener) 3-clone ash-grey pool & Boss 4 (Spire Vanguard) Sun-Banner (zero runtime allocs).
+  private readonly blightCloneVisuals: BlightCloneVisual[] = [];
+  private readonly sunBannerVisual: SunBannerVisual;
 
   // Pre-allocated 1-draw-call InstancedMesh for parry & directional melee hit sparks (zero allocations).
   private readonly sparkGeometry = new THREE.BoxGeometry(0.06, 0.06, 1.0);
@@ -228,6 +252,14 @@ export class EnemyLayer implements IRenderLayer {
       this.parrySparkMesh.instanceColor.needsUpdate = true;
     }
     this.object3D.add(this.parrySparkMesh);
+
+    // Pre-allocate 3 desaturated ash-grey Blind Gardener clone rigs (shared cached geometries, 0 runtime allocs).
+    for (let i = 0; i < MAX_BLIGHT_CLONES; i++) {
+      this.blightCloneVisuals.push(this.createBlightCloneVisual(i));
+    }
+
+    // Pre-allocate 1 destructible golden Sun-Banner visual for Spire Vanguard Phase 2 (0 runtime allocs).
+    this.sunBannerVisual = this.createSunBannerVisual();
   }
 
   public setTerrain(terrain: TerrainGrid | null): void {
@@ -241,6 +273,8 @@ export class EnemyLayer implements IRenderLayer {
 
   public update(ctx: FrameContext): void {
     this.updateEnemies(ctx);
+    this.updateBlightClones(ctx);
+    this.updateSunBanner(ctx);
     this.updateProjectiles(ctx);
     this.updateFriendlyProjectiles(ctx);
     this.updateClashes();
@@ -249,9 +283,9 @@ export class EnemyLayer implements IRenderLayer {
   }
 
   /**
-   * Temporarily expose pooled combat VFX meshes (`parrySparkMesh`, 1 clash ring, 1 shockwave)
-   * during `Engine.warmupShaders()` so WebGL compiles their instanced & overrideMaterial shaders
-   * behind the black transition curtain instead of stalling on the first parry/blink/hit.
+   * Temporarily expose pooled combat VFX meshes (`parrySparkMesh`, 1 clash ring, 1 shockwave,
+   * 1 pre-allocated Blight Clone, and the Sun-Banner) during `Engine.warmupShaders()` so WebGL
+   * compiles their instanced & overrideMaterial shaders behind the black transition curtain.
    */
   public setWarmupVisible(warmup: boolean): void {
     if (warmup) {
@@ -266,10 +300,24 @@ export class EnemyLayer implements IRenderLayer {
         this.shockwaveMeshes[0].scale.setScalar(0.001);
         this.shockwaveMeshes[0].visible = true;
       }
+      if (this.blightCloneVisuals.length > 0) {
+        this.blightCloneVisuals[0].model.position.set(0, -100, 0);
+        this.blightCloneVisuals[0].model.scale.setScalar(0.001);
+        this.blightCloneVisuals[0].model.visible = true;
+      }
+      this.sunBannerVisual.group.position.set(0, -100, 0);
+      this.sunBannerVisual.group.scale.setScalar(0.001);
+      this.sunBannerVisual.group.visible = true;
     } else {
       this.parrySparkMesh.visible = this.hadActiveSparks;
       if (this.clashMeshes.length > 0) this.clashMeshes[0].visible = false;
       if (this.shockwaveMeshes.length > 0) this.shockwaveMeshes[0].visible = false;
+      if (this.blightCloneVisuals.length > 0) {
+        this.blightCloneVisuals[0].model.visible = false;
+        this.blightCloneVisuals[0].model.scale.setScalar(1.24);
+      }
+      this.sunBannerVisual.group.visible = this.manager.getSunBanner().active;
+      this.sunBannerVisual.group.scale.setScalar(1);
     }
   }
 
@@ -278,6 +326,16 @@ export class EnemyLayer implements IRenderLayer {
       this.disposeEntry(entry);
     }
     this.entries.clear();
+    for (let i = 0; i < this.blightCloneVisuals.length; i++) {
+      const cv = this.blightCloneVisuals[i];
+      this.object3D.remove(cv.model);
+      this.object3D.remove(cv.glintRing);
+      (cv.glintRing.material as THREE.Material).dispose();
+      disposeModelTree(cv.model);
+    }
+    this.blightCloneVisuals.length = 0;
+    this.object3D.remove(this.sunBannerVisual.group);
+    disposeModelTree(this.sunBannerVisual.group);
     for (const mesh of this.projectileMeshes) {
       (mesh.material as THREE.Material).dispose();
     }
@@ -364,20 +422,33 @@ export class EnemyLayer implements IRenderLayer {
     model.rotation.y = Math.atan2(fx, -fy);
 
     // Telegraph wind-up: 0.26s silver-amber (#ffe6a8) parry glint building right at the peak
-    // of windup on parryable moves, or distinct deep crimson (#ff4a3d) pulse on unparryable moves.
+    // of windup on parryable moves, bright cyan (#7ef2ff) for Spire Vanguard Sky-Joust dive,
+    // or distinct deep crimson (#ff4a3d) pulse on unparryable moves.
     const telegraph = enemy.state === 'telegraph';
     const attacking = enemy.state === 'attack';
-    const blinking = enemy.state === 'blink_out';
+    const cloneVanishing = enemy.bossController?.isCloneVanishing === true;
+    const blinking = enemy.state === 'blink_out' || cloneVanishing;
     const phaseTransition = enemy.state === 'phase_transition';
     const isParryableMove = enemy.bossController ? enemy.bossController.isCurrentMoveParryable : true;
     const isCrimsonToAmber = enemy.bossController ? enemy.bossController.isCurrentMoveCrimsonToAmber : false;
     const isCrimsonGoldCast =
       (telegraph || attacking) && enemy.bossController?.isCurrentMoveCrimsonGoldCast === true;
+    const isSkyJoustCyan = enemy.bossController?.isSkyJoustCyanGlint === true;
+    const isCounterRiposte = enemy.bossController?.isCurrentMoveCounterRiposte === true;
     const telegraphPulse = 0.5 + 0.5 * Math.sin(ctx.elapsed * 24);
-    const glint = telegraph && isParryableMove && enemy.stateTimer <= MELEE_TELEGRAPH_GLINT_WINDOW;
-    const unparryableTelegraph = telegraph && (!isParryableMove || (isCrimsonToAmber && !glint));
+    const glintWindow = isCounterRiposte
+      ? Math.max(MELEE_TELEGRAPH_GLINT_WINDOW, enemy.telegraphDuration ?? 0.36)
+      : MELEE_TELEGRAPH_GLINT_WINDOW;
+    const glint =
+      !blinking &&
+      !isSkyJoustCyan &&
+      telegraph &&
+      isParryableMove &&
+      enemy.stateTimer <= glintWindow;
+    const unparryableTelegraph =
+      !blinking && !isSkyJoustCyan && telegraph && (!isParryableMove || (isCrimsonToAmber && !glint));
     const glintNorm = glint
-      ? Math.max(0, Math.min(1, 1 - enemy.stateTimer / MELEE_TELEGRAPH_GLINT_WINDOW))
+      ? Math.max(0, Math.min(1, 1 - enemy.stateTimer / glintWindow))
       : 0;
     // Build smoothly to full crescendo right at the peak of windup (glintNorm -> 1.0).
     const glintBuild = glint ? Math.sin(glintNorm * Math.PI * 0.5) : 0;
@@ -388,13 +459,14 @@ export class EnemyLayer implements IRenderLayer {
       : 0;
 
     // Slight coiled pull-back pose along -facing during windup, forward lunge pitch on attack,
-    // and subtle relaxed slouch on non-rigged fallbacks during punish windows.
+    // airborne elevation for Spire Vanguard Sky-Joust / Sun-Clock leap, and relaxed slouch in punish windows.
     const isRonin = enemy.assetId === 'the_ronin';
     const isBoss = enemy.bossController !== undefined || enemy.group === 'boss';
     const inPunishWindow = enemy.bossController?.isInPunishWindow === true;
     const hasRig = entry.rig !== undefined;
-    const pullBack = telegraph ? coilNorm * (isRonin || hasRig ? 0.11 : 0.16) : 0;
-    model.position.set(enemy.x - fwdX * pullBack, groundY, -(enemy.y - fwdY * pullBack));
+    const airY = enemy.bossController ? enemy.bossController.airHeightOffset : 0;
+    const pullBack = telegraph && airY <= 0.1 ? coilNorm * (isRonin || hasRig ? 0.11 : 0.16) : 0;
+    model.position.set(enemy.x - fwdX * pullBack, groundY + airY, -(enemy.y - fwdY * pullBack));
     model.rotation.x = hasRig
       ? 0
       : telegraph
@@ -450,9 +522,19 @@ export class EnemyLayer implements IRenderLayer {
           mat.emissive.setRGB(1.0, 0.90, 0.62);
           mat.emissiveIntensity = Math.min(1.02, ref.baseIntensity + 0.45 + 0.48 * pulse);
         } else if (blinking) {
-          // Eerie spectral ghostfire cyan-teal shimmer during mage blink telegraph.
-          mat.emissive.setRGB(0.37, 0.95, 0.90);
+          // Spectral ghostfire cyan-teal (ash caster) or jade-ash vanish shimmer (Blind Gardener clone_ambush).
+          if (cloneVanishing) {
+            mat.emissive.setRGB(0.36, 0.90, 0.60);
+          } else {
+            mat.emissive.setRGB(0.37, 0.95, 0.90);
+          }
           mat.emissiveIntensity = Math.min(1.02, ref.baseIntensity + 0.42 + 0.56 * blinkNorm);
+        } else if (isSkyJoustCyan) {
+          // Bright cyan (#7ef2ff) anti-air parryable dive glint on Spire Vanguard (clamped <= 1.06 luma).
+          const cyanPulse = 0.72 + 0.28 * Math.sin(ctx.elapsed * 28);
+          mat.emissive.setRGB(0.494, 0.949, 1.0);
+          const boost = ref.isBlade ? 0.58 + 0.44 * cyanPulse : 0.36 + 0.42 * cyanPulse;
+          mat.emissiveIntensity = Math.min(1.06, ref.baseIntensity + boost);
         } else if (isCrimsonGoldCast) {
           // Radiant crimson-gold cast glow for lane_web & meteor_shower (clamped <= 1.05 luma).
           const cgMix = 0.5 + 0.5 * Math.sin(ctx.elapsed * 20);
@@ -495,6 +577,10 @@ export class EnemyLayer implements IRenderLayer {
           if (ref.isBlade && enemy.assetId === 'the_ronin') {
             const glow = enemy.roninGlow ?? 0;
             mat.emissiveIntensity = Math.min(1.02, ref.baseIntensity + glow * 0.22);
+          } else if (ref.isBlade && enemy.assetId === 'blind_gardener') {
+            // Readable visual tell: the REAL Blind Gardener retains bright jade-emerald glowing shears (#5cf29c, <= 1.02 luma).
+            mat.emissive.setRGB(0.361, 0.949, 0.612);
+            mat.emissiveIntensity = Math.min(1.02, Math.max(ref.baseIntensity, 0.88));
           } else if (
             ref.isBlade &&
             enemy.assetId === 'spire_vanguard' &&
@@ -523,10 +609,17 @@ export class EnemyLayer implements IRenderLayer {
     }
 
     // Weapon/shoulder windup glint star: #ffe6a8 parry glint building right at windup peak,
-    // vs #ff3b2f crimson unparryable cue, vs spectral cyan during mage blink vanish.
+    // bright cyan #7ef2ff for Spire Vanguard Sky-Joust anti-air dive, #ff3b2f crimson unparryable cue, vs spectral blink.
     const star = entry.glintStar;
     const starMat = star.material as THREE.MeshBasicMaterial;
-    if (glint) {
+    if (isSkyJoustCyan) {
+      const pulse = 0.65 + 0.35 * Math.sin(ctx.elapsed * 30);
+      starMat.color.setHex(GLINT_CYAN_PARRY_HEX);
+      star.visible = true;
+      star.scale.setScalar((0.88 + pulse * 0.96) / baseScale);
+      star.rotation.z = ctx.elapsed * 7.5;
+      starMat.opacity = 0.72 + 0.28 * pulse;
+    } else if (glint) {
       const pop = Math.pow(Math.max(0.05, glintBuild), 0.7);
       starMat.color.setHex(isBoss ? GLINT_BOSS_PARRY_HEX : GLINT_AMBER_HEX);
       star.visible = true;
@@ -534,7 +627,7 @@ export class EnemyLayer implements IRenderLayer {
       star.rotation.z = glintNorm * Math.PI * 0.75;
       starMat.opacity = isBoss ? 0.62 + 0.38 * pop : 0.45 + 0.55 * pop;
     } else if (blinking) {
-      starMat.color.setHex(0x5ef2e6);
+      starMat.color.setHex(cloneVanishing ? 0x5cf29c : 0x5ef2e6);
       star.visible = true;
       star.scale.setScalar((0.55 + blinkNorm * 0.95) / baseScale);
       star.rotation.z = ctx.elapsed * 9.0;
@@ -557,17 +650,27 @@ export class EnemyLayer implements IRenderLayer {
       star.visible = false;
     }
 
-    // Ground telegraph ring: silver-amber during final 0.26s parry cue, crimson pulse for unparryable moves.
+    // Ground telegraph ring: cyan anti-air dive target for Sky-Joust, silver-amber during parry cue, crimson for unparryable.
     const ring = entry.glintRing;
     const ringMat = ring.material as THREE.MeshBasicMaterial;
-    if (glint) {
+    if (isSkyJoustCyan && enemy.bossController) {
+      const pulse = 0.6 + 0.4 * Math.sin(ctx.elapsed * 26);
+      const tx = enemy.bossController.skyJoustTargetX;
+      const tz = enemy.bossController.skyJoustTargetZ;
+      const tGroundY = this.sampleGroundY(tx, tz);
+      ringMat.color.setHex(GLINT_CYAN_PARRY_HEX);
+      ring.visible = true;
+      ring.position.set(tx, tGroundY + 0.16, -tz);
+      ring.scale.setScalar(2.4 + pulse * 1.15);
+      ringMat.opacity = 0.52 + 0.40 * pulse;
+    } else if (glint) {
       ringMat.color.setHex(isBoss ? GLINT_BOSS_PARRY_HEX : GLINT_AMBER_HEX);
       ring.visible = true;
       ring.position.set(enemy.x, groundY + 0.15, -enemy.y);
       ring.scale.setScalar(isBoss ? 0.62 + glintNorm * 1.28 : 0.55 + glintNorm * 1.15);
       ringMat.opacity = isBoss ? 0.36 + 0.56 * glintBuild : 0.28 + 0.54 * glintBuild;
     } else if (blinking) {
-      ringMat.color.setHex(0x5ef2e6);
+      ringMat.color.setHex(cloneVanishing ? 0x5cf29c : 0x5ef2e6);
       ring.visible = true;
       ring.position.set(enemy.x, groundY + 0.15, -enemy.y);
       ring.scale.setScalar(1.25 - blinkNorm * 0.85);
@@ -587,6 +690,123 @@ export class EnemyLayer implements IRenderLayer {
       ringMat.opacity = (0.35 + 0.42 * telegraphPulse);
     } else {
       ring.visible = false;
+    }
+  }
+
+  /** Update the 3 pre-allocated Blind Gardener ash-grey Blight Clones with vertical shimmer (zero allocs). */
+  private updateBlightClones(ctx: FrameContext): void {
+    const clones = this.manager.getBlightClones();
+    const dt = ctx.dt > 0 ? Math.min(ctx.dt, 0.05) : 1 / 60;
+    const anim = this.rigAnimScratch;
+
+    for (let i = 0; i < this.blightCloneVisuals.length; i++) {
+      const vis = this.blightCloneVisuals[i];
+      const clone = clones[i];
+      if (!clone || !clone.active) {
+        vis.model.visible = false;
+        vis.glintRing.visible = false;
+        continue;
+      }
+
+      const groundY = this.sampleGroundY(clone.x, clone.y);
+      const shimmer = Math.sin(ctx.elapsed * 28 + clone.shimmerPhase);
+      const yJitter = shimmer * 0.065;
+      const opacity = 0.62 + shimmer * 0.14;
+
+      vis.model.visible = true;
+      vis.model.position.set(clone.x, groundY + yJitter, -clone.y);
+      vis.model.scale.setScalar(1.24);
+
+      const fx = Math.hypot(clone.vx, clone.vy) > 0.1 ? clone.vx : clone.aimX;
+      const fy = Math.hypot(clone.vx, clone.vy) > 0.1 ? clone.vy : clone.aimY;
+      const yaw = Math.atan2(fx, -fy);
+      vis.model.rotation.y = yaw;
+
+      for (let m = 0; m < vis.materials.length; m++) {
+        vis.materials[m].opacity = opacity;
+      }
+
+      if (vis.rig) {
+        let dYaw = yaw - vis.prevYaw;
+        while (dYaw > Math.PI) dYaw -= Math.PI * 2;
+        while (dYaw < -Math.PI) dYaw += Math.PI * 2;
+        vis.prevYaw = yaw;
+
+        anim.dt = dt;
+        anim.turnRate = dt > 0 ? dYaw / dt : 0;
+        anim.speedRatio = Math.min(1.5, Math.hypot(clone.vx, clone.vy) / 4.8);
+        anim.hitFlinch = 0;
+
+        if (clone.state === 'telegraph') {
+          const dur = Math.max(0.15, clone.telegraphDuration);
+          const u = Math.max(0, Math.min(1, 1 - clone.stateTimer / dur));
+          anim.state = 'slash';
+          anim.stateProgress = u * 0.23;
+        } else if (clone.state === 'attack') {
+          const dur = Math.max(0.1, clone.attackDuration);
+          const u = Math.max(0, Math.min(1, 1 - clone.stateTimer / dur));
+          anim.state = 'slash';
+          anim.stateProgress = 0.23 + u * 0.34;
+        } else {
+          anim.state = 'idle';
+          anim.stateProgress = 0;
+        }
+        vis.rig.updateAnimation(anim);
+      }
+
+      // Dim ash-tinted ground ring during clone telegraph (contrasts sharply against real Gardener's bright jade/gold).
+      const ring = vis.glintRing;
+      const ringMat = ring.material as THREE.MeshBasicMaterial;
+      if (clone.state === 'telegraph') {
+        const dur = Math.max(0.15, clone.telegraphDuration);
+        const u = Math.max(0, Math.min(1, 1 - clone.stateTimer / dur));
+        ring.visible = true;
+        ring.position.set(clone.x, groundY + 0.14, -clone.y);
+        ring.scale.setScalar(0.65 + u * 0.85);
+        ringMat.opacity = 0.24 + 0.28 * u;
+      } else {
+        ring.visible = false;
+      }
+    }
+  }
+
+  /** Update the pre-allocated Spire Vanguard Phase 2 destructible Sun-Banner visual (zero allocs). */
+  private updateSunBanner(ctx: FrameContext): void {
+    const banner = this.manager.getSunBanner();
+    const vis = this.sunBannerVisual;
+    if (!banner.active) {
+      vis.group.visible = false;
+      return;
+    }
+
+    const groundY = this.sampleGroundY(banner.x, banner.y);
+    const flash =
+      banner.hitFlashTimer > 0
+        ? Math.min(1, banner.hitFlashTimer / ENEMY_HIT_FLASH_DURATION)
+        : 0;
+    const pulse = 0.78 + 0.22 * Math.sin(ctx.elapsed * 9.0);
+
+    vis.group.visible = true;
+    vis.group.position.set(banner.x, groundY, -banner.y);
+    vis.group.rotation.z = flash > 0 ? Math.sin(ctx.elapsed * 55) * 0.14 * flash : 0;
+    vis.group.scale.setScalar(1.0);
+
+    // Gentle golden pennant flutter.
+    vis.pennant.rotation.y = Math.sin(ctx.elapsed * 6.5) * 0.18;
+    vis.baseRing.rotation.y = ctx.elapsed * 0.42;
+
+    for (let i = 0; i < vis.materials.length; i++) {
+      const ref = vis.materials[i];
+      const mat = ref.mat;
+      if (flash > 0) {
+        mat.color.copy(ref.baseColor).lerp(HIT_FLASH_ALBEDO, flash * 0.9);
+        mat.emissive.setRGB(0.95, 0.98, 1.0);
+        mat.emissiveIntensity = Math.min(1.08, ref.baseIntensity + flash * 1.0);
+      } else {
+        mat.color.copy(ref.baseColor);
+        mat.emissive.copy(ref.baseEmissive);
+        mat.emissiveIntensity = Math.min(1.04, ref.baseIntensity * pulse);
+      }
     }
   }
 
@@ -995,6 +1215,126 @@ export class EnemyLayer implements IRenderLayer {
 
     const rig = model.userData.articulatedRig as ArticulatedRig | undefined;
     return { id, assetId, model, rig, prevYaw: 0, materials, glintRing, glintStar };
+  }
+
+  /** Build one pre-allocated desaturated ash-grey Blind Gardener clone visual (0 runtime allocations). */
+  private createBlightCloneVisual(index: number): BlightCloneVisual {
+    const model = ENEMY_MODEL_FACTORIES.blind_gardener();
+    model.name = `blight_clone_${index}`;
+    setCastShadow(model, false);
+    model.visible = false;
+    this.object3D.add(model);
+
+    const materials: Array<THREE.MeshStandardMaterial | THREE.MeshPhongMaterial> = [];
+    model.traverse((node) => {
+      if (!(node instanceof THREE.Mesh)) return;
+      const mat = node.material;
+      if (mat instanceof THREE.MeshStandardMaterial || mat instanceof THREE.MeshPhongMaterial) {
+        // Desaturated ash-grey silhouette (#5a6360) with dull non-glowing shears so the real Gardener stands out!
+        mat.color.copy(CLONE_ASH_COLOR);
+        mat.emissive.copy(CLONE_ASH_EMISSIVE);
+        mat.emissiveIntensity = node.userData.isBlade === true ? 0.10 : 0.06;
+        mat.transparent = true;
+        mat.opacity = 0.72;
+        mat.depthWrite = false;
+        materials.push(mat);
+      }
+    });
+
+    const glintRing = this.createRingMesh(0x7c8a84);
+    const rig = model.userData.articulatedRig as ArticulatedRig | undefined;
+    return { model, rig, materials, glintRing, prevYaw: 0 };
+  }
+
+  /** Build the single pre-allocated Spire Vanguard Phase 2 destructible Sun-Banner mesh (0 runtime allocs). */
+  private createSunBannerVisual(): SunBannerVisual {
+    const group = new THREE.Group();
+    group.name = 'spire_sun_banner';
+    group.visible = false;
+    this.object3D.add(group);
+
+    const materials: EnemyMaterialRef[] = [];
+
+    const shaftMat = new THREE.MeshStandardMaterial({
+      color: 0x3b3428,
+      emissive: 0x6b5220,
+      emissiveIntensity: 0.35,
+      roughness: 0.55,
+      metalness: 0.35,
+      flatShading: true,
+    });
+    const goldMat = new THREE.MeshStandardMaterial({
+      color: 0xffd45c,
+      emissive: 0xffc848,
+      emissiveIntensity: 0.92,
+      roughness: 0.3,
+      metalness: 0.2,
+      flatShading: true,
+    });
+    const pennantMat = new THREE.MeshStandardMaterial({
+      color: 0xffe08a,
+      emissive: 0xe6a832,
+      emissiveIntensity: 0.72,
+      roughness: 0.5,
+      side: THREE.DoubleSide,
+      flatShading: true,
+    });
+
+    // Tall spear-banner pole planted firmly at arena center.
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.11, 3.8, 7), shaftMat);
+    pole.position.set(0, 1.9, 0);
+    group.add(pole);
+
+    // Radiant winged sun-spear finial at the crown.
+    const tip = new THREE.Mesh(new THREE.ConeGeometry(0.22, 0.95, 4), goldMat);
+    tip.position.set(0, 4.15, 0);
+    tip.userData.isEmissive = true;
+    group.add(tip);
+
+    const crossBar = new THREE.Mesh(new THREE.BoxGeometry(1.15, 0.14, 0.14), goldMat);
+    crossBar.position.set(0, 3.45, 0);
+    crossBar.userData.isEmissive = true;
+    group.add(crossBar);
+
+    const sunOrb = new THREE.Mesh(new THREE.OctahedronGeometry(0.32, 0), goldMat);
+    sunOrb.position.set(0, 3.45, 0);
+    sunOrb.userData.isEmissive = true;
+    group.add(sunOrb);
+
+    // Tall golden swallowtail banner cloth hanging below the crossbar.
+    const pennant = new THREE.Mesh(new THREE.BoxGeometry(0.92, 1.95, 0.06), pennantMat);
+    pennant.position.set(0, 2.38, 0.06);
+    pennant.userData.isEmissive = true;
+    group.add(pennant);
+
+    // Ground pedestal target halo ring showing destructible melee footprint.
+    const baseRingGeo = new THREE.RingGeometry(0.95, 1.22, 24);
+    baseRingGeo.rotateX(-Math.PI / 2);
+    const baseRingMat = new THREE.MeshBasicMaterial({
+      color: 0xffd45c,
+      transparent: true,
+      opacity: 0.76,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      toneMapped: false,
+    });
+    const baseRing = new THREE.Mesh(baseRingGeo, baseRingMat);
+    baseRing.position.set(0, 0.14, 0);
+    baseRing.frustumCulled = false;
+    group.add(baseRing);
+
+    const trackMats = [shaftMat, goldMat, pennantMat];
+    for (let i = 0; i < trackMats.length; i++) {
+      const m = trackMats[i];
+      materials.push({
+        mat: m,
+        baseColor: m.color.clone(),
+        baseEmissive: m.emissive.clone(),
+        baseIntensity: m.emissiveIntensity,
+      });
+    }
+
+    return { group, pennant, baseRing, materials };
   }
 
   private createRingMesh(colorHex = 0xffffff): THREE.Mesh {

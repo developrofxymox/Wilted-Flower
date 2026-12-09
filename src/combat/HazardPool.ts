@@ -6,6 +6,9 @@ export const MAX_HAZARD_PROJECTILES = 96;
 export const MAX_HAZARD_RINGS = 8;
 export const MAX_HAZARD_ZONES = 36;
 export const MAX_BEAM_LANES = 24;
+export const MAX_ROTATING_BEAMS = 4;
+const ROTATING_BEAM_SLOT_START = MAX_BEAM_LANES - MAX_ROTATING_BEAMS;
+const ROTATING_BEAM_HIT_COOLDOWN = 0.45;
 export const MAX_HAZARD_METEORS = 24;
 const ARENA_RING_SLOT = MAX_HAZARD_RINGS - 1;
 /** Halved radial expansion speed (0.5x) so shockwave rings roll smoothly while keeping distance-scaling AOE. */
@@ -195,6 +198,7 @@ interface ShockwaveRingSlot {
 interface GroundZoneSlot {
   active: boolean;
   isMeteor: boolean;
+  isBlightPool: boolean;
   impactTriggered: boolean;
   x: number;
   z: number;
@@ -212,6 +216,11 @@ interface GroundZoneSlot {
 
 interface BeamLaneSlot {
   active: boolean;
+  rotating: boolean;
+  anchorX: number;
+  anchorZ: number;
+  angularSpeed: number;
+  beamAngle: number;
   x: number;
   z: number;
   rotY: number;
@@ -239,6 +248,7 @@ export interface HazardPlayerState {
   isParryActive: boolean;
   onDamage: (damage: number, knockDirX: number, knockDirZ: number) => void;
   onPushback?: (impulseX: number, impulseZ: number) => void;
+  onBlightSlow?: (duration: number) => void;
   onParryDeflect: (projX: number, projZ: number, dirX: number, dirZ: number) => void;
   onCameraPunch?: (dirX: number, dirZ: number, amount: number) => void;
 }
@@ -408,6 +418,7 @@ export class HazardPool {
       this.zones.push({
         active: false,
         isMeteor: false,
+        isBlightPool: false,
         impactTriggered: false,
         x: 0,
         z: 0,
@@ -481,10 +492,15 @@ export class HazardPool {
     this.initInstancedMesh(this.circleBurstMesh, MAX_HAZARD_ZONES);
     this.object3D.add(this.circleBurstMesh);
 
-    // 4. Pre-allocate 24 linear beam lanes / criss-cross webs (bordered danger corridor + center core).
+    // 4. Pre-allocate 24 linear beam lanes / criss-cross webs (top 4 reserved for rotating Sun-Clock beams).
     for (let i = 0; i < MAX_BEAM_LANES; i++) {
       this.beamLanes.push({
         active: false,
+        rotating: false,
+        anchorX: 0,
+        anchorZ: 0,
+        angularSpeed: 0,
+        beamAngle: 0,
         x: 0,
         z: 0,
         rotY: 0,
@@ -961,6 +977,7 @@ export class HazardPool {
     const slot = this.acquireZoneSlot();
     slot.active = true;
     slot.isMeteor = false;
+    slot.isBlightPool = false;
     slot.impactTriggered = false;
     slot.x = x;
     slot.z = z;
@@ -972,6 +989,40 @@ export class HazardPool {
     slot.hasHitPlayer = false;
     slot.hitCooldown = 0;
     this.colorScratch.setHex(Number.isFinite(colorHex) ? colorHex : 0xff3b2f);
+    this.clampColorLuminance(this.colorScratch, MAX_HAZARD_LUMA);
+    slot.r = this.colorScratch.r;
+    slot.g = this.colorScratch.g;
+    slot.b = this.colorScratch.b;
+  }
+
+  /**
+   * Spawn a Blind Gardener Blight Pool (radius 2.8, duration 4.0s): deals 0 tick damage,
+   * instead refreshing a 0.6s Blight Slow (30% move speed penalty + paused dash recharge)
+   * while the player stands inside.
+   */
+  public spawnBlightPool(
+    x: number,
+    z: number,
+    radius = 2.8,
+    duration = 4.0,
+    colorHex = 0x4ca86a,
+  ): void {
+    if (!Number.isFinite(x) || !Number.isFinite(z)) return;
+    const slot = this.acquireZoneSlot();
+    slot.active = true;
+    slot.isMeteor = false;
+    slot.isBlightPool = true;
+    slot.impactTriggered = false;
+    slot.x = x;
+    slot.z = z;
+    slot.radius = Math.max(0.8, Number.isFinite(radius) ? radius : 2.8);
+    slot.telegraphTime = 0.16;
+    slot.activeTime = Math.max(0.5, Number.isFinite(duration) ? duration : 4.0);
+    slot.elapsed = 0;
+    slot.damage = 0;
+    slot.hasHitPlayer = false;
+    slot.hitCooldown = 0;
+    this.colorScratch.setHex(Number.isFinite(colorHex) ? colorHex : 0x4ca86a);
     this.clampColorLuminance(this.colorScratch, MAX_HAZARD_LUMA);
     slot.r = this.colorScratch.r;
     slot.g = this.colorScratch.g;
@@ -996,6 +1047,7 @@ export class HazardPool {
     const slot = this.acquireZoneSlot();
     slot.active = true;
     slot.isMeteor = true;
+    slot.isBlightPool = false;
     slot.impactTriggered = false;
     slot.x = x;
     slot.z = z;
@@ -1013,7 +1065,7 @@ export class HazardPool {
     slot.b = this.colorScratch.b;
   }
 
-  /** Spawn a telegraphed oriented ground beam / line strip hazard (24-slot pool). */
+  /** Spawn a telegraphed oriented ground beam / line strip hazard (non-rotating slots). */
   public spawnGroundLine(
     x: number,
     z: number,
@@ -1028,6 +1080,11 @@ export class HazardPool {
     if (!Number.isFinite(x) || !Number.isFinite(z)) return;
     const slot = this.acquireBeamSlot();
     slot.active = true;
+    slot.rotating = false;
+    slot.anchorX = 0;
+    slot.anchorZ = 0;
+    slot.angularSpeed = 0;
+    slot.beamAngle = 0;
     slot.x = x;
     slot.z = z;
     slot.rotY = Number.isFinite(rotY) ? rotY : 0;
@@ -1044,6 +1101,100 @@ export class HazardPool {
     slot.r = this.colorScratch.r;
     slot.g = this.colorScratch.g;
     slot.b = this.colorScratch.b;
+  }
+
+  /**
+   * Configure up to `4` rotating laser beams pivoting around `(anchorX, anchorZ)` at `angularSpeed`
+   * (e.g. Spire Vanguard Phase 2 Sun-Clock Banner: 2 opposing golden hands, escalating to 3 below 25% HP).
+   * Reuses the top 4 reserved slots of the instanced beam-lane mesh (zero extra draw calls / allocations).
+   */
+  public setRotatingBeams(
+    active: boolean,
+    anchorX = 0,
+    anchorZ = 0,
+    count = 2,
+    length = 16.5,
+    width = 1.05,
+    angularSpeed = 0.42,
+    damage = 18,
+    colorHex = 0xffd45c,
+    telegraphTime = 0.95,
+    initialAngle?: number,
+  ): void {
+    if (!active || !Number.isFinite(anchorX) || !Number.isFinite(anchorZ)) {
+      this.clearRotatingBeams();
+      return;
+    }
+
+    const clampedCount = Math.max(1, Math.min(MAX_ROTATING_BEAMS, count | 0));
+    const safeLen = Math.max(4.0, Number.isFinite(length) ? length : 16.5);
+    const safeWidth = Math.max(0.55, Number.isFinite(width) ? width : 1.05);
+    const safeSpeed = Number.isFinite(angularSpeed) ? angularSpeed : 0.42;
+    const safeTele = Math.max(0.25, Number.isFinite(telegraphTime) ? telegraphTime : 0.95);
+    const safeDmg = Number.isFinite(damage) ? damage : 18;
+
+    // Preserve live sweep phase when escalating beam count (e.g. 2 -> 3 beams at <25% HP).
+    const firstSlot = this.beamLanes[ROTATING_BEAM_SLOT_START];
+    const baseAngle =
+      initialAngle !== undefined && Number.isFinite(initialAngle)
+        ? initialAngle
+        : firstSlot.active && firstSlot.rotating
+          ? firstSlot.beamAngle
+          : 0;
+    const preserveElapsed =
+      firstSlot.active && firstSlot.rotating ? Math.min(firstSlot.elapsed, safeTele + 0.25) : 0;
+
+    this.colorScratch.setHex(Number.isFinite(colorHex) ? colorHex : 0xffd45c);
+    this.clampColorLuminance(this.colorScratch, MAX_HAZARD_LUMA);
+    const cr = this.colorScratch.r;
+    const cg = this.colorScratch.g;
+    const cb = this.colorScratch.b;
+
+    const step = (Math.PI * 2) / clampedCount;
+    for (let k = 0; k < MAX_ROTATING_BEAMS; k++) {
+      const slot = this.beamLanes[ROTATING_BEAM_SLOT_START + k];
+      if (k >= clampedCount) {
+        slot.active = false;
+        slot.rotating = false;
+        continue;
+      }
+      const ang = baseAngle + k * step;
+      const dirX = Math.cos(ang);
+      const dirZ = Math.sin(ang);
+      const wasActive = slot.active && slot.rotating;
+      slot.active = true;
+      slot.rotating = true;
+      slot.anchorX = anchorX;
+      slot.anchorZ = anchorZ;
+      slot.angularSpeed = safeSpeed;
+      slot.beamAngle = ang;
+      slot.x = anchorX + dirX * (safeLen * 0.5);
+      slot.z = anchorZ + dirZ * (safeLen * 0.5);
+      slot.rotY = Math.atan2(dirX, -dirZ);
+      slot.width = safeWidth;
+      slot.length = safeLen;
+      slot.telegraphTime = safeTele;
+      slot.activeTime = 9999;
+      slot.elapsed = wasActive ? slot.elapsed : preserveElapsed > 0 ? Math.min(0, safeTele - 0.55) : 0;
+      if (slot.elapsed < 0) slot.elapsed = 0;
+      slot.damage = safeDmg;
+      slot.hasHitPlayer = false;
+      slot.hitCooldown = 0;
+      slot.r = cr;
+      slot.g = cg;
+      slot.b = cb;
+    }
+  }
+
+  /** Immediately extinguish all rotating Sun-Clock laser beams. */
+  public clearRotatingBeams(): void {
+    for (let k = 0; k < MAX_ROTATING_BEAMS; k++) {
+      const slot = this.beamLanes[ROTATING_BEAM_SLOT_START + k];
+      slot.active = false;
+      slot.rotating = false;
+      slot.hasHitPlayer = false;
+      slot.hitCooldown = 0;
+    }
   }
 
   /**
@@ -1198,7 +1349,8 @@ export class HazardPool {
   private acquireBeamSlot(): BeamLaneSlot {
     let slot = this.beamLanes[0];
     let oldest = -1;
-    for (let i = 0; i < MAX_BEAM_LANES; i++) {
+    // Keep top 4 slots reserved strictly for rotating Sun-Clock beams so normal lanes never evict them.
+    for (let i = 0; i < ROTATING_BEAM_SLOT_START; i++) {
       const s = this.beamLanes[i];
       if (!s.active) return s;
       if (s.elapsed > oldest) {
@@ -1226,7 +1378,10 @@ export class HazardPool {
       this.rings[i].persistent = false;
     }
     for (let i = 0; i < MAX_HAZARD_ZONES; i++) this.zones[i].active = false;
-    for (let i = 0; i < MAX_BEAM_LANES; i++) this.beamLanes[i].active = false;
+    for (let i = 0; i < MAX_BEAM_LANES; i++) {
+      this.beamLanes[i].active = false;
+      this.beamLanes[i].rotating = false;
+    }
 
     this.posScratch.set(0, -100, 0);
     this.quatScratch.identity();
@@ -1673,22 +1828,35 @@ export class HazardPool {
         player.onCameraPunch?.(dirX / norm, dirZ / norm, METEOR_CAMERA_PUNCH);
       }
 
-      // Active damage window: respects dash i-frames; meteors & short bursts hit once, persistent brambles tick on cooldown.
-      const canHit = isPersistentZone ? z.hitCooldown <= 0 : !z.hasHitPlayer;
-      if (isLive && canHit && !player.isDashing) {
-        const dx = px - z.x;
-        const dz = pz - z.z;
-        const hitR = z.radius + player.radius * 0.65;
-        if (dx * dx + dz * dz <= hitR * hitR) {
-          if (isPersistentZone) {
-            z.hitCooldown = 0.85;
-          } else {
-            z.hasHitPlayer = true;
+      // Active effect window:
+      // - Blight Pools deal 0 tick damage, refreshing a 0.6s Blight Slow (30% move slow + paused dash recharge).
+      // - Damaging circles respect dash i-frames; meteors & short bursts hit once, persistent brambles tick on cooldown.
+      if (z.isBlightPool) {
+        if (isLive && !player.isDashing) {
+          const dx = px - z.x;
+          const dz = pz - z.z;
+          const hitR = z.radius + player.radius * 0.55;
+          if (dx * dx + dz * dz <= hitR * hitR) {
+            player.onBlightSlow?.(0.6);
           }
-          const d = Math.hypot(dx, dz);
-          const kx = d > 0.0001 ? dx / d : 0;
-          const kz = d > 0.0001 ? dz / d : 1;
-          player.onDamage(z.damage, kx, kz);
+        }
+      } else {
+        const canHit = isPersistentZone ? z.hitCooldown <= 0 : !z.hasHitPlayer;
+        if (isLive && canHit && !player.isDashing) {
+          const dx = px - z.x;
+          const dz = pz - z.z;
+          const hitR = z.radius + player.radius * 0.65;
+          if (dx * dx + dz * dz <= hitR * hitR) {
+            if (isPersistentZone) {
+              z.hitCooldown = 0.85;
+            } else {
+              z.hasHitPlayer = true;
+            }
+            const d = Math.hypot(dx, dz);
+            const kx = d > 0.0001 ? dx / d : 0;
+            const kz = d > 0.0001 ? dz / d : 1;
+            player.onDamage(z.damage, kx, kz);
+          }
         }
       }
 
@@ -1779,13 +1947,15 @@ export class HazardPool {
         );
         this.safeSetColorAt(this.circleInnerMesh, i, col);
 
-        // Vertical flash burst cylinder on detonation (dramatic gold-crimson column for meteors).
+        // Vertical flash burst cylinder on detonation (soft low mist for Blight Pools; dramatic column for meteors).
         activeBursts++;
-        const burstH = isPersistentZone
-          ? liveElapsed < 0.24
-            ? 2.2 * (1.0 - liveElapsed / 0.24) + 0.42
-            : 0.42 + 0.12 * Math.sin(this.pulseClock * 11 + i)
-          : Math.max(0.18, (z.isMeteor ? 3.2 : 2.8) * (1.0 - liveFrac));
+        const burstH = z.isBlightPool
+          ? 0.28 + 0.08 * Math.sin(this.pulseClock * 9 + i)
+          : isPersistentZone
+            ? liveElapsed < 0.24
+              ? 2.2 * (1.0 - liveElapsed / 0.24) + 0.42
+              : 0.42 + 0.12 * Math.sin(this.pulseClock * 11 + i)
+            : Math.max(0.18, (z.isMeteor ? 3.2 : 2.8) * (1.0 - liveFrac));
         const burstR = z.isMeteor ? z.radius * (0.94 + 0.14 * liveFrac) : z.radius * (1.0 - 0.06 * liveFrac);
         pos.set(z.x, groundY + 0.06, -z.z);
         scl.set(burstR, burstH, burstR);
@@ -1874,19 +2044,38 @@ export class HazardPool {
       }
 
       b.elapsed += dt;
-      const totalLife = b.telegraphTime + b.activeTime + ZONE_FADE_OUT;
-      if (b.elapsed >= totalLife) {
-        b.active = false;
-        this.hideZoneInstance(this.beamCorridorMesh, i);
-        this.hideZoneInstance(this.beamCoreMesh, i);
-        continue;
+      if (!b.rotating) {
+        const totalLife = b.telegraphTime + b.activeTime + ZONE_FADE_OUT;
+        if (b.elapsed >= totalLife) {
+          b.active = false;
+          this.hideZoneInstance(this.beamCorridorMesh, i);
+          this.hideZoneInstance(this.beamCoreMesh, i);
+          continue;
+        }
       }
 
       const isTelegraph = b.elapsed < b.telegraphTime;
-      const isLive = !isTelegraph && b.elapsed < b.telegraphTime + b.activeTime;
-      if (b.hitCooldown > 0) b.hitCooldown = Math.max(0, b.hitCooldown - dt);
+      const isLive = b.rotating ? !isTelegraph : !isTelegraph && b.elapsed < b.telegraphTime + b.activeTime;
 
-      // Active damage window: strictly guarded per instance (`hasHitPlayer`) & respects dash i-frames.
+      if (b.rotating) {
+        if (isLive) {
+          b.beamAngle += b.angularSpeed * dt;
+        }
+        const dirX = Math.cos(b.beamAngle);
+        const dirZ = Math.sin(b.beamAngle);
+        b.x = b.anchorX + dirX * (b.length * 0.5);
+        b.z = b.anchorZ + dirZ * (b.length * 0.5);
+        b.rotY = Math.atan2(dirX, -dirZ);
+      }
+
+      if (b.hitCooldown > 0) {
+        b.hitCooldown = Math.max(0, b.hitCooldown - dt);
+        if (b.rotating && b.hitCooldown <= 0) {
+          b.hasHitPlayer = false;
+        }
+      }
+
+      // Active damage window: strictly guarded per instance (`hasHitPlayer` / 0.45s cooldown for rotating beams) & respects dash i-frames.
       if (isLive && !b.hasHitPlayer && !player.isDashing) {
         const dx = px - b.x;
         const dz = pz - b.z;
@@ -1900,6 +2089,9 @@ export class HazardPool {
           Math.abs(lz) <= b.length * 0.5 + player.radius * 0.5;
         if (inside) {
           b.hasHitPlayer = true;
+          if (b.rotating) {
+            b.hitCooldown = ROTATING_BEAM_HIT_COOLDOWN;
+          }
           const d = Math.hypot(dx, dz);
           const kx = d > 0.0001 ? dx / d : 0;
           const kz = d > 0.0001 ? dz / d : 1;
@@ -1942,6 +2134,7 @@ export class HazardPool {
       } else if (isLive) {
         const liveElapsed = b.elapsed - b.telegraphTime;
         const flash = liveElapsed < 0.16 ? 1.0 - liveElapsed / 0.16 : 0;
+        const rotPulse = b.rotating ? 0.86 + 0.12 * Math.sin(this.pulseClock * 14 + i * 1.7) : 1.0;
 
         // Crisp corridor border lit brightly (luminance clamped <= 1.05 in safeSetColorAt).
         pos.set(b.x, groundY + 0.10, -b.z);
@@ -1949,21 +2142,21 @@ export class HazardPool {
         mat.compose(pos, quat, scl);
         this.safeSetMatrixAt(this.beamCorridorMesh, i, mat);
         col.setRGB(
-          Math.min(1.0, b.r + flash * 0.32),
-          Math.min(1.0, b.g + flash * 0.32),
-          Math.min(1.0, b.b + flash * 0.32),
+          Math.min(1.0, b.r * rotPulse + flash * 0.32),
+          Math.min(1.0, b.g * rotPulse + flash * 0.32),
+          Math.min(1.0, b.b * rotPulse + flash * 0.32),
         );
         this.safeSetColorAt(this.beamCorridorMesh, i, col);
 
         // Center beam snaps bright across the corridor interior on detonation.
         pos.set(b.x, groundY + 0.13, -b.z);
-        scl.set(b.width * (0.92 - 0.16 * (1 - flash)), 1, b.length);
+        scl.set(b.width * (b.rotating ? 0.82 : 0.92 - 0.16 * (1 - flash)), 1, b.length);
         mat.compose(pos, quat, scl);
         this.safeSetMatrixAt(this.beamCoreMesh, i, mat);
         col.setRGB(
-          Math.min(1.0, b.r + 0.24 + flash * 0.38),
-          Math.min(1.0, b.g + 0.22 + flash * 0.38),
-          Math.min(1.0, b.b + 0.18 + flash * 0.38),
+          Math.min(1.0, (b.r + 0.20) * rotPulse + flash * 0.38),
+          Math.min(1.0, (b.g + 0.18) * rotPulse + flash * 0.38),
+          Math.min(1.0, (b.b + 0.14) * rotPulse + flash * 0.38),
         );
         this.safeSetColorAt(this.beamCoreMesh, i, col);
       } else {

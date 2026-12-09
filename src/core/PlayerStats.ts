@@ -67,6 +67,8 @@ export class PlayerStats {
   private staggerTimer = 0;
   private dashTimer = 0;
   private dashActive = false;
+  /** Remaining seconds of Blight Pool slow (30% move speed penalty + pauses dash recharge). */
+  public blightSlowTimer = 0;
   /** 2-charge chainable Double Dash state. */
   public readonly maxDashCharges = MAX_DASH_CHARGES;
   public dashCharges = MAX_DASH_CHARGES;
@@ -237,11 +239,28 @@ export class PlayerStats {
     return true;
   }
 
+  /** True while standing in or briefly afflicted by a Blind Gardener Blight Pool. */
+  get isBlightSlowed(): boolean {
+    return this.blightSlowTimer > 0;
+  }
+
+  /** Refresh Blight Pool slow timer (slows move speed by 30% and pauses dash recharge). */
+  applyBlightSlow(duration = 0.6): void {
+    if (!Number.isFinite(duration) || duration <= 0) return;
+    if (duration > this.blightSlowTimer) {
+      this.blightSlowTimer = duration;
+    }
+  }
+
   /** Advance active dash impulse & per-charge recharge timers (called each gameplay frame). */
   updateDash(dt: number): void {
     if (this.dashTimer > 0) {
       this.dashTimer = Math.max(0, this.dashTimer - dt);
       if (this.dashTimer <= 0) this.dashActive = false;
+    }
+    // Blight Pool slow pauses dash recharge while afflicted (active dash still finishes normally).
+    if (this.blightSlowTimer > 0) {
+      return;
     }
     if (this.dashCharges < this.maxDashCharges) {
       const rechargeDur = this.dashRechargeDuration;
@@ -271,6 +290,7 @@ export class PlayerStats {
     this.staggerTimer = 0;
     this.dashTimer = 0;
     this.dashActive = false;
+    this.blightSlowTimer = 0;
     this.dashCharges = this.maxDashCharges;
     this.dashRechargeTimer = 0;
   }
@@ -281,6 +301,9 @@ export class PlayerStats {
   update(dt: number, wantSprint: boolean, moving: boolean, wading: boolean): boolean {
     this.invulnTimer = Math.max(0, this.invulnTimer - dt);
     this.staggerTimer = Math.max(0, this.staggerTimer - dt);
+    if (this.blightSlowTimer > 0) {
+      this.blightSlowTimer = Math.max(0, this.blightSlowTimer - dt);
+    }
 
     const sprinting = wantSprint && moving && !this.dashActive;
 

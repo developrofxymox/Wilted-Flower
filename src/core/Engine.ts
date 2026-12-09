@@ -451,6 +451,9 @@ export class Engine {
         this.applyPlayerPushback(impulseX, impulseZ);
         this.triggerShake(0.14, 0.16);
       },
+      onBlightSlow: (duration) => {
+        this.stats.applyBlightSlow(duration);
+      },
       onParryDeflect: (projX, projZ, dirX, dirZ) => {
         this.enemies.spawnClashSpark(this.playerPos.x, this.playerPos.y, projX, projZ);
         this.onParrySuccess();
@@ -1181,6 +1184,7 @@ export class Engine {
     this.stats.reset();
     this.weapon.resetState();
     this.hazardPool.clear();
+    this.enemies.clearBossSummons();
     this.radiantCooldown = 0;
     this.radiantBurstTimer = 0;
     this.parryCooldown = 0;
@@ -1860,6 +1864,7 @@ export class Engine {
         (1 + this.stats.moveSpeedBonus) *
         combat.speedMultiplier *
         (effWading ? 0.45 : 1) *
+        (this.stats.isBlightSlowed ? 0.7 : 1) *
         (this.weapon.isSwinging ? 0.52 : 1);
       this.playerPos.x += (state.moveX * speed + this.knockbackX + this.pushbackX + this.lungeVx) * dt;
       this.playerPos.y += (state.moveY * speed + this.knockbackY + this.pushbackY + this.lungeVy) * dt;
@@ -1994,8 +1999,9 @@ export class Engine {
 
     if (this.levelHadBoss && !this.bossDefeated && !this.enemies.hasAliveGroup('boss')) {
       this.bossDefeated = true;
-      // Immediately clear every projectile, shockwave ring, bramble, and arena ring post-victory.
+      // Immediately clear every projectile, shockwave ring, bramble, clone, banner, and arena ring post-victory.
       this.hazardPool.clear();
+      this.enemies.clearBossSummons();
       this.hud.hideBossDialogue();
       this.triggerHitstop(0.11);
       this.enemies.spawnShockwave(this.lastBossX, this.lastBossY, 1.0, 0.93, 0.65);

@@ -18,7 +18,10 @@ export type BossAttackKind =
   | 'leap_slam'
   | 'dash_slash'
   | 'pushback_pulse'
-  | 'backstep_dash';
+  | 'backstep_dash'
+  | 'clone_ambush'
+  | 'sky_joust'
+  | 'sun_clock';
 
 export interface BossComboBranch {
   moveId: string;
@@ -124,6 +127,18 @@ export interface BossMoveDef {
   meteorTelegraphTime?: number;
   /** If true, places a telegraphed ground circle at the target landing spot during windup before slam_ring impact. */
   plungeTelegraph?: boolean;
+  /** Optional non-damaging close-range pushback impulse (e.g. Ronin Pommel Shove). */
+  shoveImpulse?: number;
+  /** True for the Ronin's Sekiro-style Deflect Counter-Riposte (fixed crisp windup + heavy stagger/punish on parry). */
+  isCounterRiposte?: boolean;
+  /** Phase 1 clone count for `'clone_ambush'` (default 2). */
+  cloneCountP1?: number;
+  /** Phase 2 clone count for `'clone_ambush'` (default 3). */
+  cloneCountP2?: number;
+  /** Phase 1 aerial streak pass count for `'sky_joust'` (default 2). */
+  joustPassesP1?: number;
+  /** Phase 2 aerial streak pass count for `'sky_joust'` (default 3). */
+  joustPassesP2?: number;
   zoneColorHex?: number;
 }
 
@@ -176,6 +191,24 @@ export interface BossCombatContext {
   onStandoffCombatStart: (enemy: Enemy) => void;
   onPhaseShiftPulse: (x: number, z: number, speaker: string, line: string) => void;
   onStaggerTriggered: (x: number, z: number) => void;
+  onCloneVanishPuff?: (x: number, z: number) => void;
+  onSpawnBlightClones?: (
+    boss: Enemy,
+    cloneCount: number,
+    playerX: number,
+    playerZ: number,
+    arenaX: number,
+    arenaZ: number,
+    arenaRadius: number,
+    phaseIndex: number,
+    baseAngle: number,
+  ) => void;
+  onShatterBlightClones?: (spawnPools: boolean) => void;
+  onPlantSunBanner?: (x: number, z: number, beamCount: number, arenaRadius: number) => void;
+  onUpdateSunBannerBeams?: (beamCount: number, arenaRadius: number) => void;
+  onShatterSunBanner?: (dealBossPosture: boolean) => void;
+  isSunBannerActive?: () => boolean;
+  onSkyJoustPass?: (x: number, z: number) => void;
 }
 
 const PHASE_SHIFT_DURATION = 0.85;
@@ -244,6 +277,34 @@ const BOSS_BACKSTEP_DASH_MOVE: BossMoveDef = {
   hitRadius: 0,
 };
 
+/** Pre-allocated Ronin Sekiro-style Deflect Counter-Riposte (0.36s windup, bright parryable glint). */
+const BOSS_RONIN_COUNTER_RIPOSTE_MOVE: BossMoveDef = {
+  id: '__ronin_counter_riposte',
+  minPhase: 0,
+  minRange: 0,
+  maxRange: 9.0,
+  weight: 0,
+  windup: 0.36,
+  active: 0.20,
+  recovery: 0.62,
+  punishRecovery: 1.25,
+  lungeSpeed: 21.5,
+  attackKind: 'arc',
+  parryable: true,
+  isCounterRiposte: true,
+  damage: 25,
+  hitRadius: 2.8,
+};
+
+// Boss 4 (Spire Vanguard) Sky-Joust & Sun-Clock tuning constants.
+const SKY_JOUST_ASCENT_TIME = 0.35;
+const SKY_JOUST_ASCENT_HEIGHT = 14.0;
+const SKY_JOUST_PASS_TIME = 0.44;
+const SKY_JOUST_HOVER_TIME = 0.45;
+const SKY_JOUST_HOVER_HEIGHT = 8.5;
+const SKY_JOUST_DIVE_TIME = 0.22;
+const SUN_BANNER_RESPAWN_COOLDOWN = 14.0;
+
 /**
  * Reusable data-driven multi-phase boss state machine (zero per-frame allocations).
  * Drives opening standoff captions, phase transitions (0.85s invulnerable knockback
@@ -301,6 +362,24 @@ export class BossController {
   private arenaConstricted = false;
   private rngState: number;
 
+  // Boss 4 (Spire Vanguard) Sky-Joust & Phase 2 Sun-Clock Banner state (zero allocations).
+  private airHeight = 0;
+  private skyJoustStage: 0 | 1 | 2 | 3 = 0;
+  private skyJoustStageTimer = 0;
+  private skyJoustStageDur = 0;
+  private skyJoustPassesLeft = 0;
+  private skyJoustPassIndex = 0;
+  private skyJoustPassAngle = 0;
+  private skyJoustStartX = 0;
+  private skyJoustStartZ = 0;
+  private skyJoustEndX = 0;
+  private skyJoustEndZ = 0;
+  private sunBannerCooldown = 0;
+  private pendingSunClock = false;
+  private sunBannerEscalated3 = false;
+  private sunClockStartX = 0;
+  private sunClockStartZ = 0;
+
   constructor(def: BossArchetypeDef, seed = 1337) {
     this.def = def;
     this.rngState = (seed ^ 0x9e3779b9) >>> 0;
@@ -355,7 +434,65 @@ export class BossController {
   }
 
   public get isInvulnerable(): boolean {
-    return this.state === 'phase_shift';
+    if (this.state === 'phase_shift') return true;
+    if (this.isCloneVanishing) return true;
+    if (this.state === 'active' && this.activeMove?.attackKind === 'sky_joust' && this.skyJoustStage < 3) {
+      return true;
+    }
+    return false;
+  }
+
+  /** True during Blind Gardener's 0.22s ash-puff vanish windup before clones appear. */
+  public get isCloneVanishing(): boolean {
+    return this.state === 'windup' && this.activeMove?.attackKind === 'clone_ambush';
+  }
+
+  /** Vertical elevation offset above ground (used by Spire Vanguard's Sky-Joust & Sun-Clock leap). */
+  public get airHeightOffset(): number {
+    return this.airHeight;
+  }
+
+  /** True when the boss directly positions itself (airborne Sky-Joust / Sun-Clock center leap). */
+  public get controlsPositionDirectly(): boolean {
+    if (this.state === 'active' && this.activeMove?.attackKind === 'sky_joust') return true;
+    if (this.state === 'windup' && this.activeMove?.attackKind === 'sun_clock') return true;
+    return false;
+  }
+
+  /** True during Spire Vanguard's 0.45s cyan hover telegraph or diving plunge (bright #7ef2ff glint). */
+  public get isSkyJoustCyanGlint(): boolean {
+    return (
+      this.state === 'active' &&
+      this.activeMove?.attackKind === 'sky_joust' &&
+      (this.skyJoustStage === 2 || this.skyJoustStage === 3)
+    );
+  }
+
+  /** True during Spire Vanguard's anti-air diving plunge finisher (parry triggers instant Stagger + shatters Sun-Banner). */
+  public get isSkyJoustDiving(): boolean {
+    return (
+      this.state === 'active' &&
+      this.activeMove?.attackKind === 'sky_joust' &&
+      this.skyJoustStage === 3
+    );
+  }
+
+  public get skyJoustTargetX(): number {
+    return this.skyJoustEndX;
+  }
+
+  public get skyJoustTargetZ(): number {
+    return this.skyJoustEndZ;
+  }
+
+  /** True when executing the Ronin's Sekiro-style Deflect Counter-Riposte (full-windup silver-amber glint). */
+  public get isCurrentMoveCounterRiposte(): boolean {
+    return this.activeMove?.isCounterRiposte === true;
+  }
+
+  /** Non-damaging close-range shove impulse on the active move (e.g. Ronin Pommel Shove). */
+  public get activeMoveShoveImpulse(): number {
+    return this.activeMove?.shoveImpulse ?? 0;
   }
 
   public get isStaggered(): boolean {
@@ -398,10 +535,15 @@ export class BossController {
     return Math.max(0, Math.min(1, 1 - this.stateTimer / this.stateDuration));
   }
 
-  /** True when the blade is crossing the player at the swing zenith (0.35..0.65). */
+  /** True when the blade is crossing the player at the swing zenith (0.35..0.65), or during Sky-Joust diving plunge. */
   public get isMeleeZenithParryWindow(): boolean {
     if (this.state !== 'active' || this.moveHitConsumed || this.activeMoveHitRadius <= 0.05) {
       return false;
+    }
+    if (this.activeMove?.attackKind === 'sky_joust') {
+      if (this.skyJoustStage !== 3 || this.skyJoustStageDur <= 0) return false;
+      const u = Math.max(0, Math.min(1, 1 - this.skyJoustStageTimer / this.skyJoustStageDur));
+      return u >= 0.14 && u <= 0.98;
     }
     const p = this.activeProgress;
     return p >= ZENITH_PARRY_START && p <= ZENITH_PARRY_END;
@@ -411,6 +553,11 @@ export class BossController {
   public get isMeleeZenithDamageWindow(): boolean {
     if (this.state !== 'active' || this.moveHitConsumed || this.activeMoveHitRadius <= 0.05) {
       return false;
+    }
+    if (this.activeMove?.attackKind === 'sky_joust') {
+      if (this.skyJoustStage !== 3 || this.skyJoustStageDur <= 0) return false;
+      const u = Math.max(0, Math.min(1, 1 - this.skyJoustStageTimer / this.skyJoustStageDur));
+      return u >= 0.72 && u <= 0.99;
     }
     const p = this.activeProgress;
     const minP = this.isCurrentMoveParryable ? ZENITH_DAMAGE_START : ZENITH_UNPARRYABLE_START;
@@ -510,11 +657,77 @@ export class BossController {
     ctx.onStandoffCombatStart(enemy);
   }
 
-  /** Incoming damage multiplier: 0 during invulnerable phase shift, 1.5x while staggered, 1.0x otherwise. */
+  /** Incoming damage multiplier: 0 during invulnerable phase shift / vanish / airborne passes, 1.5x while staggered, 1.0x otherwise. */
   public getIncomingDamageMultiplier(): number {
-    if (this.state === 'phase_shift') return 0;
+    if (this.isInvulnerable) return 0;
     if (this.state === 'stagger') return STAGGER_DAMAGE_MULT;
     return 1.0;
+  }
+
+  /**
+   * Immediately open a clean Souls-style punish recovery window (e.g. after striking the real
+   * Blind Gardener while clones are active, or parrying the Ronin's Counter-Riposte).
+   */
+  public openPunishWindow(enemy: Enemy, duration = 1.15): void {
+    if (this.state === 'stagger' || this.state === 'phase_shift' || this.isInStandoff) return;
+    const safeDur = Math.max(0.5, Number.isFinite(duration) ? duration : 1.15);
+    this.state = 'recovery';
+    this.inPunishWindow = true;
+    this.stateDuration = safeDur;
+    this.stateTimer = safeDur;
+    this.activeMove = null;
+    this.activeMoveHitRadius = 0;
+    this.moveFired = false;
+    this.moveHitConsumed = true;
+    this.multiBeamRemaining = 0;
+    this.meteorRemaining = 0;
+    this.airHeight = 0;
+    enemy.state = 'recover';
+    enemy.stateTimer = safeDur;
+    enemy.attackHitRadius = 0;
+    enemy.vx = 0;
+    enemy.vy = 0;
+  }
+
+  /**
+   * Sekiro-style Deflect & Counter-Riposte for Boss 3 (The Ronin):
+   * After 2 consecutive melee hits while not staggered and not in a punish window, rolls
+   * 55% (Phase 1) or 75% (Phase 2) to deflect the next swing with 0 damage taken and snap
+   * immediately into a crisp 0.36s parryable Counter-Riposte.
+   */
+  public tryRoninDeflect(
+    enemy: Enemy,
+    playerX: number,
+    playerZ: number,
+    ctx: BossCombatContext,
+  ): boolean {
+    if (this.def.id !== 'ronin') return false;
+    if (
+      this.state === 'stagger' ||
+      this.state === 'phase_shift' ||
+      this.isInStandoff ||
+      this.inPunishWindow ||
+      this.activeMove?.isCounterRiposte
+    ) {
+      return false;
+    }
+    const deflectChance = this.phaseIndex >= 1 ? 0.75 : 0.55;
+    if (this.nextRand() >= deflectChance) return false;
+
+    const dx = playerX - enemy.x;
+    const dz = playerZ - enemy.y;
+    const d = Math.hypot(dx, dz);
+    const nx = d > 0.0001 ? dx / d : 0;
+    const nz = d > 0.0001 ? dz / d : 1;
+
+    // Pass rateMult = 1.0 so the Counter-Riposte always gives a crisp, readable 0.36s windup cue.
+    this.startMoveWindup(BOSS_RONIN_COUNTER_RIPOSTE_MOVE, enemy, nx, nz, 1.0, ctx, true);
+    return true;
+  }
+
+  /** Notify Boss 4 (Spire Vanguard) that its Sun-Banner was destroyed so its 14s respawn cooldown begins. */
+  public notifySunBannerDestroyed(): void {
+    this.sunBannerCooldown = SUN_BANNER_RESPAWN_COOLDOWN;
   }
 
   /** Mark a melee strike as having landed on the player so it cannot double-hit within one active window. */
@@ -564,6 +777,22 @@ export class BossController {
     this.pendingFlaskPunish = false;
     this.punishCooldown = 0;
     this.arenaConstricted = false;
+    this.airHeight = 0;
+    this.skyJoustStage = 0;
+    this.skyJoustStageTimer = 0;
+    this.skyJoustStageDur = 0;
+    this.skyJoustPassesLeft = 0;
+    this.skyJoustPassIndex = 0;
+    this.skyJoustPassAngle = 0;
+    this.skyJoustStartX = 0;
+    this.skyJoustStartZ = 0;
+    this.skyJoustEndX = 0;
+    this.skyJoustEndZ = 0;
+    this.sunBannerCooldown = 0;
+    this.pendingSunClock = false;
+    this.sunBannerEscalated3 = false;
+    this.sunClockStartX = 0;
+    this.sunClockStartZ = 0;
   }
 
   /**
@@ -578,11 +807,30 @@ export class BossController {
     sourceZ: number,
     ctx?: BossCombatContext,
   ): boolean {
+    const wasSkyJoust = this.activeMove?.attackKind === 'sky_joust';
+    const wasCounterRiposte = this.activeMove?.isCounterRiposte === true;
     this.moveHitConsumed = true;
     enemy.attackHitRadius = 0;
-    const effectivePosture = Math.max(postureAmount, this.meleeParryPostureDamage);
+
+    if (wasSkyJoust) {
+      // Anti-air Sky-Joust parry: slam Vanguard into flagstones, shatter Sun-Banner, instant Posture Break (1.6s Stagger)!
+      this.airHeight = 0;
+      enemy.x = this.skyJoustEndX;
+      enemy.y = this.skyJoustEndZ;
+      ctx?.onShatterSunBanner?.(false);
+      return this.addPostureDamage(this.def.maxPosture, enemy, sourceX, sourceZ, ctx);
+    }
+
+    const basePosture = wasCounterRiposte
+      ? Math.max(this.meleeParryPostureDamage, Math.ceil(this.def.maxPosture * 0.58))
+      : this.meleeParryPostureDamage;
+    const effectivePosture = Math.max(postureAmount, basePosture);
     const broke = this.addPostureDamage(effectivePosture, enemy, sourceX, sourceZ, ctx);
     if (!broke) {
+      if (wasCounterRiposte) {
+        // Parrying the Ronin's Counter-Riposte opens a generous 1.25s punish window even before full stagger.
+        this.openPunishWindow(enemy, 1.25);
+      }
       // Crisp micro-shove on parried steel while preserving rhythmic combo follow-ups.
       const dx = enemy.x - sourceX;
       const dz = enemy.y - sourceZ;
@@ -623,6 +871,7 @@ export class BossController {
       this.inPunishWindow = false;
       this.multiBeamRemaining = 0;
       this.meteorRemaining = 0;
+      this.airHeight = 0;
 
       enemy.staggerTimer = Math.max(enemy.staggerTimer, STAGGER_DURATION);
       enemy.state = 'idle';
@@ -679,6 +928,12 @@ export class BossController {
       } else if (kind === 'backstep_dash') {
         out.state = 'dash';
         out.progress = u * 0.25;
+      } else if (kind === 'clone_ambush') {
+        out.state = 'spiral_cast';
+        out.progress = u;
+      } else if (kind === 'sky_joust' || kind === 'sun_clock') {
+        out.state = 'slam';
+        out.progress = u * 0.35;
       } else if (kind === 'slam_ring' || kind === 'leap_slam') {
         out.state = 'slam';
         out.progress = u * 0.38;
@@ -712,6 +967,30 @@ export class BossController {
       } else if (kind === 'backstep_dash') {
         out.state = 'dash';
         out.progress = 0.25 + u * 0.75;
+      } else if (kind === 'clone_ambush') {
+        out.state = 'dash';
+        out.progress = u;
+      } else if (kind === 'sun_clock') {
+        out.state = 'slam';
+        out.progress = 0.35 + u * 0.65;
+      } else if (kind === 'sky_joust') {
+        const su =
+          this.skyJoustStageDur > 0
+            ? Math.max(0, Math.min(1, 1 - this.skyJoustStageTimer / this.skyJoustStageDur))
+            : 0;
+        if (this.skyJoustStage === 0) {
+          out.state = 'dash';
+          out.progress = su;
+        } else if (this.skyJoustStage === 1) {
+          out.state = 'thrust';
+          out.progress = 0.35 + su * 0.35;
+        } else if (this.skyJoustStage === 2) {
+          out.state = 'slam';
+          out.progress = su * 0.38;
+        } else {
+          out.state = 'thrust';
+          out.progress = 0.30 + su * 0.45;
+        }
       } else if (kind === 'slam_ring' || kind === 'leap_slam') {
         out.state = 'slam';
         out.progress = 0.38 + u * 0.32;
@@ -786,6 +1065,22 @@ export class BossController {
     }
     if (this.pushbackCooldown > 0) {
       this.pushbackCooldown = Math.max(0, this.pushbackCooldown - dt);
+    }
+    if (this.sunBannerCooldown > 0) {
+      this.sunBannerCooldown = Math.max(0, this.sunBannerCooldown - dt);
+    }
+
+    // Boss 4 (Spire Vanguard) Phase 2 Sun-Banner escalation: 2 opposing beams -> 3 beams below 25% HP.
+    if (
+      this.def.id === 'spire_vanguard' &&
+      this.phaseIndex >= 1 &&
+      !this.sunBannerEscalated3 &&
+      ctx.isSunBannerActive?.() &&
+      enemy.maxHp > 0 &&
+      enemy.hp / enemy.maxHp <= 0.25
+    ) {
+      this.sunBannerEscalated3 = true;
+      ctx.onUpdateSunBannerBeams?.(3, this.arenaRadius);
     }
 
     // Guard against non-finite positions or timers so the boss state machine can never lock or poison NaN.
@@ -949,6 +1244,20 @@ export class BossController {
           this.pendingFlaskPunish = false;
           break;
         }
+        // Boss 4 (Spire Vanguard): immediately plant Sun-Clock Banner at Phase 2 start (and periodically after 14s cooldown).
+        if (
+          this.def.id === 'spire_vanguard' &&
+          this.phaseIndex >= 1 &&
+          !ctx.isSunBannerActive?.() &&
+          (this.pendingSunClock || this.sunBannerCooldown <= 0)
+        ) {
+          const sunClockMove = this.findMoveById('sv_sun_clock');
+          if (sunClockMove) {
+            this.pendingSunClock = false;
+            this.startMoveWindup(sunClockMove, enemy, nx, nz, rateMult, ctx, false);
+            break;
+          }
+        }
         // Post-pushback / spacing rotation: immediately follow with backstep-volley or wide dash-attack.
         if (this.postSpacingBias !== 'none') {
           const bias = this.postSpacingBias;
@@ -986,7 +1295,9 @@ export class BossController {
         }
         // Close-range anti-hug AI: after 2 consecutive short melee exchanges OR >3.2s hugging close,
         // trigger a non-damaging AOE pushback pulse (or backstep-volley / dash-attack instead of a 3rd short swing).
+        // Skip for Boss 3 (The Ronin) so his duel remains a pure swordplay parryfest + Sekiro Deflect-Riposte!
         if (
+          this.def.id !== 'ronin' &&
           dist <= CLOSE_RANGE_THRESHOLD + 0.5 &&
           (this.consecutiveMeleeCount >= 2 || this.closeRangeTimer > CLOSE_RANGE_TRIGGER_SECONDS)
         ) {
@@ -1028,6 +1339,15 @@ export class BossController {
         enemy.state = 'telegraph';
         this.stateTimer -= dt;
         enemy.stateTimer = Math.max(0, this.stateTimer);
+
+        // Boss 4 (Spire Vanguard) Sun-Clock Banner: leap smoothly in a high arc to the arena center!
+        if (this.activeMove?.attackKind === 'sun_clock' && this.stateDuration > 0) {
+          const u = Math.max(0, Math.min(1, 1 - this.stateTimer / this.stateDuration));
+          enemy.x = this.sunClockStartX + (this.arenaX - this.sunClockStartX) * u;
+          enemy.y = this.sunClockStartZ + (this.arenaZ - this.sunClockStartZ) * u;
+          this.airHeight = Math.sin(u * Math.PI) * 5.2;
+        }
+
         if (this.stateTimer <= 0) {
           if (this.activeMove) {
             this.enterMoveActive(this.activeMove, enemy, nx, nz, rateMult, ctx);
@@ -1041,6 +1361,13 @@ export class BossController {
 
       case 'active': {
         const move = this.activeMove;
+
+        // Boss 4 (Spire Vanguard) Sky-Joust: multi-stage airborne ascent -> streak passes -> cyan hover -> diving plunge.
+        if (move && move.attackKind === 'sky_joust') {
+          this.tickSkyJoust(dt, move, enemy, ctx);
+          break;
+        }
+
         enemy.state = 'attack';
         this.stateTimer -= dt;
         enemy.stateTimer = Math.max(0, this.stateTimer);
@@ -1201,6 +1528,15 @@ export class BossController {
     this.consecutiveMeleeCount = 0;
     this.postSpacingBias = 'none';
     this.pendingFlaskPunish = false;
+    this.airHeight = 0;
+
+    // Clear active clones on Blind Gardener phase shift; queue immediate Sun-Clock Banner on Spire Vanguard Phase 2!
+    ctx.onShatterBlightClones?.(false);
+    if (this.def.id === 'spire_vanguard' && newPhaseIndex >= 1) {
+      this.pendingSunClock = true;
+      this.sunBannerCooldown = 0;
+      this.sunBannerEscalated3 = false;
+    }
 
     enemy.state = 'phase_transition';
     enemy.stateTimer = PHASE_SHIFT_DURATION;
@@ -1275,8 +1611,21 @@ export class BossController {
     enemy.attackHitRadius = 0;
     enemy.vx = 0;
     enemy.vy = 0;
-    enemy.kbx = -nx * 2.8;
-    enemy.kby = -nz * 2.8;
+    enemy.kbx = move.attackKind === 'sun_clock' ? 0 : -nx * 2.8;
+    enemy.kby = move.attackKind === 'sun_clock' ? 0 : -nz * 2.8;
+
+    if (move.attackKind === 'clone_ambush') {
+      // Clear any previous clones and emit a 0.22s ash-puff vanish cloud.
+      ctx.onShatterBlightClones?.(false);
+      ctx.onCloneVanishPuff?.(enemy.x, enemy.y);
+      enemy.kbx = 0;
+      enemy.kby = 0;
+    } else if (move.attackKind === 'sun_clock') {
+      // Snapshot takeoff position for the center-arena leap arc.
+      this.sunClockStartX = enemy.x;
+      this.sunClockStartZ = enemy.y;
+      this.airHeight = 0;
+    }
 
     // Vaulting Plunge pre-telegraphs a golden landing circle at the player's position during windup.
     if (move.plungeTelegraph) {
@@ -1336,6 +1685,69 @@ export class BossController {
 
     const aimAngle = Math.atan2(nz, nx);
     const dmg = move.damage ?? enemy.damageOverride ?? 20;
+
+    if (move.attackKind === 'clone_ambush') {
+      enemy.vx = 0;
+      enemy.vy = 0;
+      if (!this.moveFired) {
+        this.moveFired = true;
+        const cloneCount =
+          this.phaseIndex >= 1 ? (move.cloneCountP2 ?? 3) : (move.cloneCountP1 ?? 2);
+        const baseAngle = this.nextRand() * Math.PI * 2;
+        ctx.onSpawnBlightClones?.(
+          enemy,
+          cloneCount,
+          ctx.playerX,
+          ctx.playerZ,
+          this.arenaX,
+          this.arenaZ,
+          this.arenaRadius,
+          this.phaseIndex,
+          baseAngle,
+        );
+      }
+      // Snap straight into the chained real-Gardener ambush lunge so she attacks in sync with her clones!
+      this.stateTimer = 0.01;
+      return;
+    }
+
+    if (move.attackKind === 'sky_joust') {
+      enemy.vx = 0;
+      enemy.vy = 0;
+      enemy.kbx = 0;
+      enemy.kby = 0;
+      this.stateDuration = 10.0;
+      this.stateTimer = 10.0;
+      this.skyJoustStage = 0;
+      this.skyJoustStageDur = SKY_JOUST_ASCENT_TIME;
+      this.skyJoustStageTimer = SKY_JOUST_ASCENT_TIME;
+      this.skyJoustPassesLeft =
+        this.phaseIndex >= 1 ? (move.joustPassesP2 ?? 3) : (move.joustPassesP1 ?? 2);
+      this.skyJoustPassIndex = 0;
+      this.skyJoustPassAngle = aimAngle + (this.nextRand() - 0.5) * 0.6;
+      this.airHeight = 0;
+      ctx.onSkyJoustPass?.(enemy.x, enemy.y);
+      return;
+    }
+
+    if (move.attackKind === 'sun_clock') {
+      enemy.x = this.arenaX;
+      enemy.y = this.arenaZ;
+      enemy.vx = 0;
+      enemy.vy = 0;
+      enemy.kbx = 0;
+      enemy.kby = 0;
+      this.airHeight = 0;
+      if (!this.moveFired) {
+        this.moveFired = true;
+        const hpRatio = enemy.maxHp > 0 ? enemy.hp / enemy.maxHp : 1;
+        const beamCount = hpRatio <= 0.25 ? 3 : 2;
+        this.sunBannerEscalated3 = beamCount >= 3;
+        ctx.onPlantSunBanner?.(this.arenaX, this.arenaZ, beamCount, this.arenaRadius);
+        ctx.hazardPool.spawnShockwaveRing(this.arenaX, this.arenaZ, 9.0, 14.0, 0.75, 0, 0xffd45c);
+      }
+      return;
+    }
 
     if (move.attackKind === 'pushback_pulse') {
       enemy.vx = 0;
@@ -1789,6 +2201,230 @@ export class BossController {
 
       ctx.hazardPool.spawnMeteor(targetX, targetZ, radius, telegraph, colorHex, dmg);
     }
+  }
+
+  /**
+   * Boss 4 (Spire Vanguard) Sky-Jousting state machine (zero heap allocations):
+   * - Stage 0 (0.35s): Ascend high into the sky (y -> +14, invulnerable while airborne).
+   * - Stage 1 (2 passes in P1, 3 in P2): High-speed aerial passes across the terrace stamping
+   *   delayed golden beam lanes (`telegraphTime: 1.35s`) along each flight path.
+   * - Stage 2 (0.45s): Hover overhead with bright cyan parryable glint (`#7ef2ff`) locking dive target.
+   * - Stage 3 (0.22s): Diving plunge straight down; parry triggers instant Posture Break (1.6s Stagger)
+   *   and shatters any active Sun-Banner; dodging triggers shockwave ring + 1.15s punish window.
+   */
+  private tickSkyJoust(
+    dt: number,
+    move: BossMoveDef,
+    enemy: Enemy,
+    ctx: BossCombatContext,
+  ): void {
+    this.skyJoustStageTimer -= dt;
+    const dur = Math.max(0.05, this.skyJoustStageDur);
+    const u = Math.max(0, Math.min(1, 1 - this.skyJoustStageTimer / dur));
+
+    if (this.skyJoustStage === 0) {
+      // Stage 0: Rapid vertical ascent to +14 units (invulnerable).
+      enemy.state = 'attack';
+      enemy.vx = 0;
+      enemy.vy = 0;
+      enemy.attackHitRadius = 0;
+      this.airHeight = Math.sin(u * Math.PI * 0.5) * SKY_JOUST_ASCENT_HEIGHT;
+      if (this.skyJoustStageTimer <= 0) {
+        this.beginSkyJoustPass(move, enemy, ctx);
+      }
+      return;
+    }
+
+    if (this.skyJoustStage === 1) {
+      // Stage 1: Rapid aerial streak pass across the terrace.
+      enemy.state = 'attack';
+      enemy.attackHitRadius = 0;
+      const dx = this.skyJoustEndX - this.skyJoustStartX;
+      const dz = this.skyJoustEndZ - this.skyJoustStartZ;
+      enemy.x = this.skyJoustStartX + dx * u;
+      enemy.y = this.skyJoustStartZ + dz * u;
+      // Tiny facing velocity hint so EnemyLayer rotates along the aerial streak without extra integration.
+      const dLen = Math.hypot(dx, dz) || 1;
+      enemy.vx = (dx / dLen) * 0.12;
+      enemy.vy = (dz / dLen) * 0.12;
+      // Swoop down to y = 5.0 at pass midpoint and climb back to y = 12.5 at exit.
+      this.airHeight = 12.5 - Math.sin(u * Math.PI) * 7.5;
+
+      if (this.skyJoustStageTimer <= 0) {
+        this.skyJoustPassesLeft -= 1;
+        if (this.skyJoustPassesLeft > 0) {
+          this.beginSkyJoustPass(move, enemy, ctx);
+        } else {
+          // Enter Stage 2: 0.45s hover telegraph with bright cyan (#7ef2ff) parryable glint!
+          this.skyJoustStage = 2;
+          this.skyJoustStageDur = SKY_JOUST_HOVER_TIME;
+          this.skyJoustStageTimer = SKY_JOUST_HOVER_TIME;
+          this.airHeight = SKY_JOUST_HOVER_HEIGHT;
+
+          // Target the player's position clamped safely inside the terrace.
+          let tx = ctx.playerX;
+          let tz = ctx.playerZ;
+          const ox = tx - this.arenaX;
+          const oz = tz - this.arenaZ;
+          const od = Math.hypot(ox, oz);
+          const maxR = Math.max(5.0, this.arenaRadius - 1.5);
+          if (od > maxR && od > 0.0001) {
+            const s = maxR / od;
+            tx = this.arenaX + ox * s;
+            tz = this.arenaZ + oz * s;
+          }
+          this.skyJoustEndX = tx;
+          this.skyJoustEndZ = tz;
+
+          // Position hover point slightly back toward arena center so the dive reads dramatically.
+          const toCX = this.arenaX - tx;
+          const toCZ = this.arenaZ - tz;
+          const toCLen = Math.hypot(toCX, toCZ);
+          const hx = toCLen > 0.001 ? tx + (toCX / toCLen) * 2.2 : tx;
+          const hz = toCLen > 0.001 ? tz + (toCZ / toCLen) * 2.2 : tz - 2.2;
+          enemy.x = hx;
+          enemy.y = hz;
+          enemy.vx = 0;
+          enemy.vy = 0;
+          enemy.state = 'telegraph';
+          enemy.telegraphDuration = SKY_JOUST_HOVER_TIME;
+          enemy.stateTimer = SKY_JOUST_HOVER_TIME;
+        }
+      }
+      return;
+    }
+
+    if (this.skyJoustStage === 2) {
+      // Stage 2: 0.45s hover telegraph with bright cyan (#7ef2ff) parry cue.
+      enemy.state = 'telegraph';
+      enemy.stateTimer = Math.max(0, this.skyJoustStageTimer);
+      enemy.vx = 0;
+      enemy.vy = 0;
+      enemy.attackHitRadius = 0;
+      this.airHeight = SKY_JOUST_HOVER_HEIGHT + Math.sin(u * Math.PI) * 0.65;
+
+      // Gently lead player during the first half of hover, then lock cleanly for readable parry/dodge timing.
+      if (u < 0.50) {
+        let tx = ctx.playerX;
+        let tz = ctx.playerZ;
+        const ox = tx - this.arenaX;
+        const oz = tz - this.arenaZ;
+        const od = Math.hypot(ox, oz);
+        const maxR = Math.max(5.0, this.arenaRadius - 1.5);
+        if (od > maxR && od > 0.0001) {
+          const s = maxR / od;
+          tx = this.arenaX + ox * s;
+          tz = this.arenaZ + oz * s;
+        }
+        this.skyJoustEndX += (tx - this.skyJoustEndX) * Math.min(1, dt * 8.0);
+        this.skyJoustEndZ += (tz - this.skyJoustEndZ) * Math.min(1, dt * 8.0);
+      }
+
+      if (this.skyJoustStageTimer <= 0) {
+        // Enter Stage 3: Anti-air diving plunge straight down toward locked target!
+        this.skyJoustStage = 3;
+        this.skyJoustStageDur = SKY_JOUST_DIVE_TIME;
+        this.skyJoustStageTimer = SKY_JOUST_DIVE_TIME;
+        this.skyJoustStartX = enemy.x;
+        this.skyJoustStartZ = enemy.y;
+        this.moveHitConsumed = false;
+        this.activeMoveHitRadius = move.hitRadius ?? 2.8;
+        enemy.state = 'attack';
+        enemy.attackDuration = SKY_JOUST_DIVE_TIME;
+        enemy.stateTimer = SKY_JOUST_DIVE_TIME;
+      }
+      return;
+    }
+
+    // Stage 3: Anti-air diving plunge finisher (0.22s).
+    enemy.state = 'attack';
+    enemy.stateTimer = Math.max(0, this.skyJoustStageTimer);
+    const diveEase = u * u;
+    enemy.x = this.skyJoustStartX + (this.skyJoustEndX - this.skyJoustStartX) * u;
+    enemy.y = this.skyJoustStartZ + (this.skyJoustEndZ - this.skyJoustStartZ) * u;
+    this.airHeight = SKY_JOUST_HOVER_HEIGHT * (1 - diveEase);
+    const ddx = this.skyJoustEndX - this.skyJoustStartX;
+    const ddz = this.skyJoustEndZ - this.skyJoustStartZ;
+    const dLen = Math.hypot(ddx, ddz) || 1;
+    enemy.vx = (ddx / dLen) * 0.12;
+    enemy.vy = (ddz / dLen) * 0.12;
+
+    if (!this.moveHitConsumed && u >= 0.14) {
+      enemy.attackHitRadius = this.activeMoveHitRadius;
+    } else {
+      enemy.attackHitRadius = 0;
+    }
+
+    if (this.skyJoustStageTimer <= 0) {
+      // Unparried touchdown: impact shockwave ring + 1.15s punish window!
+      this.airHeight = 0;
+      enemy.x = this.skyJoustEndX;
+      enemy.y = this.skyJoustEndZ;
+      enemy.vx = 0;
+      enemy.vy = 0;
+      enemy.attackHitRadius = 0;
+      const dmg = move.damage ?? enemy.damageOverride ?? 22;
+      ctx.hazardPool.spawnShockwaveRing(
+        enemy.x,
+        enemy.y,
+        move.ringMaxRadius ?? 12.2,
+        10.5,
+        0.74,
+        dmg,
+        move.zoneColorHex ?? 0xffd45c,
+      );
+      this.openPunishWindow(enemy, move.punishRecovery ?? 1.15);
+    }
+  }
+
+  /** Configure one high-speed Sky-Joust aerial streak pass and stamp its delayed golden beam lane. */
+  private beginSkyJoustPass(move: BossMoveDef, enemy: Enemy, ctx: BossCombatContext): void {
+    this.skyJoustStage = 1;
+    this.skyJoustStageDur = SKY_JOUST_PASS_TIME;
+    this.skyJoustStageTimer = SKY_JOUST_PASS_TIME;
+
+    const passIdx = this.skyJoustPassIndex;
+    this.skyJoustPassIndex += 1;
+
+    // Rotate ~115 deg each pass so consecutive lanes form crisp crisscrossing corridors through the player.
+    const ang = this.skyJoustPassAngle + passIdx * 2.02;
+    const dirX = Math.cos(ang);
+    const dirZ = Math.sin(ang);
+
+    let passCX = ctx.playerX;
+    let passCZ = ctx.playerZ;
+    const ox = passCX - this.arenaX;
+    const oz = passCZ - this.arenaZ;
+    const od = Math.hypot(ox, oz);
+    const maxCenterOff = Math.max(4.5, this.arenaRadius * 0.52);
+    if (od > maxCenterOff && od > 0.0001) {
+      const s = maxCenterOff / od;
+      passCX = this.arenaX + ox * s;
+      passCZ = this.arenaZ + oz * s;
+    }
+
+    const halfSpan = Math.min(12.5, Math.max(8.5, this.arenaRadius - 1.2));
+    this.skyJoustStartX = passCX - dirX * halfSpan;
+    this.skyJoustStartZ = passCZ - dirZ * halfSpan;
+    this.skyJoustEndX = passCX + dirX * halfSpan;
+    this.skyJoustEndZ = passCZ + dirZ * halfSpan;
+    enemy.x = this.skyJoustStartX;
+    enemy.y = this.skyJoustStartZ;
+
+    const rotY = Math.atan2(dirX, -dirZ);
+    const dmg = move.damage ?? enemy.damageOverride ?? 22;
+    ctx.hazardPool.spawnGroundLine(
+      passCX,
+      passCZ,
+      rotY,
+      move.beamWidth ?? 1.85,
+      halfSpan * 2,
+      move.beamTelegraphTime ?? 1.35,
+      0.24,
+      dmg,
+      move.zoneColorHex ?? 0xffd45c,
+    );
+    ctx.onSkyJoustPass?.(passCX, passCZ);
   }
 
   /** Zero-allocation weighted roll over a move's dynamic combo `branches`. */
