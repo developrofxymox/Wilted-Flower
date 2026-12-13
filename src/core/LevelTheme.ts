@@ -7,18 +7,59 @@ import { getLevelDefinition, LEVEL_DEFINITIONS, type LevelDefinition } from '../
  * any colour-space ambiguity.
  */
 export interface PaletteConfig {
+  // Sky, Fog & Ground
+  asciiVoidColor: string;
+  fogColor: string;
+  groundColor: string;
+  pathColor: string;
+  // Lighting
+  sunColor: string;
+  ambientColor: string;
+  skyFillColor: string;
+  hemiGroundColor: string;
+  bloomTint: string;
+  dungeonTorchColor: string;
+  dungeonAmbientColor: string;
+  // Flora & Grass
   foliageBase: string;
   foliageTip: string;
-  sunColor: string;
-  skyFillColor: string;
-  groundColor: string;
-  asciiVoidColor: string;
-  bloomTint: string;
-  /** Base tint for river / bay water (river levels only). */
+  flowerColor: string;
+  flowerAccentColor: string;
+  treeFoliageColor: string;
+  treeBarkColor: string;
+  // Water & Weather
   waterColor: string;
-  /** Tint multiplied into non-emissive building / prop / stone albedos. */
+  waterDeepColor: string;
+  weatherTintColor: string;
+  // Architecture & Stone
   structureColor: string;
+  rockColor: string;
 }
+
+const DEFAULT_PALETTE_FALLBACKS: PaletteConfig = {
+  asciiVoidColor: '#04070c',
+  fogColor: '#1e2c3e',
+  groundColor: '#020504',
+  pathColor: '#36322c',
+  sunColor: '#c8d6eb',
+  ambientColor: '#506782',
+  skyFillColor: '#506782',
+  hemiGroundColor: '#16222c',
+  bloomTint: '#c8dcf8',
+  dungeonTorchColor: '#ff7a2e',
+  dungeonAmbientColor: '#48526a',
+  foliageBase: '#307047',
+  foliageTip: '#0b2014',
+  flowerColor: '#b8d0e6',
+  flowerAccentColor: '#8ca6bd',
+  treeFoliageColor: '#346648',
+  treeBarkColor: '#2d2722',
+  waterColor: '#122233',
+  waterDeepColor: '#071019',
+  weatherTintColor: '#8da8c6',
+  structureColor: '#c0cfe0',
+  rockColor: '#7a8694',
+};
 
 /** The palette channel keys exposed by the HSV colour wheel. */
 export type PaletteChannel = keyof PaletteConfig;
@@ -67,8 +108,12 @@ export function buildThemeFromDefinition(def: LevelDefinition): LevelTheme {
   };
 }
 
-export const ACT1_THEME: LevelTheme = buildThemeFromDefinition(LEVEL_DEFINITIONS[0]);
-export const ACT2_THEME: LevelTheme = buildThemeFromDefinition(LEVEL_DEFINITIONS[2]);
+export const ACT1_THEME: LevelTheme = buildThemeFromDefinition(
+  getLevelDefinition('act1_hollow') ?? LEVEL_DEFINITIONS[0],
+);
+export const ACT2_THEME: LevelTheme = buildThemeFromDefinition(
+  getLevelDefinition('act3_wheatfield') ?? LEVEL_DEFINITIONS[0],
+);
 
 export function getLevelTheme(id: string): LevelTheme {
   const def = getLevelDefinition(id);
@@ -87,6 +132,9 @@ export function hexToColor(hex: string, out?: THREE.Color): THREE.Color {
 }
 
 /** Deep-clone a palette so live edits never mutate the immutable presets. */
-export function clonePalette(palette: PaletteConfig): PaletteConfig {
-  return { ...palette };
+export function clonePalette(palette: Partial<PaletteConfig>): PaletteConfig {
+  return {
+    ...DEFAULT_PALETTE_FALLBACKS,
+    ...palette,
+  };
 }

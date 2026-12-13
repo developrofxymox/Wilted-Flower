@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { FrameContext, IRenderLayer, InputState } from './types';
 import { InputManager } from './InputManager';
+import { formatKeyCode, type KeybindAction } from './Keybinds';
 import { CollisionSystem } from './CollisionSystem';
 import { PlayerStats } from './PlayerStats';
 import { EnemyManager } from './EnemyManager';
@@ -21,6 +22,7 @@ import {
   syncV2SurfacePlayer,
 } from '../rendering/ProceduralNormals';
 import { Player3D } from '../rendering/Player3D';
+import { MAX_GRASS_ACTORS } from '../rendering/GrassLayer';
 import { Weapon } from '../rendering/Weapon';
 import type { WeaponAssetId } from '../rendering/Weapons';
 import { EnemyLayer } from '../rendering/EnemyLayer';
@@ -31,6 +33,7 @@ import type { CustomLevelListItem, ModalServices, PlaytestTuning } from '../ui/I
 import { StartScreen } from '../ui/StartScreen';
 import { DeathScreen } from '../ui/DeathScreen';
 import { VictoryScreen } from '../ui/VictoryScreen';
+import { TutorialOverlay } from '../ui/TutorialOverlay';
 import { InventorySystem } from './InventorySystem';
 import { WORLD_BOUNDS, PLAYER_RADIUS } from './world';
 import type { TerrainGrid } from './TerrainGrid';
@@ -165,6 +168,7 @@ export class Engine {
   private readonly startScreen: StartScreen;
   private readonly deathScreen: DeathScreen;
   private readonly victoryScreen: VictoryScreen;
+  private readonly tutorialOverlay: TutorialOverlay;
   public readonly stats = new PlayerStats();
   public readonly hazardPool = new HazardPool();
   public readonly enemies: EnemyManager;
@@ -177,6 +181,7 @@ export class Engine {
 
   // Nocturnal lighting rig.
   private readonly moonLight: THREE.DirectionalLight;
+  private readonly ambientLight: THREE.AmbientLight;
   private readonly hemiLight: THREE.HemisphereLight;
   private readonly lanternLight: THREE.PointLight;
 
@@ -206,6 +211,7 @@ export class Engine {
   private readonly reflPosY: number[] = [];
   private readonly reflStack: THREE.Object3D[] = [];
   private readonly characterObjectsScratch: THREE.Object3D[] = [];
+  private readonly grassActorsScratch = new Float32Array(MAX_GRASS_ACTORS * 4);
   private readonly worldPickScratch = { x: 0, y: 0 };
   private readonly aimScratch = { x: 0, y: 0 };
   private readonly postRenderParams: AsciiPostRenderParams;
@@ -267,6 +273,11 @@ export class Engine {
   private deathContext: string | null = null;
   private levelHadBoss = false;
   private bossDefeated = false;
+  private bossDefeatHandled = false;
+  private isTutorialLevel = false;
+  private tutorialWalkTime = 0;
+  private tutorialSprintTime = 0;
+  private tutorialPortalActivated = false;
   private portalTransitionPending = false;
   private isTransitioning = false;
   private levelTransitionPhase:
@@ -285,14 +296,31 @@ export class Engine {
   private potionCooldown = 0;
   private potionPulseTimer = 0;
 
-  // Persistent boss-rush run boons & run timer (survive across Levels 1 -> 5; reset on fresh run).
+  // Persistent boss-rush run boons, run timer, pre-boss Ember Brazier checkpoint & per-boss death tracking.
   private readonly claimedBoons = new Set<DungeonBoonKind>();
+  private readonly bossDeaths: Record<string, number> = {};
+  private activeCheckpointLevelId: string | null = null;
+  private activeCheckpointX = 0;
+  private activeCheckpointZ = 0;
+  private checkpointRespawnPhase: 'none' | 'fade_out' | 'fade_in' = 'none';
+  private checkpointRespawnTimer = 0;
   private foundRoninShrine = false;
   private runElapsedSeconds = 0;
   private victoryDelayTimer = 0;
   private cachedBossSubKey = '';
   private cachedBossSubPhase = -1;
   private cachedBossSubtitle = '';
+  private lastSyncedWeaponId = '';
+  private lastSyncedArmorId = '';
+  private lastSyncedBoonCount = -1;
+  private lastInteractCacheKey = '';
+  private lastInteractCachePrompt: string | null = null;
+  private lastShadowSunX = NaN;
+  private lastShadowSunY = NaN;
+  private lastShadowSunZ = NaN;
+  private lastShadowRSnap = NaN;
+  private lastShadowUSnap = NaN;
+  private lastShadowFSnap = NaN;
   /** Smooth 0..1 camera breathing pull-back when standing inside a boss arena. */
   private arenaZoomBlend = 0;
 
@@ -311,6 +339,7 @@ export class Engine {
     | 'boon'
     | 'puzzle'
     | 'roadside_shrine'
+    | 'brazier'
     | null = null;
   private loreEchoActive = false;
   private loreEchoTimer = 0;
@@ -419,6 +448,9 @@ export class Engine {
 
     // Cool silver-slate sky fill with readable dark-slate ground bounce so
     // shadowed faces of cottages, piers, and castle walls keep legible relief.
+    this.ambientLight = new THREE.AmbientLight(0x506782, 0.16);
+    this.scene.add(this.ambientLight);
+
     this.hemiLight = new THREE.HemisphereLight(0x6d88a8, 0x1c2a33, 0.68);
     this.scene.add(this.hemiLight);
 
@@ -467,6 +499,7 @@ export class Engine {
 
     this.hud = new Hud(container);
     this.dialogueBox = new DialogueBox(container);
+    this.tutorialOverlay = new TutorialOverlay(container, this.input.getKeybinds());
 
     // Apply persisted playtest tuning before the first level load resets stats.
     this.applyTuning(this.loadTuning());
@@ -498,6 +531,10 @@ export class Engine {
       {
         getCameraLeanEnabled: () => this.cameraLeanEnabled,
         setCameraLeanEnabled: (enabled) => this.setCameraLeanEnabled(enabled),
+        getKeybinds: () => this.input.getKeybinds(),
+        setKeybind: (action, code) => this.setKeybind(action, code),
+        resetKeybinds: () => this.resetKeybinds(),
+        setInputSuspended: (suspended) => this.input.setInputSuspended(suspended),
       },
       {
         getActiveLevelId: () => this.activeTheme.id,
@@ -512,6 +549,8 @@ export class Engine {
       services,
     );
 
+    this.syncKeybindUi();
+
     this.startScreen = new StartScreen(container, {
       onSelectLevel: (id) => {
         if (id === 'act1_hollow') {
@@ -520,6 +559,7 @@ export class Engine {
         this.loadLevel(id);
       },
       onOpenOptions: () => this.openModalFromTitle('settings'),
+      onOpenControls: () => this.openModalFromTitle('controls'),
       onOpenAssets: () => this.openModalFromTitle('assets'),
       getCustomLevels: () => this.getCustomLevels(),
     });
@@ -726,13 +766,36 @@ export class Engine {
     this.postProcess.invalidateSceneCache();
   }
 
-  /** Clear persistent run boons & timer when beginning a brand-new boss-rush run. */
+  /** Clear persistent run boons, per-boss death counters & timer when beginning a brand-new boss-rush run. */
   public resetRunBoons(): void {
     this.claimedBoons.clear();
+    for (const key in this.bossDeaths) {
+      delete this.bossDeaths[key];
+    }
+    this.activeCheckpointLevelId = null;
+    this.checkpointRespawnPhase = 'none';
+    this.checkpointRespawnTimer = 0;
     this.foundRoninShrine = false;
     this.runElapsedSeconds = 0;
     this.victoryDelayTimer = 0;
     this.applyRunBoonsToStats(false);
+  }
+
+  /** Persistent per-boss death count for a specific level (or total across all bosses when omitted). */
+  public getBossDeaths(levelId?: string): number {
+    if (levelId !== undefined) {
+      return this.bossDeaths[levelId] ?? 0;
+    }
+    let total = 0;
+    for (const key in this.bossDeaths) {
+      total += this.bossDeaths[key];
+    }
+    return total;
+  }
+
+  /** Readonly per-level boss death counter map (Ending III data hook, persists across retries). */
+  public getBossDeathCounts(): Readonly<Record<string, number>> {
+    return this.bossDeaths;
   }
 
   /** Whether the player has visited Level 3's Buried Shrine (alters Ronin's opening standoff line). */
@@ -762,6 +825,13 @@ export class Engine {
     this.deathScreenActive = false;
     this.victoryScreenActive = false;
     this.bossDefeated = false;
+    this.bossDefeatHandled = false;
+    this.isTutorialLevel = data.id === 'act0_tutorial';
+    this.tutorialWalkTime = 0;
+    this.tutorialSprintTime = 0;
+    this.tutorialPortalActivated = false;
+    this.tutorialOverlay.setActive(this.isTutorialLevel);
+    this.tutorialOverlay.setSuppressed(false);
     this.victoryDelayTimer = 0;
     this.cachedBossSubKey = '';
     this.cachedBossSubPhase = -1;
@@ -773,6 +843,11 @@ export class Engine {
     this.savedOutdoorRenderConfig = null;
     this.dungeonFadePhase = 'none';
     this.dungeonFadeTimer = 0;
+    this.checkpointRespawnPhase = 'none';
+    this.checkpointRespawnTimer = 0;
+    if (this.activeCheckpointLevelId !== data.id) {
+      this.activeCheckpointLevelId = null;
+    }
     this.activeDungeonInteract = null;
     this.dismissLoreEcho();
     this.hud.hideBossDialogue();
@@ -908,30 +983,65 @@ export class Engine {
     this.syncPalette();
   }
 
-  /** Push the live palette into lights, post-process and foliage. */
+  /** Push the live palette into lights, post-process, foliage, water, weather & structures. */
   private syncPalette(): void {
     const p = this.activePalette;
     const sunColor = hexToColor(p.sunColor);
+    const ambientColor = hexToColor(p.ambientColor);
     const skyFillColor = hexToColor(p.skyFillColor);
+    const hemiGroundColor = hexToColor(p.hemiGroundColor);
     const groundColor = hexToColor(p.groundColor);
+    const pathColor = hexToColor(p.pathColor);
+    const fogColor = hexToColor(p.fogColor);
+    const weatherTintColor = hexToColor(p.weatherTintColor);
+    const flowerColor = hexToColor(p.flowerColor);
+    const flowerAccentColor = hexToColor(p.flowerAccentColor);
 
-    this.moonLight.color.copy(sunColor);
-    this.hemiLight.color.copy(skyFillColor);
-    this.hemiLight.groundColor.copy(
-      this.activeTheme.hemiGroundColor
-        ? hexToColor(this.activeTheme.hemiGroundColor)
-        : groundColor,
-    );
-    this.postProcess.setBgColor(hexToColor(p.asciiVoidColor));
+    // Keep overlapping renderConfig color fields synchronized so Copy Level Preset & setConfig stay consistent.
+    this.renderConfig.groundColor = p.groundColor;
+    this.renderConfig.overallLightColor = p.sunColor;
+    this.renderConfig.ambientTintColor = p.ambientColor;
+    this.renderConfig.grassBaseColor = p.foliageBase;
+    this.renderConfig.grassTipColor = p.foliageTip;
+    this.renderConfig.flowerColor = p.flowerColor;
+    this.renderConfig.flowerAccentColor = p.flowerAccentColor;
+
+    if (this.inDungeon) {
+      const dungeonAmb = hexToColor(p.dungeonAmbientColor);
+      this.ambientLight.color.copy(dungeonAmb);
+      this.ambientLight.intensity = 0.36;
+      this.hemiLight.color.copy(dungeonAmb).multiplyScalar(0.65);
+      this.hemiLight.groundColor.copy(dungeonAmb).multiplyScalar(0.35);
+      this.moonLight.color.copy(sunColor).lerp(dungeonAmb, 0.55);
+      this.postProcess.setBgColor(this.cryptVoidColorScratch);
+      syncV2SurfaceLighting(this.moonLight.color, dungeonAmb, this.sunOffset);
+    } else {
+      this.moonLight.color.copy(sunColor);
+      this.ambientLight.color.copy(ambientColor);
+      this.ambientLight.intensity = 0.16;
+      this.hemiLight.color.copy(skyFillColor);
+      this.hemiLight.groundColor.copy(hemiGroundColor);
+      this.postProcess.setBgColor(hexToColor(p.asciiVoidColor));
+      syncV2SurfaceLighting(sunColor, ambientColor, this.sunOffset);
+    }
+
     this.postProcess.setGroundColor(groundColor);
     this.postProcess.setBloomTint(hexToColor(p.bloomTint));
-    syncV2SurfaceLighting(sunColor, skyFillColor, this.sunOffset);
+    this.postProcess.setMistColor(fogColor);
+    this.postProcess.setWaterVoidColor(hexToColor(p.waterDeepColor));
+
     this.levelManager?.setFoliageColors(hexToColor(p.foliageBase), hexToColor(p.foliageTip));
-    this.levelManager?.setLightingColors(sunColor, skyFillColor);
+    this.levelManager?.setFlowerColors(flowerColor, flowerAccentColor);
+    this.levelManager?.setTreeColors(p.treeFoliageColor, p.treeBarkColor);
+    this.levelManager?.setLightingColors(sunColor, ambientColor);
+    this.levelManager?.setFogAndWeatherColors(fogColor, weatherTintColor);
     this.levelManager?.setKeyLightDir(this.sunOffset);
     this.levelManager?.setGroundColor(groundColor);
-    this.levelManager?.setWaterColor(p.waterColor);
+    this.levelManager?.setPathColor(pathColor);
+    this.levelManager?.setWaterColors(p.waterColor, p.waterDeepColor);
     this.levelManager?.setStructureColor(p.structureColor);
+    this.levelManager?.setRockColor(p.rockColor);
+    this.levelManager?.setDungeonTorchColor(p.dungeonTorchColor);
   }
 
   /** Close the inventory modal (used by the level selector). */
@@ -1025,6 +1135,9 @@ export class Engine {
     this.triggerHitstop(HITSTOP_PARRY);
     this.triggerShake(0.24, 0.16);
     this.parryFlashTimer = PARRY_FLASH_DURATION;
+    if (this.isTutorialLevel && this.tutorialOverlay.completeStep('parry')) {
+      this.hud.showToast('Parry mastered!');
+    }
   }
 
   /** Melee-only parry payoff: outward camera punch + subtle clash recoil (or heavy steel pushback) + clang. */
@@ -1226,6 +1339,33 @@ export class Engine {
     }
   }
 
+  private setKeybind(action: KeybindAction, code: string): void {
+    this.input.setKeybind(action, code);
+    this.syncKeybindUi();
+  }
+
+  private resetKeybinds(): void {
+    this.input.resetKeybinds();
+    this.syncKeybindUi();
+  }
+
+  private syncKeybindUi(): void {
+    const binds = this.input.getKeybinds();
+    this.hud.setKeybinds(binds);
+    this.dialogueBox.setContinueKeyLabel(formatKeyCode(binds.interact));
+    this.tutorialOverlay.setKeybinds(binds);
+    this.lastInteractCacheKey = '';
+    this.lastInteractCachePrompt = null;
+  }
+
+  private getInteractKeyLabel(): string {
+    return formatKeyCode(this.input.getKeybinds().interact);
+  }
+
+  private getDashKeyLabel(): string {
+    return formatKeyCode(this.input.getKeybinds().dash);
+  }
+
   /** Whether the camera sways/leans into A/D strafing (default: off). */
   public getCameraLeanEnabled(): boolean {
     return this.cameraLeanEnabled;
@@ -1299,7 +1439,8 @@ export class Engine {
     this.clock.start();
     const tick = () => {
       this.rafId = requestAnimationFrame(tick);
-      const dt = Math.min(this.clock.getDelta(), 0.05);
+      const rawDt = this.clock.getDelta();
+      const dt = Number.isFinite(rawDt) && rawDt > 0 ? Math.min(rawDt, 0.05) : 1 / 60;
       const elapsed = this.clock.getElapsedTime();
 
       this.update(dt, elapsed);
@@ -1321,7 +1462,9 @@ export class Engine {
       }
 
       this.renderPlayerReflection();
-      this.syncGrassDirectionalShadow();
+      if (!this.inDungeon) {
+        this.syncGrassDirectionalShadow();
+      }
 
       // Multi-tier Engine V2.2 render pipeline: skip outdoor grass, canopy, water, fog & weather
       // while inside an off-map Mini-Dungeon chamber so zero GPU work is wasted underground.
@@ -1489,7 +1632,6 @@ export class Engine {
     const material = mesh?.material as THREE.ShaderMaterial | undefined;
     if (material?.uniforms) {
       material.uniforms.uPlayerReflectionTex.value = this.playerReflectionRT.texture;
-      this.renderer.getDrawingBufferSize(this.reflectionSize);
       (material.uniforms.uScreenResolution.value as THREE.Vector2).set(
         this.reflectionSize.x,
         this.reflectionSize.y,
@@ -1500,6 +1642,11 @@ export class Engine {
   private update(dt: number, elapsed: number): void {
     const state = this.input.getState();
     const screenPaused = this.startScreenActive || this.deathScreenActive || this.victoryScreenActive;
+    if (this.isTutorialLevel) {
+      this.tutorialOverlay.setSuppressed(
+        screenPaused || this.inventoryOpen || this.dialogueOpen || this.isTransitioning,
+      );
+    }
 
     // Camera zoom (scroll in / out), paused while a modal, transition, or screen is open.
     const wheel = this.input.takeWheelDelta();
@@ -1538,6 +1685,12 @@ export class Engine {
       this.drainGameplayInput();
       this.input.consumeHeal();
       this.input.consumeInventory();
+    } else if (this.checkpointRespawnPhase !== 'none') {
+      // Smooth 0.35s fade-to-black instant boss-door respawn at the kindled Ember Brazier.
+      this.drainGameplayInput();
+      this.input.consumeHeal();
+      this.input.consumeInventory();
+      this.updateCheckpointRespawn(dt);
     } else if (this.dungeonFadePhase !== 'none') {
       // Smooth 0.30s fade-to-black archway teleport into/out of the off-map Mini-Dungeon.
       this.drainGameplayInput();
@@ -1598,6 +1751,10 @@ export class Engine {
     ctx.input = state;
     ctx.corruption = this.progression.corruption / 100;
     ctx.virtue = this.progression.virtue / 100;
+
+    if (!this.inDungeon) {
+      this.syncGrassActors(state);
+    }
 
     for (let i = 0; i < this.layers.length; i++) {
       this.layers[i].update(ctx);
@@ -1784,14 +1941,26 @@ export class Engine {
     // Feed corruption to the stats for Blight Dash + move-speed bonuses.
     this.stats.corruption = this.progression.corruption;
 
-    // Wire equipped gear into stats, the sword and enemy combat each frame.
+    // Wire equipped gear into stats, the sword and enemy combat strictly when gear or boons change.
     const combat = this.inventory.getCombatStats();
-    this.stats.applyEquipment(combat.bonusMaxHp, combat.bonusMaxStamina, combat.damageReduction);
-    this.weapon.setCombat(combat.reach, combat.arcHalfAngle);
-    this.player3D.setCombatArc(combat.reach, combat.arcHalfAngle);
-    this.weapon.setTint(combat.weaponTint.r, combat.weaponTint.g, combat.weaponTint.b);
-    this.weapon.setWeaponAsset(`weapon_${this.inventory.equippedWeaponId}` as WeaponAssetId);
-    this.enemies.swordDamage = Math.round(combat.swordDamage * this.getRunDamageMultiplier());
+    const wId = this.inventory.equippedWeaponId;
+    const aId = this.inventory.equippedArmorId;
+    const boonCount = this.claimedBoons.size;
+    if (
+      wId !== this.lastSyncedWeaponId ||
+      aId !== this.lastSyncedArmorId ||
+      boonCount !== this.lastSyncedBoonCount
+    ) {
+      this.lastSyncedWeaponId = wId;
+      this.lastSyncedArmorId = aId;
+      this.lastSyncedBoonCount = boonCount;
+      this.stats.applyEquipment(combat.bonusMaxHp, combat.bonusMaxStamina, combat.damageReduction);
+      this.weapon.setCombat(combat.reach, combat.arcHalfAngle);
+      this.player3D.setCombatArc(combat.reach, combat.arcHalfAngle);
+      this.weapon.setTint(combat.weaponTint.r, combat.weaponTint.g, combat.weaponTint.b);
+      this.weapon.setWeaponAsset(`weapon_${wId}` as WeaponAssetId);
+      this.enemies.swordDamage = Math.round(combat.swordDamage * this.getRunDamageMultiplier());
+    }
 
     // During a boss's pre-fight standoff dialogue, E or Space advances the dialogue line cleanly.
     if (this.enemies.isBossInStandoffDialogue()) {
@@ -1853,6 +2022,18 @@ export class Engine {
     }
 
     const sprinting = state.sprint && canSprint && !this.stats.isDashing;
+
+    if (this.isTutorialLevel) {
+      if (moving) this.tutorialWalkTime += dt;
+      if (moving && sprinting) this.tutorialSprintTime += dt;
+      if (
+        this.tutorialWalkTime >= 0.4 &&
+        this.tutorialSprintTime >= 0.25 &&
+        this.tutorialOverlay.completeStep('move_sprint')
+      ) {
+        this.hud.showToast('Movement & Sprint mastered!');
+      }
+    }
 
     const prevPlayerX = Number.isFinite(this.playerPos.x) ? this.playerPos.x : this.spawnPoint.x;
     const prevPlayerY = Number.isFinite(this.playerPos.y) ? this.playerPos.y : this.spawnPoint.y;
@@ -1971,6 +2152,7 @@ export class Engine {
       this.weapon.parryProgress,
       this.stats.dashProgress,
       this.stats.staggerProgress,
+      this.stats.dodgeIFrameRatio,
     );
 
     // Enemy AI, sword/enemy hits, projectiles, and zero-allocation bullet-hell HazardPool.
@@ -1981,9 +2163,11 @@ export class Engine {
     hp.aimX = aimX;
     hp.aimZ = aimY;
     hp.radius = PLAYER_RADIUS;
-    hp.isDashing = this.stats.isDashing;
+    hp.isDashing = this.stats.isDodgeInvulnerable;
     hp.isParryActive = this.isParryActive(true);
     this.hazardPool.update(dt, hp, this.enemies, this.terrain, this.collision);
+    // Compact any enemies/bosses killed by deflected projectiles immediately on the same frame.
+    this.enemies.compactDeadEnemies();
 
     const prevParryTimer = this.parryActiveTimer;
     this.parryActiveTimer = Math.max(0, this.parryActiveTimer - dt);
@@ -2002,7 +2186,13 @@ export class Engine {
       this.lastBossY = liveBoss.y;
     }
 
-    if (this.levelHadBoss && !this.bossDefeated && !this.enemies.hasAliveGroup('boss')) {
+    if (
+      this.levelHadBoss &&
+      !this.bossDefeatHandled &&
+      !this.bossDefeated &&
+      !this.enemies.hasAliveGroup('boss')
+    ) {
+      this.bossDefeatHandled = true;
       this.bossDefeated = true;
       // Immediately clear every projectile, shockwave ring, bramble, clone, banner, and arena ring post-victory.
       this.hazardPool.clear();
@@ -2037,14 +2227,43 @@ export class Engine {
       }
     }
 
-    // Step into the awakened Sun Seal Portal to transition 1 -> 2 -> 3 -> 4 -> 5 -> Victory banner.
+    // Tutorial Level (`act0_tutorial`): check combat step milestones & awaken Sun Seal Portal once ready.
+    if (this.isTutorialLevel) {
+      const huskAlive = this.enemies.hasAliveGroup('tutorial_melee');
+      const casterAlive = this.enemies.hasAliveGroup('tutorial_ranged');
+      if (!huskAlive && this.tutorialOverlay.completeStep('attack')) {
+        this.hud.showToast('Hollow Husk defeated!');
+      }
+      if (!casterAlive && this.tutorialOverlay.completeStep('parry')) {
+        this.hud.showToast('Ash Caster defeated!');
+      }
+      if (
+        !this.tutorialPortalActivated &&
+        (this.tutorialOverlay.areCoreStepsComplete() || (!huskAlive && !casterAlive))
+      ) {
+        this.tutorialPortalActivated = true;
+        this.levelManager?.activatePortal();
+        const portal = this.levelManager?.getPortalPos();
+        if (portal) {
+          this.enemies.spawnShockwave(portal.x, portal.z, 1.0, 0.93, 0.65);
+        }
+        this.playPotionChime();
+        this.hud.showToast('The Sun Seal awakens — step into the north portal to enter Act I.');
+      }
+    }
+
+    // Step into the awakened Sun Seal Portal to transition Tutorial -> 1 -> 2 -> 3 -> 4 -> 5 -> Victory banner.
     if (
-      this.bossDefeated &&
+      (this.bossDefeated || this.tutorialPortalActivated) &&
       !this.portalTransitionPending &&
       this.levelManager?.isPlayerInPortal(this.playerPos.x, this.playerPos.y)
     ) {
       const nextDef = getNextLevelDefinition(this.activeTheme.id);
       if (nextDef) {
+        if (this.isTutorialLevel) {
+          this.tutorialOverlay.completeStep('ascend');
+          this.resetRunBoons();
+        }
         this.transitionToLevel(nextDef.id);
         return;
       }
@@ -2070,9 +2289,20 @@ export class Engine {
       }
     }
 
-    // Register death once, then hand off to the Death Screen.
+    // Pre-boss Ember Brazier checkpoint: auto-kindle cleanly on approach (<= 4.0 units).
+    if (!this.inDungeon) {
+      const brazierPos = this.levelManager?.getCheckpointBrazierPos();
+      if (brazierPos && !this.levelManager?.isCheckpointBrazierLit()) {
+        const dBrazier = Math.hypot(this.playerPos.x - brazierPos.x, this.playerPos.y - brazierPos.z);
+        if (dBrazier <= 4.0) {
+          this.kindleEmberBrazier(brazierPos.x, brazierPos.z);
+        }
+      }
+    }
+
+    // Register death once: track boss deaths & respawn instantly at kindled Ember Brazier (or Death Screen if unlit).
     if (this.stats.isDead) {
-      this.showDeathScreen();
+      this.handlePlayerDeath();
       return;
     }
 
@@ -2247,14 +2477,35 @@ export class Engine {
     const shadowCam = this.moonLight.shadow.camera;
     const texelSizeX = (shadowCam.right - shadowCam.left) / this.moonLight.shadow.mapSize.x;
     const texelSizeY = (shadowCam.top - shadowCam.bottom) / this.moonLight.shadow.mapSize.y;
-    this.shadowFwd.copy(this.sunOffset).normalize();
-    this.shadowRight.crossVectors(this.worldUp, this.shadowFwd).normalize();
-    this.shadowUp.crossVectors(this.shadowFwd, this.shadowRight).normalize();
+    const sunChanged =
+      this.sunOffset.x !== this.lastShadowSunX ||
+      this.sunOffset.y !== this.lastShadowSunY ||
+      this.sunOffset.z !== this.lastShadowSunZ;
+    if (sunChanged) {
+      this.lastShadowSunX = this.sunOffset.x;
+      this.lastShadowSunY = this.sunOffset.y;
+      this.lastShadowSunZ = this.sunOffset.z;
+      this.shadowFwd.copy(this.sunOffset).normalize();
+      this.shadowRight.crossVectors(this.worldUp, this.shadowFwd).normalize();
+      this.shadowUp.crossVectors(this.shadowFwd, this.shadowRight).normalize();
+    }
 
     this.shadowCenter.set(centerX, 0, -centerY);
     const rSnap = Math.floor(this.shadowCenter.dot(this.shadowRight) / texelSizeX) * texelSizeX;
     const uSnap = Math.floor(this.shadowCenter.dot(this.shadowUp) / texelSizeY) * texelSizeY;
     const fSnap = Math.floor(this.shadowCenter.dot(this.shadowFwd) / texelSizeX) * texelSizeX;
+
+    if (
+      !sunChanged &&
+      rSnap === this.lastShadowRSnap &&
+      uSnap === this.lastShadowUSnap &&
+      fSnap === this.lastShadowFSnap
+    ) {
+      return;
+    }
+    this.lastShadowRSnap = rSnap;
+    this.lastShadowUSnap = uSnap;
+    this.lastShadowFSnap = fSnap;
 
     this.moonLight.target.position
       .set(0, 0, 0)
@@ -2270,11 +2521,85 @@ export class Engine {
     this.moonLight.shadow.updateMatrices(this.moonLight);
   }
 
+  /** Pack the player, NPCs, enemies, bosses, and active clones into GrassLayer's displacement buffer (zero allocs). */
+  private syncGrassActors(state: InputState): void {
+    const lm = this.levelManager;
+    if (!lm) return;
+
+    const buf = this.grassActorsScratch;
+    const px = this.playerPos.x;
+    const py = this.playerPos.y;
+    const moving = Math.hypot(state.moveX, state.moveY) > 0.05;
+
+    // Slot 0: Player (stronger parting while moving, sprinting, or dashing).
+    let count = 0;
+    buf[0] = px;
+    buf[1] = py;
+    buf[2] = this.stats.isDashing ? 2.15 : state.sprint && moving ? 1.85 : 1.65;
+    buf[3] = this.stats.isDashing ? 0.78 : state.sprint && moving ? 0.64 : moving ? 0.54 : 0.44;
+    count = 1;
+
+    const maxRangeSq = 20 * 20;
+
+    // NPCs standing in the meadow part and bend nearby grass blades & wildflowers.
+    const npcs = lm.getNpcEntities();
+    for (let i = 0; i < npcs.length && count < MAX_GRASS_ACTORS; i++) {
+      const npc = npcs[i];
+      const dx = npc.x - px;
+      const dy = npc.y - py;
+      if (dx * dx + dy * dy > maxRangeSq) continue;
+      const base = count * 4;
+      buf[base + 0] = npc.x;
+      buf[base + 1] = npc.y;
+      buf[base + 2] = 1.50;
+      buf[base + 3] = 0.48;
+      count++;
+    }
+
+    // Active enemies & bosses (skip high airborne leaps so flying bosses don't flatten distant ground grass).
+    const enemyList = this.enemies.getEnemies();
+    for (let i = 0; i < enemyList.length && count < MAX_GRASS_ACTORS; i++) {
+      const e = enemyList[i];
+      if (e.hp <= 0) continue;
+      if (e.bossController && e.bossController.airHeightOffset > 1.4) continue;
+      const dx = e.x - px;
+      const dy = e.y - py;
+      if (dx * dx + dy * dy > maxRangeSq) continue;
+      const rawR = this.enemies.getEnemyRadius(e.assetId) * (e.scaleOverride ?? 1.0);
+      const radius = Math.max(1.45, Math.min(2.55, rawR * 1.95));
+      const spd = Math.hypot(e.vx, e.vy);
+      const strength = Math.max(0.46, Math.min(0.76, 0.46 + Math.min(spd, 12) * 0.025));
+      const base = count * 4;
+      buf[base + 0] = e.x;
+      buf[base + 1] = e.y;
+      buf[base + 2] = radius;
+      buf[base + 3] = strength;
+      count++;
+    }
+
+    // Active Blind Gardener Blight Clones.
+    const clones = this.enemies.getBlightClones();
+    for (let i = 0; i < clones.length && count < MAX_GRASS_ACTORS; i++) {
+      const c = clones[i];
+      if (!c.active) continue;
+      const dx = c.x - px;
+      const dy = c.y - py;
+      if (dx * dx + dy * dy > maxRangeSq) continue;
+      const base = count * 4;
+      buf[base + 0] = c.x;
+      buf[base + 1] = c.y;
+      buf[base + 2] = 1.65;
+      buf[base + 3] = 0.52;
+      count++;
+    }
+
+    lm.setGrassActors(buf, count);
+  }
+
   /** Push the primary directional light's shadow map, projection matrix, and bias into GrassLayer each frame. */
   private syncGrassDirectionalShadow(): void {
     const count = this.grassShadowReceivers.length;
     if (count === 0) return;
-    this.moonLight.shadow.updateMatrices(this.moonLight);
     const shadowTex = this.moonLight.shadow.map?.texture ?? null;
     const shadowMat = this.moonLight.shadow.matrix;
     const mapSize = this.moonLight.shadow.mapSize;
@@ -2315,6 +2640,9 @@ export class Engine {
     this.pushbackX = 0;
     this.pushbackY = 0;
     this.levelManager?.triggerWaterSplash(this.playerPos.x, this.playerPos.y, dx, dy);
+    if (this.isTutorialLevel && this.tutorialOverlay.completeStep('dash')) {
+      this.hud.showToast('Double Dash mastered!');
+    }
     return true;
   }
 
@@ -2396,26 +2724,27 @@ export class Engine {
       );
       const boonClaimed = this.claimedBoons.has(activeDef.dungeon.boon);
 
+      const interactKey = this.getInteractKeyLabel();
       if (dExit <= 2.7) {
         this.activeDungeonInteract = 'exit';
-        this.hud.setInteractPrompt('[E] Return to Valley');
+        this.hud.setInteractPrompt(`[${interactKey}] Return to Valley`);
         return;
       }
       if (!boonClaimed && dBoon <= 2.7) {
         this.activeDungeonInteract = 'boon';
         this.hud.setInteractPrompt(
-          `[E] Claim — ${activeDef.dungeon.boonName} (${activeDef.dungeon.boonDescription})`,
+          `[${interactKey}] Claim — ${activeDef.dungeon.boonName} (${activeDef.dungeon.boonDescription})`,
         );
         return;
       }
       if (dLore <= 2.7) {
         this.activeDungeonInteract = 'lore';
-        this.hud.setInteractPrompt(this.loreEchoActive ? '[E] Dismiss' : '[E] Listen');
+        this.hud.setInteractPrompt(this.loreEchoActive ? `[${interactKey}] Dismiss` : `[${interactKey}] Listen`);
         return;
       }
       if (dPuzzle <= 2.7) {
         this.activeDungeonInteract = 'puzzle';
-        this.hud.setInteractPrompt(this.loreEchoActive ? '[E] Dismiss' : '[E] Inspect');
+        this.hud.setInteractPrompt(this.loreEchoActive ? `[${interactKey}] Dismiss` : `[${interactKey}] Inspect`);
         return;
       }
 
@@ -2423,6 +2752,8 @@ export class Engine {
       this.hud.setInteractPrompt(null);
       return;
     }
+
+    const interactKey = this.getInteractKeyLabel();
 
     // Outdoor Multi-Room Crypt entrance archway check (Levels 1 & 2 only).
     const dungeonEntrance = lm.getDungeonEntrance();
@@ -2436,7 +2767,7 @@ export class Engine {
         this.roninInteract = false;
         this.activeDungeonInteract = 'enter';
         lm.setInteractableHighlight(null);
-        this.hud.setInteractPrompt(`[E] Enter — ${activeDef.dungeon.name}`);
+        this.hud.setInteractPrompt(`[${interactKey}] Enter — ${activeDef.dungeon.name}`);
         return;
       }
     }
@@ -2454,9 +2785,35 @@ export class Engine {
         this.activeDungeonInteract = 'roadside_shrine';
         lm.setInteractableHighlight(null);
         this.hud.setInteractPrompt(
-          this.loreEchoActive ? '[E] Dismiss' : '[E] Read Inscription',
+          this.loreEchoActive ? `[${interactKey}] Dismiss` : `[${interactKey}] Read Inscription`,
         );
         return;
+      }
+    }
+    // Outdoor Pre-Boss Ember Brazier checkpoint interaction (kindle or rest to refill HP & flasks).
+    const brazierPos = lm.getCheckpointBrazierPos();
+    if (brazierPos) {
+      const dBrazier = Math.hypot(
+        this.playerPos.x - brazierPos.x,
+        this.playerPos.y - brazierPos.z,
+      );
+      if (dBrazier <= 4.0) {
+        const isLit = lm.isCheckpointBrazierLit();
+        const needsRefill =
+          this.stats.health < this.stats.maxHealth - 0.5 ||
+          this.stats.potions < this.stats.maxPotions;
+        if (!isLit || needsRefill) {
+          this.currentInteract = null;
+          this.roninInteract = false;
+          this.activeDungeonInteract = 'brazier';
+          lm.setInteractableHighlight(null);
+          this.hud.setInteractPrompt(
+            isLit
+              ? `[${interactKey}] Rest at Ember Brazier`
+              : `[${interactKey}] Kindle Ember Brazier`,
+          );
+          return;
+        }
       }
     }
     this.activeDungeonInteract = null;
@@ -2473,12 +2830,12 @@ export class Engine {
       }
     }
 
-    // Active center-arena boss standoff dialogue can be advanced with [E] or [Space].
+    // Active center-arena boss standoff dialogue can be advanced with Interact or Dash.
     if (this.enemies.isBossInStandoffDialogue()) {
       this.currentInteract = null;
       this.roninInteract = false;
       lm.setInteractableHighlight(null);
-      this.hud.setInteractPrompt('[E / Space] Continue');
+      this.hud.setInteractPrompt(`[${interactKey} / ${this.getDashKeyLabel()}] Continue`);
       return;
     }
 
@@ -2494,7 +2851,7 @@ export class Engine {
       this.currentInteract = null;
       this.roninInteract = true;
       lm.setInteractableHighlight(null);
-      this.hud.setInteractPrompt('[E] Speak — The Ronin');
+      this.hud.setInteractPrompt(`[${interactKey}] Speak — The Ronin`);
       return;
     }
     this.roninInteract = false;
@@ -2502,24 +2859,31 @@ export class Engine {
     this.currentInteract = nearest;
     lm.setInteractableHighlight(nearest ? nearest.id : null);
     if (nearest) {
-      this.hud.setInteractPrompt(this.interactPromptFor(nearest));
+      if (this.lastInteractCacheKey !== nearest.id) {
+        this.lastInteractCacheKey = nearest.id;
+        this.lastInteractCachePrompt = this.interactPromptFor(nearest);
+      }
+      this.hud.setInteractPrompt(this.lastInteractCachePrompt);
     } else {
+      this.lastInteractCacheKey = '';
+      this.lastInteractCachePrompt = null;
       this.hud.setInteractPrompt(null);
     }
   }
 
   private interactPromptFor(e: PlacedEntity): string {
+    const key = this.getInteractKeyLabel();
     switch (e.kind) {
       case 'npc': {
         const speaker = this.progression.getDialogueLines(e.assetId).speaker;
-        return `[E] Talk — ${speaker}`;
+        return `[${key}] Talk — ${speaker}`;
       }
       case 'node':
-        return '[E] Absorb Poison Node (+Corruption / Blight Dash)';
+        return `[${key}] Absorb Poison Node (+Corruption / Blight Dash)`;
       case 'shrine':
-        return '[E] Purify Light Shrine (+Virtue / Radiant Burst)';
+        return `[${key}] Purify Light Shrine (+Virtue / Radiant Burst)`;
       default:
-        return '[E] Interact';
+        return `[${key}] Interact`;
     }
   }
 
@@ -2584,6 +2948,24 @@ export class Engine {
       }
       return;
     }
+    if (this.activeDungeonInteract === 'brazier') {
+      const brazierPos = lm?.getCheckpointBrazierPos();
+      if (brazierPos) {
+        if (!lm?.isCheckpointBrazierLit()) {
+          this.kindleEmberBrazier(brazierPos.x, brazierPos.z);
+        } else {
+          this.stats.health = this.stats.maxHealth;
+          this.stats.stamina = this.stats.maxStamina;
+          this.stats.potions = this.stats.maxPotions;
+          this.stats.dashCharges = this.stats.maxDashCharges;
+          this.stats.dashRechargeTimer = 0;
+          this.enemies.spawnShockwave(brazierPos.x, brazierPos.z, 1.0, 0.72, 0.28);
+          this.playPotionChime();
+          this.hud.showToast('Ember Warmth — Health & Flasks Restored');
+        }
+      }
+      return;
+    }
     if (this.activeDungeonInteract === 'boon' && activeDef?.dungeon) {
       this.dismissLoreEcho();
       this.claimDungeonBoon(
@@ -2612,17 +2994,20 @@ export class Engine {
     switch (e.kind) {
       case 'npc':
         this.openNpcDialogue(e);
+        if (this.isTutorialLevel) this.tutorialOverlay.completeStep('interact');
         break;
       case 'node':
         if (this.progression.absorbPoisonNode(e.id)) {
           lm.absorbPoisonNode(e.id);
           this.hud.showToast('Absorbed Poison Node — the Blight surges within you.');
+          if (this.isTutorialLevel) this.tutorialOverlay.completeStep('interact');
         }
         break;
       case 'shrine':
         if (this.progression.purifyLightShrine(e.id)) {
           lm.purifyShrine(e.id);
           this.hud.showToast('Light Shrine purified — warm light floods through you.');
+          if (this.isTutorialLevel) this.tutorialOverlay.completeStep('interact');
         }
         break;
       default:
@@ -2776,11 +3161,14 @@ export class Engine {
     this.renderConfig.blackBloomStrength = 0.72;
     this.renderConfig.whiteBloomStrength = 0.65;
 
+    const dungeonAmb = hexToColor(this.activePalette.dungeonAmbientColor);
     this.moonLight.intensity = 0.45;
-    this.moonLight.color.set('#7a6a58');
+    this.moonLight.color.set('#7a6a58').lerp(dungeonAmb, 0.45);
+    this.ambientLight.color.copy(dungeonAmb);
+    this.ambientLight.intensity = 0.36;
     this.hemiLight.intensity = 0.60;
-    this.hemiLight.color.set('#2e241a');
-    this.hemiLight.groundColor.set('#1e1710');
+    this.hemiLight.color.copy(dungeonAmb).multiplyScalar(0.65);
+    this.hemiLight.groundColor.copy(dungeonAmb).multiplyScalar(0.35);
     this.lanternLight.intensity = 2.6;
     this.lanternLight.distance = 10.5;
     this.postProcess.setBgColor(this.cryptVoidColorScratch);
@@ -2840,7 +3228,12 @@ export class Engine {
   }
 
   private openNpcDialogue(e: PlacedEntity): void {
-    const data = this.progression.getDialogueLines(e.assetId);
+    let dialogueKey = e.assetId;
+    if (this.isTutorialLevel) {
+      if (e.assetId === 'npc_lantern_keeper') dialogueKey = 'npc_tutorial_keeper';
+      else if (e.assetId === 'npc_herbalist') dialogueKey = 'npc_tutorial_herbalist';
+    }
+    const data = this.progression.getDialogueLines(dialogueKey);
     this.dialogueBox.open(data);
     this.dialogueOpen = true;
 
@@ -2900,10 +3293,104 @@ export class Engine {
     this.deathContext = text;
   }
 
-  /** Open the Settings / Assets modal from the Title Screen. */
-  private openModalFromTitle(tab: 'settings' | 'assets'): void {
+  /** Open the Settings / Controls / Assets modal from the Title Screen. */
+  private openModalFromTitle(tab: 'settings' | 'controls' | 'assets'): void {
     this.inventoryOpen = true;
     this.inventoryModal.openTo(tab);
+  }
+
+  /** Ignite the level's pre-boss Ember Brazier, save checkpoint, refill HP/flasks, and toast the HUD. */
+  private kindleEmberBrazier(bx: number, bz: number): void {
+    this.levelManager?.setCheckpointBrazierLit(true);
+    this.activeCheckpointLevelId = this.activeTheme.id;
+    // Place respawn point slightly toward center of the run-up so the player never overlaps the brazier plinth.
+    const arena = this.levelManager?.getBossArena();
+    const towardCenterX = arena ? (arena.x >= bx ? 1.8 : -1.8) : 1.8;
+    this.activeCheckpointX = bx + towardCenterX;
+    this.activeCheckpointZ = bz - 0.5;
+
+    this.stats.health = this.stats.maxHealth;
+    this.stats.stamina = this.stats.maxStamina;
+    this.stats.potions = this.stats.maxPotions;
+    this.stats.dashCharges = this.stats.maxDashCharges;
+    this.stats.dashRechargeTimer = 0;
+
+    this.enemies.spawnShockwave(bx, bz, 1.0, 0.72, 0.28);
+    this.playPotionChime();
+    this.hud.showToast('Ember Kindled — Checkpoint Reached');
+  }
+
+  /** Handle player death: record per-boss death count and either instant-respawn at checkpoint or open Death Screen. */
+  private handlePlayerDeath(): void {
+    if (this.enemies.isBossAggroed() || this.deathContext !== null) {
+      const lvlId = this.activeTheme.id;
+      this.bossDeaths[lvlId] = (this.bossDeaths[lvlId] ?? 0) + 1;
+    }
+
+    const hasLitCheckpoint =
+      !this.inDungeon &&
+      this.activeCheckpointLevelId === this.activeTheme.id &&
+      this.levelManager?.isCheckpointBrazierLit() === true;
+
+    if (hasLitCheckpoint) {
+      this.beginCheckpointRespawn();
+      return;
+    }
+
+    this.showDeathScreen();
+  }
+
+  private beginCheckpointRespawn(): void {
+    if (this.checkpointRespawnPhase !== 'none') return;
+    this.checkpointRespawnPhase = 'fade_out';
+    this.checkpointRespawnTimer = 0;
+    this.victoryDelayTimer = 0;
+    this.hud.hideBossDialogue();
+    this.hud.setInteractPrompt(null);
+    this.drainGameplayInput();
+  }
+
+  private updateCheckpointRespawn(dt: number): void {
+    const FADE_DUR = 0.35;
+    this.checkpointRespawnTimer += dt;
+    if (this.checkpointRespawnPhase === 'fade_out') {
+      const alpha = Math.min(1, this.checkpointRespawnTimer / FADE_DUR);
+      this.hud.setFadeAlpha(alpha);
+      if (this.checkpointRespawnTimer >= FADE_DUR) {
+        this.completeCheckpointRespawn();
+        this.checkpointRespawnPhase = 'fade_in';
+        this.checkpointRespawnTimer = 0;
+      }
+    } else if (this.checkpointRespawnPhase === 'fade_in') {
+      const alpha = Math.max(0, 1 - this.checkpointRespawnTimer / FADE_DUR);
+      this.hud.setFadeAlpha(alpha);
+      if (this.checkpointRespawnTimer >= FADE_DUR) {
+        this.checkpointRespawnPhase = 'none';
+        this.checkpointRespawnTimer = 0;
+        this.hud.setFadeAlpha(0);
+      }
+    }
+  }
+
+  private completeCheckpointRespawn(): void {
+    this.deathContext = null;
+    this.bossDefeated = false;
+    this.bossDefeatHandled = false;
+    this.resetCombatState();
+    this.applyRunBoonsToStats(false);
+    this.stats.health = this.stats.maxHealth;
+    this.stats.stamina = this.stats.maxStamina;
+    this.stats.potions = this.stats.maxPotions;
+    this.stats.dashCharges = this.stats.maxDashCharges;
+    this.stats.dashRechargeTimer = 0;
+
+    this.setPlayerPosition(this.activeCheckpointX, this.activeCheckpointZ);
+    const arena = this.levelManager?.getBossArena();
+    if (arena) {
+      this.enemies.resetBossToStandoff(arena.x, arena.z);
+    }
+    this.hud.hideBossDialogue();
+    this.drainGameplayInput();
   }
 
   /** Show the Death Screen with an optional death-context subtitle. */
@@ -2919,6 +3406,9 @@ export class Engine {
   private showVictoryScreen(): void {
     this.victoryScreenActive = true;
     this.victoryDelayTimer = 0;
+    this.hitstopTimer = 0;
+    this.hazardPool.clear();
+    this.enemies.clearBossSummons();
     this.hud.hideBossDialogue();
     this.hud.setVisible(false);
     this.drainGameplayInput();
@@ -2965,6 +3455,9 @@ export class Engine {
     this.deathScreenActive = false;
     this.victoryScreenActive = false;
     this.dungeonFadePhase = 'none';
+    this.checkpointRespawnPhase = 'none';
+    this.checkpointRespawnTimer = 0;
+    this.activeCheckpointLevelId = null;
     this.victoryDelayTimer = 0;
     this.dismissLoreEcho();
     this.hud.hideBossDialogue();
@@ -3189,6 +3682,7 @@ export class Engine {
     this.weapon.dispose();
     this.hud.dispose();
     this.dialogueBox.dispose();
+    this.tutorialOverlay.dispose();
     this.inventoryModal.dispose();
     this.startScreen.dispose();
     this.deathScreen.dispose();
@@ -3196,11 +3690,18 @@ export class Engine {
     for (const layer of this.layers) {
       layer.dispose();
     }
+    this.terrain?.dispose();
+    this.terrain = null;
     this.hazardPool.dispose();
     this.postProcess.dispose();
     this.atlas.dispose();
     disposeProceduralNormals();
     this.playerReflectionRT.dispose();
+    if (this.audioContext) {
+      void this.audioContext.close();
+      this.audioContext = null;
+      this.clangNoiseBuffer = null;
+    }
     this.renderer.dispose();
   }
 }

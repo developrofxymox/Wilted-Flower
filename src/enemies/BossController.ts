@@ -299,6 +299,11 @@ const PUSHBACK_RING_IMPULSE = 42.0;
 const STANDOFF_LINE_HOLD_SECONDS = 2.8;
 const STANDOFF_READY_BEAT_SECONDS = 0.45;
 
+/** Unified Deep Crimson (#ff3b2f) for all unparryable damage zones, shockwaves, beams & meteors. */
+const UNPARRYABLE_CRIMSON_HEX = 0xff3b2f;
+/** Unified Cool Silver-White (#dce8f5) for all non-damaging spacing utility pushbacks. */
+const UTILITY_SILVER_HEX = 0xdce8f5;
+
 /** Pre-allocated synthetic non-damaging AOE pushback pulse shared across all bosses. */
 const BOSS_PUSHBACK_PULSE_MOVE: BossMoveDef = {
   id: '__pushback_pulse',
@@ -315,7 +320,7 @@ const BOSS_PUSHBACK_PULSE_MOVE: BossMoveDef = {
   damage: 0,
   hitRadius: 0,
   ringMaxRadius: 8.4,
-  zoneColorHex: 0xe6f0ff,
+  zoneColorHex: UTILITY_SILVER_HEX,
 };
 
 /** Pre-allocated synthetic agile backstep-dash (6-8 units) shared across all bosses. */
@@ -443,11 +448,11 @@ export class BossController {
   private sunClockStartZ = 0;
   private hasActiveClones = false;
 
-  // Boss 3 (The Ronin) flowing swordplay & Touhou spell-card wave trackers (zero allocations).
+  // Universal flowing swordplay & Touhou spell-card wave trackers across all 5 bosses (zero allocations).
   private swingDir: 1 | -1 = 1;
   private comboChainIndex = 0;
   private isChainedTransition = false;
-  private lastMoveWasRoninFlow = false;
+  private lastMoveAnimKind: 'none' | 'ronin_flow' | 'slash' | 'thrust' | 'slam' | 'spiral_cast' = 'none';
   private danmakuWaveRemaining = 0;
   private danmakuWaveAccum = 0;
   private danmakuWaveIndex = 0;
@@ -678,10 +683,18 @@ export class BossController {
     return this.activeMove?.crimsonToAmberFlash === true;
   }
 
-  /** True when executing a high-spectacle crimson-gold cast (`lane_web` or `meteor_shower`). */
+  /** True when executing a high-spectacle unparryable cast (`lane_web` or `meteor_shower`). */
   public get isCurrentMoveCrimsonGoldCast(): boolean {
     const k = this.activeMove?.attackKind;
     return k === 'lane_web' || k === 'meteor_shower';
+  }
+
+  /** True when executing a non-damaging spacing utility move (AOE pushback pulse or Pommel Shove). */
+  public get isCurrentMoveUtilityPulse(): boolean {
+    const m = this.activeMove;
+    if (!m) return false;
+    if (m.attackKind === 'pushback_pulse') return true;
+    return (m.shoveImpulse ?? 0) > 0 && (m.damage ?? 0) <= 0;
   }
 
   /** Notify the boss that the player just drank a healing flask so it can queue a punisher. */
@@ -788,7 +801,7 @@ export class BossController {
     this.multiBeamRemaining = 0;
     this.meteorRemaining = 0;
     this.danmakuWaveRemaining = 0;
-    this.lastMoveWasRoninFlow = false;
+    this.lastMoveAnimKind = 'none';
     this.isChainedTransition = false;
     this.airHeight = 0;
     enemy.state = 'recover';
@@ -908,7 +921,7 @@ export class BossController {
     this.swingDir = 1;
     this.comboChainIndex = 0;
     this.isChainedTransition = false;
-    this.lastMoveWasRoninFlow = false;
+    this.lastMoveAnimKind = 'none';
     this.danmakuWaveRemaining = 0;
     this.danmakuWaveAccum = 0;
     this.danmakuWaveIndex = 0;
@@ -975,7 +988,7 @@ export class BossController {
     sourceZ: number,
     ctx?: BossCombatContext,
   ): boolean {
-    if (amount <= 0 || this.state === 'phase_shift' || this.state === 'stagger') {
+    if (enemy.hp <= 0 || amount <= 0 || this.state === 'phase_shift' || this.state === 'stagger') {
       return false;
     }
     this.posture += amount;
@@ -993,7 +1006,7 @@ export class BossController {
       this.multiBeamRemaining = 0;
       this.meteorRemaining = 0;
       this.danmakuWaveRemaining = 0;
-      this.lastMoveWasRoninFlow = false;
+      this.lastMoveAnimKind = 'none';
       this.isChainedTransition = false;
       this.airHeight = 0;
 
@@ -1083,10 +1096,12 @@ export class BossController {
         kind === 'bloom_cage' ||
         kind === 'multi_beam' ||
         kind === 'lane_web' ||
-        kind === 'meteor_shower'
+        kind === 'meteor_shower' ||
+        kind === 'bramble'
       ) {
+        // Raise weapon/hands gracefully into aloft cast hold (0..0.32).
         out.state = 'spiral_cast';
-        out.progress = u * 0.25;
+        out.progress = u * 0.32;
       } else {
         // Coils smoothly back to the peak of windup (0.23) for arc & dash_slash.
         out.state = 'slash';
@@ -1151,10 +1166,11 @@ export class BossController {
         kind === 'bloom_cage' ||
         kind === 'multi_beam' ||
         kind === 'lane_web' ||
-        kind === 'meteor_shower'
+        kind === 'meteor_shower' ||
+        kind === 'bramble'
       ) {
         out.state = 'spiral_cast';
-        out.progress = 0.25 + u * 0.75;
+        out.progress = 0.32 + u * 0.46;
       } else {
         // Sweeps cleanly across the 0.23..0.54 active arc so u = 0.50 is exact zenith!
         out.state = 'slash';
@@ -1167,10 +1183,22 @@ export class BossController {
       if (this.inPunishWindow) {
         out.state = 'punish_recover';
         out.progress = u;
-      } else if (this.lastMoveWasRoninFlow) {
+      } else if (this.lastMoveAnimKind === 'ronin_flow') {
         // Smooth follow-through deceleration (0.70..1.00) back into composed guard instead of snapping!
         out.state = 'ronin_flow';
         out.progress = 0.70 + u * 0.30;
+      } else if (this.lastMoveAnimKind === 'slash') {
+        out.state = 'slash';
+        out.progress = 0.54 + u * 0.46;
+      } else if (this.lastMoveAnimKind === 'thrust') {
+        out.state = 'thrust';
+        out.progress = 0.68 + u * 0.32;
+      } else if (this.lastMoveAnimKind === 'slam') {
+        out.state = 'slam';
+        out.progress = 0.70 + u * 0.30;
+      } else if (this.lastMoveAnimKind === 'spiral_cast') {
+        out.state = 'spiral_cast';
+        out.progress = 0.78 + u * 0.22;
       } else {
         out.state = 'idle';
         out.progress = u;
@@ -1190,6 +1218,9 @@ export class BossController {
     aggroRange: number,
     ctx: BossCombatContext,
   ): void {
+    // Never advance state machine or trigger phase shifts on a defeated boss.
+    if (enemy.hp <= 0) return;
+
     // 1. Check HP threshold for next phase transition (supports 2-phase and 3-phase bosses).
     const nextPhaseIdx = this.phaseIndex + 1;
     if (
@@ -1236,7 +1267,7 @@ export class BossController {
       enemy.hp / enemy.maxHp <= 0.25
     ) {
       this.sunBannerEscalated3 = true;
-      ctx.onUpdateSunBannerBeams?.(3, this.arenaRadius, 0.42, 20, 0xffd45c);
+      ctx.onUpdateSunBannerBeams?.(3, this.arenaRadius, 0.42, 20, UNPARRYABLE_CRIMSON_HEX);
     }
 
     // Guard against non-finite positions or timers so the boss state machine can never lock or poison NaN.
@@ -1690,7 +1721,7 @@ export class BossController {
     this.multiBeamRemaining = 0;
     this.meteorRemaining = 0;
     this.danmakuWaveRemaining = 0;
-    this.lastMoveWasRoninFlow = false;
+    this.lastMoveAnimKind = 'none';
     this.isChainedTransition = false;
     this.posture = 0;
     this.kitingTimer = 0;
@@ -1777,11 +1808,15 @@ export class BossController {
     this.aimDirX = nx;
     this.aimDirZ = nz;
 
-    // Track Ronin continuous chained swordplay direction & zero-snap transition continuity.
+    // Track universal continuous chained swordplay direction & zero-snap transition continuity across ALL 5 bosses.
     const isMeleeSwing =
       move.attackKind === 'arc' || move.attackKind === 'dash_slash' || move.attackKind === 'thrust';
-    if (this.def.id === 'ronin' && isMeleeSwing) {
-      if (isChained && this.lastMoveWasRoninFlow) {
+    const prevWasMelee =
+      this.lastMoveAnimKind === 'ronin_flow' ||
+      this.lastMoveAnimKind === 'slash' ||
+      this.lastMoveAnimKind === 'thrust';
+    if (isMeleeSwing) {
+      if (isChained && prevWasMelee) {
         this.swingDir = this.swingDir === 1 ? -1 : 1;
         this.comboChainIndex += 1;
         this.isChainedTransition = true;
@@ -1794,7 +1829,7 @@ export class BossController {
       this.swingDir = 1;
       this.comboChainIndex = 0;
       this.isChainedTransition = false;
-      this.lastMoveWasRoninFlow = false;
+      this.lastMoveAnimKind = 'none';
     }
 
     // Track consecutive neutral close-range melee exchanges for spacing pushbacks / dash variety.
@@ -1830,7 +1865,7 @@ export class BossController {
       this.airHeight = 0;
     }
 
-    // Vaulting Plunge pre-telegraphs a golden landing circle at the player's position during windup.
+    // Vaulting Plunge pre-telegraphs a Deep Crimson (#ff3b2f) unparryable landing circle during windup.
     if (move.plungeTelegraph) {
       ctx.hazardPool.spawnGroundCircle(
         ctx.playerX,
@@ -1839,7 +1874,7 @@ export class BossController {
         windup,
         0.35,
         move.damage ?? 24,
-        move.zoneColorHex ?? 0xffd268,
+        UNPARRYABLE_CRIMSON_HEX,
       );
     }
   }
@@ -1974,7 +2009,7 @@ export class BossController {
           const beamCount = isP3 ? 4 : 3;
           const angSpeed = isP3 ? 0.60 : 0.54;
           const beamDmg = isP3 ? 24 : 22;
-          const beamColor = isP3 ? 0xfff0b0 : 0xffe494;
+          const beamColor = UNPARRYABLE_CRIMSON_HEX;
           ctx.onPlantSunBanner?.(
             this.arenaX,
             this.arenaZ,
@@ -1985,7 +2020,7 @@ export class BossController {
             beamDmg,
             beamColor,
           );
-          ctx.hazardPool.spawnShockwaveRing(this.arenaX, this.arenaZ, 10.5, 14.5, 0.80, 0, beamColor);
+          ctx.hazardPool.spawnShockwaveRing(this.arenaX, this.arenaZ, 10.5, 14.5, 0.80, 0, UTILITY_SILVER_HEX);
         } else {
           const hpRatio = enemy.maxHp > 0 ? enemy.hp / enemy.maxHp : 1;
           const beamCount = hpRatio <= 0.25 ? 3 : 2;
@@ -1998,9 +2033,9 @@ export class BossController {
             4,
             0.42,
             20,
-            0xffd45c,
+            UNPARRYABLE_CRIMSON_HEX,
           );
-          ctx.hazardPool.spawnShockwaveRing(this.arenaX, this.arenaZ, 9.0, 14.0, 0.75, 0, 0xffd45c);
+          ctx.hazardPool.spawnShockwaveRing(this.arenaX, this.arenaZ, 9.0, 14.0, 0.75, 0, UTILITY_SILVER_HEX);
         }
       }
       return;
@@ -2011,7 +2046,7 @@ export class BossController {
       enemy.vy = 0;
       if (!this.moveFired) {
         this.moveFired = true;
-        // Expanding silver-white wind/shockwave ring: 0 damage, smooth ~6.5u player pushback.
+        // Expanding cool silver-white (#dce8f5) wind/shockwave ring: 0 damage, smooth ~6.5u player pushback.
         ctx.hazardPool.spawnShockwaveRing(
           enemy.x,
           enemy.y,
@@ -2019,7 +2054,7 @@ export class BossController {
           16.5,
           1.1,
           0,
-          move.zoneColorHex ?? 0xe6f0ff,
+          UTILITY_SILVER_HEX,
           PUSHBACK_RING_IMPULSE,
         );
       }
@@ -2067,12 +2102,17 @@ export class BossController {
       // Boss 3 (The Ronin) Phase 2: scale melee strike reach by 1.45x alongside his extended 1.48x odachi!
       const roninP2ReachMult = this.def.id === 'ronin' && this.phaseIndex >= 1 ? 1.45 : 1.0;
       this.activeMoveHitRadius = baseHitR * roninP2ReachMult;
-      this.lastMoveWasRoninFlow =
-        this.def.id === 'ronin' && (move.attackKind === 'arc' || move.attackKind === 'dash_slash');
+      if (this.def.id === 'ronin' && (move.attackKind === 'arc' || move.attackKind === 'dash_slash')) {
+        this.lastMoveAnimKind = 'ronin_flow';
+      } else if (move.attackKind === 'thrust') {
+        this.lastMoveAnimKind = 'thrust';
+      } else {
+        this.lastMoveAnimKind = 'slash';
+      }
       enemy.vx = moveX * move.lungeSpeed;
       enemy.vy = moveZ * move.lungeSpeed;
 
-      // Delayed golden light-beam trail along thrust / spear-charge vector.
+      // Delayed Deep Crimson (#ff3b2f) unparryable beam trail along thrust / spear-charge vector.
       if (move.spawnBeamTrail && this.phaseIndex >= (move.beamMinPhase ?? 1)) {
         const beamLen = 9.5;
         const rotY = Math.atan2(moveX, -moveZ);
@@ -2085,7 +2125,7 @@ export class BossController {
           0.62,
           0.42,
           Math.round(dmg * 0.8),
-          move.zoneColorHex ?? 0xffe084,
+          UNPARRYABLE_CRIMSON_HEX,
         );
       }
       return;
@@ -2093,6 +2133,13 @@ export class BossController {
 
     // Non-melee hazard emitters set zenith melee contact radius only when lunging forward.
     this.activeMoveHitRadius = move.lungeSpeed > 2.0 ? (move.hitRadius ?? 1.6) : 0;
+    if (move.attackKind === 'slam_ring' || move.attackKind === 'leap_slam') {
+      this.lastMoveAnimKind = 'slam';
+    } else if (move.attackKind === 'blade_flurry') {
+      this.lastMoveAnimKind = 'ronin_flow';
+    } else {
+      this.lastMoveAnimKind = 'spiral_cast';
+    }
     enemy.vx = moveX * move.lungeSpeed;
     enemy.vy = moveZ * move.lungeSpeed;
 
@@ -2107,13 +2154,13 @@ export class BossController {
         9.6,
         0.72,
         dmg,
-        move.zoneColorHex ?? this.def.trimColor,
+        UNPARRYABLE_CRIMSON_HEX,
       );
     } else if (move.attackKind === 'bramble') {
       const count = Math.max(1, move.brambleCount ?? 1);
       const activeTime = move.brambleActiveTime ?? 5.5;
       const radius = move.brambleRadius ?? 2.15;
-      const colorHex = move.zoneColorHex ?? 0x98b85c;
+      const colorHex = UNPARRYABLE_CRIMSON_HEX;
       if (count === 1) {
         ctx.hazardPool.spawnGroundCircle(ctx.playerX, ctx.playerZ, radius, 0.65, activeTime, dmg, colorHex);
       } else if (move.brambleCenterOnPlayer) {
@@ -2256,13 +2303,13 @@ export class BossController {
       enemy.vx = 0;
       enemy.vy = 0;
     } else if (move.attackKind === 'lane_web') {
-      // Stamp a crisp criss-cross web of telegraphed AOE lanes across the arena
+      // Stamp a crisp criss-cross web of Deep Crimson (#ff3b2f) unparryable AOE lanes across the arena
       // PLUS 1 lane aimed directly through the player's current spot.
       const laneCount = Math.max(4, Math.min(8, move.laneCount ?? 5));
       const laneLen = move.beamLength ?? Math.max(21.0, this.arenaRadius * 1.9);
       const laneWidth = move.beamWidth ?? 1.55;
       const telegraph = move.beamTelegraphTime ?? 1.55;
-      const colorHex = move.zoneColorHex ?? this.def.weaponColor;
+      const colorHex = UNPARRYABLE_CRIMSON_HEX;
       const baseAngle = aimAngle + (this.nextRand() - 0.5) * 0.45;
       ctx.hazardPool.spawnCrissCrossLanes(
         this.arenaX,
@@ -2531,7 +2578,7 @@ export class BossController {
     const width = move.beamWidth ?? 1.75;
     const length = move.beamLength ?? 18.0;
     const dmg = move.damage ?? enemy.damageOverride ?? 22;
-    const colorHex = move.zoneColorHex ?? this.def.weaponColor;
+    const colorHex = UNPARRYABLE_CRIMSON_HEX;
 
     this.multiBeamAccum += dt;
     while (this.multiBeamAccum >= interval && this.multiBeamRemaining > 0) {
@@ -2614,7 +2661,7 @@ export class BossController {
     const width = isRoninP2 ? Math.max(move.beamWidth ?? 0.38, 0.48) : (move.beamWidth ?? 0.38);
     const length = isRoninP2 ? Math.max(move.beamLength ?? 18.0, 24.5) : (move.beamLength ?? 18.0);
     const dmg = move.damage ?? enemy.damageOverride ?? 20;
-    const colorHex = isRoninP2 ? 0xff8a6b : (move.zoneColorHex ?? 0xff7b5c);
+    const colorHex = UNPARRYABLE_CRIMSON_HEX;
 
     this.multiBeamAccum += dt;
     while (this.multiBeamAccum >= interval && this.multiBeamRemaining > 0) {
@@ -2722,7 +2769,7 @@ export class BossController {
     const radius = move.meteorRadius ?? 2.15;
     const telegraph = move.meteorTelegraphTime ?? 1.20;
     const dmg = move.damage ?? enemy.damageOverride ?? 23;
-    const colorHex = move.zoneColorHex ?? 0xffcf66;
+    const colorHex = UNPARRYABLE_CRIMSON_HEX;
     const safeArenaR = this.arenaConstricted
       ? Math.max(5.5, this.arenaRadius - 3.8)
       : Math.max(6.5, this.arenaRadius - 1.6);
@@ -2839,7 +2886,7 @@ export class BossController {
             mx = this.arenaX + ox * s;
             mz = this.arenaZ + oz * s;
           }
-          ctx.hazardPool.spawnMeteor(mx, mz, meteorRad, baseTele + k * 0.14, 0xffcf66, meteorDmg);
+          ctx.hazardPool.spawnMeteor(mx, mz, meteorRad, baseTele + k * 0.14, UNPARRYABLE_CRIMSON_HEX, meteorDmg);
         }
       }
 
@@ -2964,7 +3011,7 @@ export class BossController {
         10.5,
         0.74,
         dmg,
-        move.zoneColorHex ?? 0xffd45c,
+        UNPARRYABLE_CRIMSON_HEX,
       );
       this.openPunishWindow(enemy, move.punishRecovery ?? 1.15);
     }
@@ -3022,7 +3069,7 @@ export class BossController {
       move.beamTelegraphTime ?? 1.35,
       0.24,
       dmg,
-      move.zoneColorHex ?? 0xffd45c,
+      UNPARRYABLE_CRIMSON_HEX,
     );
     ctx.onSkyJoustPass?.(passCX, passCZ);
   }

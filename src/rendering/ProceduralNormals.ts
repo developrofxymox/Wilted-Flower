@@ -252,6 +252,13 @@ export function disposeProceduralNormals(): void {
   trackedMaterials.clear();
 }
 
+/** Remove a single disposed material from the live bump-scale tracker. */
+export function untrackV2Material(mat: THREE.Material): void {
+  if (mat instanceof THREE.MeshStandardMaterial || mat instanceof THREE.MeshPhongMaterial) {
+    trackedMaterials.delete(mat);
+  }
+}
+
 /** Remove materials belonging to a disposed model subtree from the live bump-scale tracker. */
 export function untrackV2Materials(object: THREE.Object3D): void {
   object.traverse((node) => {

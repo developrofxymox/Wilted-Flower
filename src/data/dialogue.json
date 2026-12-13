@@ -147,5 +147,32 @@
     "quest_cleared_poison": [],
     "high_corruption": [],
     "high_virtue": []
+  },
+  "npc_tutorial_keeper": {
+    "speaker": "The Lantern Keeper",
+    "default": [
+      "Welcome to the Proving Glade, traveler. Take your bearings before descending into the Hollow.",
+      "Move through the meadow, hold Sprint to close ground, and remember your Double Dash — you cannot be struck while dashing.",
+      "Ahead stands a Light Shrine. Purify it to awaken Virtue and Radiant Burst, or draw power from the Poison Node to the east if you prefer Blight Dash.",
+      "Further north wait a Hollow Husk and an Ash Caster. Watch for amber melee glints and cyan bolts — parry right as they land to stagger foes and send bolts straight back."
+    ],
+    "quest_active": [],
+    "quest_cleared_light": [],
+    "quest_cleared_poison": [],
+    "high_corruption": [],
+    "high_virtue": []
+  },
+  "npc_tutorial_herbalist": {
+    "speaker": "The Herbalist",
+    "default": [
+      "Mind your Flask charges — drinking restores nearly half your vitality, and every new act refills your vessel.",
+      "When you purify the Light Shrine beside me, warm light heals your wounds and unlocks Radiant Burst to stun nearby foes.",
+      "You can rebind any key or mouse button anytime from the Controls tab in the Tuning Drawer."
+    ],
+    "quest_active": [],
+    "quest_cleared_light": [],
+    "quest_cleared_poison": [],
+    "high_corruption": [],
+    "high_virtue": []
   }
 }

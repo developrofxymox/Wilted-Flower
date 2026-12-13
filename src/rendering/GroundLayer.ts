@@ -14,6 +14,7 @@ interface GroundUniforms {
   uSdfRange: { value: number };
   uBaseTint: { value: THREE.Color };
   uGroundColor: { value: THREE.Color };
+  uPathColor: { value: THREE.Color };
   uGroundDetail: { value: number };
   uKeyLightDir: { value: THREE.Vector3 };
   uOverallLightColor: { value: THREE.Color };
@@ -49,6 +50,7 @@ export class GroundLayer implements IRenderLayer {
       uSdfRange: { value: SDF_RANGE },
       uBaseTint: { value: new THREE.Color(1, 1, 1) },
       uGroundColor: { value: new THREE.Color(config.groundColor) },
+      uPathColor: { value: new THREE.Color('#36322c') },
       uGroundDetail: { value: config.groundDetail },
       uKeyLightDir: { value: keyDir },
       uOverallLightColor: { value: new THREE.Color(config.overallLightColor) },
@@ -77,6 +79,7 @@ export class GroundLayer implements IRenderLayer {
       shader.uniforms.uSdfRange = this.uniforms.uSdfRange;
       shader.uniforms.uBaseTint = this.uniforms.uBaseTint;
       shader.uniforms.uGroundColor = this.uniforms.uGroundColor;
+      shader.uniforms.uPathColor = this.uniforms.uPathColor;
       shader.uniforms.uGroundDetail = this.uniforms.uGroundDetail;
       shader.uniforms.uKeyLightDir = this.uniforms.uKeyLightDir;
       shader.uniforms.uOverallLightColor = this.uniforms.uOverallLightColor;
@@ -113,6 +116,7 @@ export class GroundLayer implements IRenderLayer {
         uniform float uSdfRange;
         uniform vec3 uBaseTint;
         uniform vec3 uGroundColor;
+        uniform vec3 uPathColor;
         uniform float uGroundDetail;
         uniform vec3 uKeyLightDir;
         uniform vec3 uOverallLightColor;
@@ -158,11 +162,11 @@ export class GroundLayer implements IRenderLayer {
           vec3 lightBias = mix(vec3(1.0), uOverallLightColor, 0.35);
           meadowFloor *= lightBias * (0.84 + hillLight * 0.48 + crestBoost);
 
-          // Frayed dirt path: dark packed earth at midnight, warming into sunlit slate-earth by noon.
+          // Frayed dirt path: driven live by uPathColor so Road/Path Dirt tint updates immediately.
           float shoulderMask = smoothstep(0.14, 0.58, pathVal);
           float coreMask = smoothstep(0.54, 0.92, pathVal);
-          vec3 pathShoulder = mix(vec3(0.011, 0.010, 0.0085), vec3(0.032, 0.029, 0.022), warmScene);
-          vec3 pathCore = mix(vec3(0.022, 0.0185, 0.0145), vec3(0.056, 0.049, 0.036), warmScene);
+          vec3 pathShoulder = uPathColor * mix(0.36, 0.52, warmScene);
+          vec3 pathCore = uPathColor * mix(0.68, 0.96, warmScene);
           vec3 pathDirt = mix(pathShoulder, pathCore, coreMask);
           surf = mix(meadowFloor, pathDirt, shoulderMask);
 
@@ -175,12 +179,16 @@ export class GroundLayer implements IRenderLayer {
           // Cold blight corruption tint along blighted zones (0 on sunlit levels).
           surf = mix(surf, vec3(0.010, 0.032, 0.020), blightVal * 0.38);
         } else {
-          // Level 2 & flat legacy worlds: preserve exact original ground shading untouched.
+          // Flat levels (Tutorial & Level 3 wheatfield): react live to uGroundColor & uPathColor.
           float trailMask = smoothstep(0.38, 0.92, pathVal);
           float bankEdge = 1.0 - smoothstep(0.0, 1.35, edgeDist);
-          vec3 baseEarth = mix(vec3(0.0026, 0.0065, 0.0052), vec3(0.068, 0.064, 0.056), warmScene);
-          vec3 trailEarth = mix(vec3(0.010, 0.018, 0.015), vec3(0.115, 0.105, 0.085), warmScene);
-          vec3 bankEarth = mix(vec3(0.006, 0.013, 0.012), vec3(0.082, 0.076, 0.068), warmScene);
+          vec3 baseEarth = mix(
+            max(vec3(0.0026, 0.0065, 0.0052), uGroundColor * 0.55),
+            max(vec3(0.042, 0.036, 0.030), uGroundColor * 0.14),
+            warmScene
+          );
+          vec3 trailEarth = mix(uPathColor * 0.52, uPathColor * 0.92, warmScene);
+          vec3 bankEarth = mix(baseEarth * 1.35, trailEarth * 0.82, 0.50);
 
           surf = mix(baseEarth, trailEarth, trailMask * 0.78);
           surf = mix(surf, bankEarth, bankEdge * 0.72);
@@ -238,6 +246,11 @@ export class GroundLayer implements IRenderLayer {
   /** Palette Ground channel: drives the micro-ASCII soil base colour. */
   public setGroundColor(color: THREE.Color): void {
     this.uniforms.uGroundColor.value.copy(color);
+  }
+
+  /** Palette Road / Path Dirt channel: tints the frayed earth trail live. */
+  public setPathColor(color: THREE.Color): void {
+    this.uniforms.uPathColor.value.copy(color);
   }
 
   /** Live-update overall directional & ambient light tints from the active theme/palette. */

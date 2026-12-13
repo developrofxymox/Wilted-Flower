@@ -10,21 +10,20 @@ function cellKey(cx: number, cy: number): number {
 
 export class CollisionSystem {
   private readonly colliders: CircleCollider[] = [];
-  private readonly grid = new Map<number, CircleCollider[]>();
+  /** Multi-cell AABB spatial hash storing collider indices for tight 1x1–2x2 local lookups. */
+  private readonly grid = new Map<number, number[]>();
+  private seenStamp = new Uint32Array(256);
+  private stampCounter = 0;
   private gridDirty = false;
-  private maxColliderRadius = 0;
 
   add(collider: CircleCollider): void {
     this.colliders.push(collider);
-    if (collider.radius > this.maxColliderRadius) this.maxColliderRadius = collider.radius;
     this.gridDirty = true;
   }
 
   addMany(colliders: CircleCollider[]): void {
     for (let i = 0; i < colliders.length; i++) {
-      const c = colliders[i];
-      this.colliders.push(c);
-      if (c.radius > this.maxColliderRadius) this.maxColliderRadius = c.radius;
+      this.colliders.push(colliders[i]);
     }
     if (colliders.length > 0) this.gridDirty = true;
   }
@@ -32,7 +31,6 @@ export class CollisionSystem {
   clear(): void {
     this.colliders.length = 0;
     this.grid.clear();
-    this.maxColliderRadius = 0;
     this.gridDirty = false;
   }
 
@@ -45,39 +43,61 @@ export class CollisionSystem {
     return [...this.colliders];
   }
 
+  private nextStamp(): number {
+    this.stampCounter = (this.stampCounter + 1) >>> 0;
+    if (this.stampCounter === 0) {
+      this.seenStamp.fill(0);
+      this.stampCounter = 1;
+    }
+    return this.stampCounter;
+  }
+
   private rebuildGrid(): void {
     this.grid.clear();
     const list = this.colliders;
+    if (this.seenStamp.length < list.length) {
+      let nextSize = this.seenStamp.length || 256;
+      while (nextSize < list.length) nextSize *= 2;
+      this.seenStamp = new Uint32Array(nextSize);
+      this.stampCounter = 0;
+    }
     for (let i = 0; i < list.length; i++) {
       const c = list[i];
-      const cx = Math.floor(c.x * INV_CELL_SIZE);
-      const cy = Math.floor(c.y * INV_CELL_SIZE);
-      const key = cellKey(cx, cy);
-      let bucket = this.grid.get(key);
-      if (!bucket) {
-        bucket = [];
-        this.grid.set(key, bucket);
+      const minCx = Math.floor((c.x - c.radius) * INV_CELL_SIZE);
+      const maxCx = Math.floor((c.x + c.radius) * INV_CELL_SIZE);
+      const minCy = Math.floor((c.y - c.radius) * INV_CELL_SIZE);
+      const maxCy = Math.floor((c.y + c.radius) * INV_CELL_SIZE);
+      for (let cy = minCy; cy <= maxCy; cy++) {
+        for (let cx = minCx; cx <= maxCx; cx++) {
+          const key = cellKey(cx, cy);
+          let bucket = this.grid.get(key);
+          if (!bucket) {
+            bucket = [];
+            this.grid.set(key, bucket);
+          }
+          bucket.push(i);
+        }
       }
-      bucket.push(c);
     }
     this.gridDirty = false;
   }
 
   /**
-   * Push a moving circle out of every overlapping collider using a 2D spatial
-   * hash grid (O(1) local neighborhood lookup, zero per-call heap allocations).
+   * Push a moving circle out of every overlapping collider using a multi-cell AABB
+   * 2D spatial hash grid (O(1) local neighborhood lookup, zero per-call heap allocations).
    */
   resolve(pos: { x: number; y: number }, radius: number, passes = 2): void {
-    if (this.colliders.length === 0) return;
+    const list = this.colliders;
+    if (list.length === 0) return;
     if (this.gridDirty) this.rebuildGrid();
-
-    const searchPad = radius + this.maxColliderRadius;
+    const stamps = this.seenStamp;
 
     for (let pass = 0; pass < passes; pass++) {
-      const minCx = Math.floor((pos.x - searchPad) * INV_CELL_SIZE);
-      const maxCx = Math.floor((pos.x + searchPad) * INV_CELL_SIZE);
-      const minCy = Math.floor((pos.y - searchPad) * INV_CELL_SIZE);
-      const maxCy = Math.floor((pos.y + searchPad) * INV_CELL_SIZE);
+      const stamp = this.nextStamp();
+      const minCx = Math.floor((pos.x - radius) * INV_CELL_SIZE);
+      const maxCx = Math.floor((pos.x + radius) * INV_CELL_SIZE);
+      const minCy = Math.floor((pos.y - radius) * INV_CELL_SIZE);
+      const maxCy = Math.floor((pos.y + radius) * INV_CELL_SIZE);
 
       for (let cy = minCy; cy <= maxCy; cy++) {
         for (let cx = minCx; cx <= maxCx; cx++) {
@@ -85,7 +105,11 @@ export class CollisionSystem {
           if (!bucket) continue;
 
           for (let i = 0; i < bucket.length; i++) {
-            const c = bucket[i];
+            const idx = bucket[i];
+            if (stamps[idx] === stamp) continue;
+            stamps[idx] = stamp;
+
+            const c = list[idx];
             const dx = pos.x - c.x;
             const dy = pos.y - c.y;
             const minDist = c.radius + radius;
@@ -112,21 +136,27 @@ export class CollisionSystem {
    * (zero heap allocations).
    */
   overlaps(x: number, y: number, radius: number): boolean {
-    if (this.colliders.length === 0) return false;
+    const list = this.colliders;
+    if (list.length === 0) return false;
     if (this.gridDirty) this.rebuildGrid();
 
-    const searchPad = radius + this.maxColliderRadius;
-    const minCx = Math.floor((x - searchPad) * INV_CELL_SIZE);
-    const maxCx = Math.floor((x + searchPad) * INV_CELL_SIZE);
-    const minCy = Math.floor((y - searchPad) * INV_CELL_SIZE);
-    const maxCy = Math.floor((y + searchPad) * INV_CELL_SIZE);
+    const stamp = this.nextStamp();
+    const stamps = this.seenStamp;
+    const minCx = Math.floor((x - radius) * INV_CELL_SIZE);
+    const maxCx = Math.floor((x + radius) * INV_CELL_SIZE);
+    const minCy = Math.floor((y - radius) * INV_CELL_SIZE);
+    const maxCy = Math.floor((y + radius) * INV_CELL_SIZE);
 
     for (let cy = minCy; cy <= maxCy; cy++) {
       for (let cx = minCx; cx <= maxCx; cx++) {
         const bucket = this.grid.get(cellKey(cx, cy));
         if (!bucket) continue;
         for (let i = 0; i < bucket.length; i++) {
-          const c = bucket[i];
+          const idx = bucket[i];
+          if (stamps[idx] === stamp) continue;
+          stamps[idx] = stamp;
+
+          const c = list[idx];
           const dx = x - c.x;
           const dy = y - c.y;
           const minDist = c.radius + radius;

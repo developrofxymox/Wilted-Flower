@@ -1,5 +1,6 @@
 import type { TreeKind } from '../rendering/ForestLayer';
 import {
+  getLevelDefinition,
   LEVEL_DEFINITIONS,
   type BossRunUpStyle,
   type LevelDefinition,
@@ -342,20 +343,31 @@ function buildCrossValleyRiver(
   return samples;
 }
 
-/** Query signed perpendicular distance from the West→East cross-valley river. */
-function queryCrossRiver(
-  x: number,
-  y: number,
-  river: readonly CrossRiverSample[],
-  worldSize: number,
-): {
+interface CrossRiverQueryResult {
   signedDist: number;
   absDist: number;
   halfWidth: number;
   curvature: number;
   centerX: number;
   centerY: number;
-} {
+}
+
+const riverQueryScratch: CrossRiverQueryResult = {
+  signedDist: 0,
+  absDist: 0,
+  halfWidth: 0,
+  curvature: 0,
+  centerX: 0,
+  centerY: 0,
+};
+
+/** Query signed perpendicular distance from the West→East cross-valley river (reuses scratch result). */
+function queryCrossRiver(
+  x: number,
+  y: number,
+  river: readonly CrossRiverSample[],
+  worldSize: number,
+): CrossRiverQueryResult {
   const half = worldSize * 0.5;
   const approxIdx = clamp(Math.round(((x + half) / worldSize) * (river.length - 1)), 0, river.length - 1);
   const lo = Math.max(0, approxIdx - 14);
@@ -382,8 +394,10 @@ function queryCrossRiver(
   let refinedTx = river[bestIdx].tx;
   let refinedTy = river[bestIdx].ty;
 
-  const trySegment = (i0: number, i1: number): void => {
-    if (i0 < 0 || i1 >= river.length) return;
+  for (let seg = 0; seg < 2; seg++) {
+    const i0 = seg === 0 ? bestIdx - 1 : bestIdx;
+    const i1 = i0 + 1;
+    if (i0 < 0 || i1 >= river.length) continue;
     const a = river[i0];
     const b = river[i1];
     const abx = b.x - a.x;
@@ -403,10 +417,7 @@ function queryCrossRiver(
       refinedTx = abx / tLen;
       refinedTy = aby / tLen;
     }
-  };
-
-  trySegment(bestIdx - 1, bestIdx);
-  trySegment(bestIdx, bestIdx + 1);
+  }
 
   const dx = x - refinedX;
   const dy = y - refinedY;
@@ -414,14 +425,13 @@ function queryCrossRiver(
   const signedProj = -dx * refinedTy + dy * refinedTx;
   const absDist = Math.sqrt(refinedDistSq);
 
-  return {
-    signedDist: signedProj >= 0 ? absDist : -absDist,
-    absDist,
-    halfWidth: refinedHalfW,
-    curvature: refinedCurv,
-    centerX: refinedX,
-    centerY: refinedY,
-  };
+  riverQueryScratch.signedDist = signedProj >= 0 ? absDist : -absDist;
+  riverQueryScratch.absDist = absDist;
+  riverQueryScratch.halfWidth = refinedHalfW;
+  riverQueryScratch.curvature = refinedCurv;
+  riverQueryScratch.centerX = refinedX;
+  riverQueryScratch.centerY = refinedY;
+  return riverQueryScratch;
 }
 
 interface PolylineBounds {
@@ -1469,11 +1479,15 @@ export function generateGuidedValley(
     return terrainData[(iy * resolution + ix) * 4 + 2] / 255;
   };
 
+  const slopeGradScratch = { dx: 0, dy: 0, mag: 0 };
   const sampleSlopeGrad = (wx: number, wy: number): { dx: number; dy: number; mag: number } => {
     const eps = Math.max(0.5, worldSize / resolution);
     const dx = (sampleHeightAt(wx + eps, wy) - sampleHeightAt(wx - eps, wy)) / (2 * eps);
     const dy = (sampleHeightAt(wx, wy + eps) - sampleHeightAt(wx, wy - eps)) / (2 * eps);
-    return { dx, dy, mag: Math.hypot(dx, dy) };
+    slopeGradScratch.dx = dx;
+    slopeGradScratch.dy = dy;
+    slopeGradScratch.mag = Math.hypot(dx, dy);
+    return slopeGradScratch;
   };
 
   const hitsExtra = (wx: number, wy: number, pad = 0): boolean => {
@@ -1935,7 +1949,7 @@ export function generateLevel1World(
   worldSize?: number,
   extraExclusions: readonly ExtraExclusionZone[] = [],
 ): GeneratedLevel1World {
-  const baseDef = LEVEL_DEFINITIONS[0];
+  const baseDef = getLevelDefinition('act1_hollow') ?? LEVEL_DEFINITIONS[0];
   const def: LevelDefinition =
     resolution !== undefined || worldSize !== undefined
       ? {

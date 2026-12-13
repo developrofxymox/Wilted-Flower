@@ -23,19 +23,23 @@ import type { RoninRig } from './Lvl2';
 import { disposeModelTree, setCastShadow } from './modelUtils';
 import { applyV2SurfacePatch, type ProceduralNormalKind } from './ProceduralNormals';
 
-/** Silver-amber (#ffe6a8) parry cue & spark color (clamped <= 1.1 luminance, zero bloom fireflies). */
-const GLINT_AMBER_HEX = 0xffe6a8;
-/** Crisper warm-gold (#fff0b8, ~0.93 luma <= 1.1) pre-zenith boss weapon parry glint. */
-const GLINT_BOSS_PARRY_HEX = 0xfff0b8;
-/** Bright cyan (#7ef2ff, ~0.86 luma <= 1.1) Spire Vanguard anti-air Sky-Joust diving plunge parry cue. */
-const GLINT_CYAN_PARRY_HEX = 0x7ef2ff;
-/** Deep crimson (#ff4a3d) unparryable gap-closer / slam / bullet-hell telegraph cue. */
-const TELEGRAPH_CRIMSON_HEX = 0xff4a3d;
+/** Unified Electric Cyan (#7ef2ff, ~0.86 luma <= 1.1) parryable telegraph cue for ALL enemies & bosses. */
+const GLINT_PARRY_CYAN_HEX = 0x7ef2ff;
+/** Bright Electric Cyan-White (#d6fbff) parry clash spark/ring core. */
+const PARRY_CLASH_BRIGHT_HEX = 0xd6fbff;
+/** Unified Deep Crimson (#ff3b2f) unparryable gap-closer / slam / beam / cast telegraph cue. */
+const TELEGRAPH_CRIMSON_HEX = 0xff3b2f;
+/** Bright orange-crimson detonation accent (#ff6338) for high-spectacle unparryable casts. */
+const TELEGRAPH_CRIMSON_CORE_HEX = 0xff6338;
+/** Cool Silver-White (#dce8f5) non-damaging utility pushback cue (pushback_pulse / Pommel Shove). */
+const UTILITY_SILVER_HEX = 0xdce8f5;
 /** Desaturated ash-grey (#5a6360) silhouette & dull blade color for Blind Gardener Blight Clones. */
 const CLONE_ASH_COLOR = new THREE.Color(0x5a6360);
 const CLONE_ASH_EMISSIVE = new THREE.Color(0x161c1a);
 const HIT_FLASH_ALBEDO = new THREE.Color(0xf0f7ff);
-const PARRY_SPARK_COLOR = new THREE.Color(GLINT_AMBER_HEX);
+const PARRY_SPARK_COLOR = new THREE.Color(GLINT_PARRY_CYAN_HEX);
+const PARRY_CLASH_COLOR_A = new THREE.Color(GLINT_PARRY_CYAN_HEX);
+const PARRY_CLASH_COLOR_B = new THREE.Color(PARRY_CLASH_BRIGHT_HEX);
 /** High-contrast cyan-silver melee hit spark color (#dcf7ff, luma <= 1.0). */
 const HIT_SPARK_COLOR = new THREE.Color(0xdcf7ff);
 
@@ -146,6 +150,7 @@ interface EnemyModelEntry {
   model: THREE.Group;
   rig?: ArticulatedRig;
   prevYaw: number;
+  hasYawInit: boolean;
   materials: EnemyMaterialRef[];
   glintRing: THREE.Mesh;
   glintStar: THREE.Mesh;
@@ -157,6 +162,7 @@ interface BlightCloneVisual {
   materials: Array<THREE.MeshStandardMaterial | THREE.MeshPhongMaterial>;
   glintRing: THREE.Mesh;
   prevYaw: number;
+  hasYawInit: boolean;
 }
 
 interface SunBannerVisual {
@@ -229,7 +235,7 @@ export class EnemyLayer implements IRenderLayer {
 
     // Pre-allocate clash ring & shockwave meshes so parries/bosses allocate zero meshes mid-combat.
     for (let i = 0; i < MAX_CLASH_RINGS; i++) {
-      this.clashMeshes.push(this.createRingMesh(GLINT_AMBER_HEX));
+      this.clashMeshes.push(this.createRingMesh(GLINT_PARRY_CYAN_HEX));
     }
     for (let i = 0; i < MAX_SHOCKWAVES; i++) {
       this.shockwaveMeshes.push(this.createRingMesh(0xffffff));
@@ -323,6 +329,7 @@ export class EnemyLayer implements IRenderLayer {
    */
   public setWarmupVisible(warmup: boolean): void {
     if (warmup) {
+      this.parrySparkMesh.count = Math.max(1, this.parrySparkMesh.count);
       this.parrySparkMesh.visible = true;
       if (this.clashMeshes.length > 0) {
         this.clashMeshes[0].position.set(0, -100, 0);
@@ -347,6 +354,7 @@ export class EnemyLayer implements IRenderLayer {
       this.roninSlashArcMesh.scale.setScalar(0.001);
       this.roninSlashArcMesh.visible = true;
     } else {
+      if (!this.hadActiveSparks) this.parrySparkMesh.count = 0;
       this.parrySparkMesh.visible = this.hadActiveSparks;
       if (this.clashMeshes.length > 0) this.clashMeshes[0].visible = false;
       if (this.shockwaveMeshes.length > 0) this.shockwaveMeshes[0].visible = false;
@@ -414,6 +422,7 @@ export class EnemyLayer implements IRenderLayer {
 
     for (let i = 0; i < enemies.length; i++) {
       const enemy = enemies[i];
+      if (enemy.hp <= 0) continue;
       seen.add(enemy.id);
       let entry = this.entries.get(enemy.id);
       if (!entry) {
@@ -432,16 +441,18 @@ export class EnemyLayer implements IRenderLayer {
       this.roninSlashArcMat.opacity = 0;
     }
 
-    const stale = this.staleIds;
-    stale.length = 0;
-    for (const id of this.entries.keys()) {
-      if (!seen.has(id)) stale.push(id);
-    }
-    for (let i = 0; i < stale.length; i++) {
-      const id = stale[i];
-      const entry = this.entries.get(id);
-      if (entry) this.disposeEntry(entry);
-      this.entries.delete(id);
+    if (this.entries.size > seen.size) {
+      const stale = this.staleIds;
+      stale.length = 0;
+      for (const id of this.entries.keys()) {
+        if (!seen.has(id)) stale.push(id);
+      }
+      for (let i = 0; i < stale.length; i++) {
+        const id = stale[i];
+        const entry = this.entries.get(id);
+        if (entry) this.disposeEntry(entry);
+        this.entries.delete(id);
+      }
     }
   }
 
@@ -467,17 +478,33 @@ export class EnemyLayer implements IRenderLayer {
     }
     const fwdX = fx / fLen;
     const fwdY = fy / fLen;
-    model.rotation.y = Math.atan2(fx, -fy);
+    const targetYaw = Math.atan2(fx, -fy);
+    const dt = ctx.dt > 0 ? Math.min(ctx.dt, 0.05) : 1 / 60;
+    if (!entry.hasYawInit) {
+      model.rotation.y = targetYaw;
+      entry.prevYaw = targetYaw;
+      entry.hasYawInit = true;
+    } else {
+      let yawDelta = targetYaw - model.rotation.y;
+      while (yawDelta > Math.PI) yawDelta -= Math.PI * 2;
+      while (yawDelta < -Math.PI) yawDelta += Math.PI * 2;
+      const yawRate = enemy.state === 'attack' ? 18 : 12;
+      model.rotation.y += yawDelta * (1 - Math.exp(-yawRate * dt));
+    }
 
-    // Telegraph wind-up: 0.26s silver-amber (#ffe6a8) parry glint building right at the peak
-    // of windup on parryable moves, bright cyan (#7ef2ff) for Spire Vanguard Sky-Joust dive,
-    // or distinct deep crimson (#ff4a3d) pulse on unparryable moves.
+    // Unified Telegraph Color Language (all clamped safely <= 1.1 luminance):
+    // - PARRYABLE = Electric Cyan (#7ef2ff)
+    // - UNPARRYABLE = Deep Crimson (#ff3b2f)
+    // - NON-DAMAGING UTILITY = Cool Silver-White (#dce8f5)
     const telegraph = enemy.state === 'telegraph';
     const attacking = enemy.state === 'attack';
     const cloneVanishing = enemy.bossController?.isCloneVanishing === true;
     const blinking = enemy.state === 'blink_out' || cloneVanishing;
     const phaseTransition = enemy.state === 'phase_transition';
-    const isParryableMove = enemy.bossController ? enemy.bossController.isCurrentMoveParryable : true;
+    const isUtilityPulse = enemy.bossController?.isCurrentMoveUtilityPulse === true;
+    const isParryableMove = enemy.bossController
+      ? enemy.bossController.isCurrentMoveParryable
+      : enemy.nextCastParryable !== false;
     const isCrimsonToAmber = enemy.bossController ? enemy.bossController.isCurrentMoveCrimsonToAmber : false;
     const isCrimsonGoldCast =
       (telegraph || attacking) && enemy.bossController?.isCurrentMoveCrimsonGoldCast === true;
@@ -490,11 +517,17 @@ export class EnemyLayer implements IRenderLayer {
     const glint =
       !blinking &&
       !isSkyJoustCyan &&
+      !isUtilityPulse &&
       telegraph &&
       isParryableMove &&
       enemy.stateTimer <= glintWindow;
+    const utilityTelegraph = !blinking && !isSkyJoustCyan && isUtilityPulse && (telegraph || attacking);
     const unparryableTelegraph =
-      !blinking && !isSkyJoustCyan && telegraph && (!isParryableMove || (isCrimsonToAmber && !glint));
+      !blinking &&
+      !isSkyJoustCyan &&
+      !isUtilityPulse &&
+      telegraph &&
+      (!isParryableMove || (isCrimsonToAmber && !glint));
     const glintNorm = glint
       ? Math.max(0, Math.min(1, 1 - enemy.stateTimer / glintWindow))
       : 0;
@@ -578,39 +611,43 @@ export class EnemyLayer implements IRenderLayer {
           }
           mat.emissiveIntensity = Math.min(1.02, ref.baseIntensity + 0.42 + 0.56 * blinkNorm);
         } else if (isSkyJoustCyan) {
-          // Bright cyan (#7ef2ff) anti-air parryable dive glint on Spire Vanguard (clamped <= 1.06 luma).
+          // Unified Electric Cyan (#7ef2ff) anti-air parryable dive glint (clamped <= 1.06 luma).
           const cyanPulse = 0.72 + 0.28 * Math.sin(ctx.elapsed * 28);
           mat.emissive.setRGB(0.494, 0.949, 1.0);
           const boost = ref.isBlade ? 0.58 + 0.44 * cyanPulse : 0.36 + 0.42 * cyanPulse;
           mat.emissiveIntensity = Math.min(1.06, ref.baseIntensity + boost);
+        } else if (utilityTelegraph) {
+          // Cool Silver-White (#dce8f5) non-damaging utility pushback cue (pushback_pulse / Pommel Shove).
+          const utilPulse = 0.65 + 0.35 * Math.sin(ctx.elapsed * 22);
+          mat.emissive.setRGB(0.863, 0.910, 0.961);
+          mat.emissiveIntensity = Math.min(1.02, ref.baseIntensity + 0.34 + 0.48 * utilPulse);
         } else if (isCrimsonGoldCast) {
-          // Radiant crimson-gold cast glow for lane_web & meteor_shower (clamped <= 1.05 luma).
+          // Unified Deep Crimson (#ff3b2f) with bright orange-crimson core for lane_web & meteor_shower (clamped <= 1.04 luma).
           const cgMix = 0.5 + 0.5 * Math.sin(ctx.elapsed * 20);
           mat.emissive.setRGB(
             1.0,
-            0.30 + 0.50 * cgMix,
-            0.22 + 0.16 * cgMix,
+            0.231 + 0.16 * cgMix,
+            0.184 + 0.04 * cgMix,
           );
           mat.emissiveIntensity = Math.min(1.04, ref.baseIntensity + 0.42 + 0.46 * cgMix);
         } else if (telegraph) {
           if (unparryableTelegraph) {
-            // Distinct deep crimson (#ff4a3d) telegraph pulse on unparryable slams / gap-closers / casts.
-            mat.emissive.setRGB(1.0, 0.290, 0.239);
+            // Unified Deep Crimson (#ff3b2f) telegraph pulse on unparryable slams / gap-closers / casts.
+            mat.emissive.setRGB(1.0, 0.231, 0.184);
             mat.emissiveIntensity = Math.min(1.02, ref.baseIntensity + 0.36 + telegraphPulse * 0.58);
           } else if (glint) {
-            if (isBoss) {
-              // Crisper #fff0b8 pre-zenith weapon parry cue (clamped safely <= 1.1 luma).
-              mat.emissive.setRGB(1.0, 0.941, 0.722);
-              const glintBoost = ref.isBlade ? 0.52 + 0.56 * glintBuild : 0.34 + 0.66 * glintBuild;
-              mat.emissiveIntensity = Math.min(1.08, ref.baseIntensity + glintBoost);
-            } else {
-              // Silver-amber #ffe6a8 windup cue building right at windup peak (clamped <= 1.05 luma).
-              mat.emissive.setRGB(1.0, 0.902, 0.659);
-              mat.emissiveIntensity = Math.min(1.02, ref.baseIntensity + (0.34 + 0.66 * glintBuild));
-            }
+            // Unified Electric Cyan (#7ef2ff) pre-zenith parry cue for ALL regular enemies & bosses (clamped <= 1.08 luma).
+            mat.emissive.setRGB(0.494, 0.949, 1.0);
+            const glintBoost = isBoss
+              ? ref.isBlade
+                ? 0.54 + 0.54 * glintBuild
+                : 0.34 + 0.64 * glintBuild
+              : 0.34 + 0.64 * glintBuild;
+            mat.emissiveIntensity = Math.min(isBoss ? 1.08 : 1.04, ref.baseIntensity + glintBoost);
           } else {
-            mat.emissive.setRGB(0.95, 0.82, 0.48);
-            mat.emissiveIntensity = Math.min(0.65, ref.baseIntensity + telegraphPulse * 0.42);
+            // Subtle Electric Cyan anticipation shimmer before the peak parry window opens.
+            mat.emissive.setRGB(0.494, 0.949, 1.0);
+            mat.emissiveIntensity = Math.min(0.58, ref.baseIntensity + telegraphPulse * 0.34);
           }
         } else if (staggered) {
           mat.emissive.setRGB(0.82, 0.88, 0.98);
@@ -694,33 +731,42 @@ export class EnemyLayer implements IRenderLayer {
       }
     }
 
-    // Weapon/shoulder windup glint star: #ffe6a8 parry glint building right at windup peak,
-    // bright cyan #7ef2ff for Spire Vanguard Sky-Joust anti-air dive, #ff3b2f crimson unparryable cue, vs spectral blink.
+    // Weapon/shoulder windup glint star:
+    // - Electric Cyan (#7ef2ff) for ALL parryable attacks (melee glints, Ronin Riposte, Sky-Joust dive)
+    // - Deep Crimson (#ff3b2f) for ALL unparryable slams / leaps / casts
+    // - Cool Silver-White (#dce8f5) for non-damaging utility pushbacks
     const star = entry.glintStar;
     const starMat = star.material as THREE.MeshBasicMaterial;
     if (isSkyJoustCyan) {
       const pulse = 0.65 + 0.35 * Math.sin(ctx.elapsed * 30);
-      starMat.color.setHex(GLINT_CYAN_PARRY_HEX);
+      starMat.color.setHex(GLINT_PARRY_CYAN_HEX);
       star.visible = true;
       star.scale.setScalar((0.88 + pulse * 0.96) / baseScale);
       star.rotation.z = ctx.elapsed * 7.5;
       starMat.opacity = 0.72 + 0.28 * pulse;
     } else if (glint) {
       const pop = Math.pow(Math.max(0.05, glintBuild), 0.7);
-      starMat.color.setHex(isBoss ? GLINT_BOSS_PARRY_HEX : GLINT_AMBER_HEX);
+      starMat.color.setHex(GLINT_PARRY_CYAN_HEX);
       star.visible = true;
       star.scale.setScalar((isBoss ? 0.52 + pop * 1.14 : 0.36 + pop * 0.82) / baseScale);
       star.rotation.z = glintNorm * Math.PI * 0.75;
       starMat.opacity = isBoss ? 0.62 + 0.38 * pop : 0.45 + 0.55 * pop;
+    } else if (utilityTelegraph) {
+      const pulse = 0.5 + 0.5 * Math.sin(ctx.elapsed * 22);
+      starMat.color.setHex(UTILITY_SILVER_HEX);
+      star.visible = true;
+      star.scale.setScalar((0.36 + pulse * 0.46) / baseScale);
+      star.rotation.z = ctx.elapsed * 4.5;
+      starMat.opacity = 0.46 + 0.42 * pulse;
     } else if (blinking) {
-      starMat.color.setHex(cloneVanishing ? 0x5cf29c : 0x5ef2e6);
+      starMat.color.setHex(cloneVanishing ? 0x5cf29c : GLINT_PARRY_CYAN_HEX);
       star.visible = true;
       star.scale.setScalar((0.55 + blinkNorm * 0.95) / baseScale);
       star.rotation.z = ctx.elapsed * 9.0;
       starMat.opacity = 0.55 + 0.45 * Math.sin(blinkNorm * Math.PI);
     } else if (isCrimsonGoldCast) {
       const pulse = 0.5 + 0.5 * Math.sin(ctx.elapsed * 22);
-      starMat.color.setHex(pulse > 0.5 ? 0xffcf66 : 0xff6b3d);
+      starMat.color.setHex(pulse > 0.5 ? TELEGRAPH_CRIMSON_CORE_HEX : TELEGRAPH_CRIMSON_HEX);
       star.visible = true;
       star.scale.setScalar((0.46 + pulse * 0.58) / baseScale);
       star.rotation.z = ctx.elapsed * 5.2;
@@ -736,7 +782,7 @@ export class EnemyLayer implements IRenderLayer {
       star.visible = false;
     }
 
-    // Ground telegraph ring: cyan anti-air dive target for Sky-Joust, silver-amber during parry cue, crimson for unparryable.
+    // Ground telegraph ring: Electric Cyan for parryable cues, Deep Crimson for unparryable, Silver-White for utility.
     const ring = entry.glintRing;
     const ringMat = ring.material as THREE.MeshBasicMaterial;
     if (isSkyJoustCyan && enemy.bossController) {
@@ -744,26 +790,33 @@ export class EnemyLayer implements IRenderLayer {
       const tx = enemy.bossController.skyJoustTargetX;
       const tz = enemy.bossController.skyJoustTargetZ;
       const tGroundY = this.sampleGroundY(tx, tz);
-      ringMat.color.setHex(GLINT_CYAN_PARRY_HEX);
+      ringMat.color.setHex(GLINT_PARRY_CYAN_HEX);
       ring.visible = true;
       ring.position.set(tx, tGroundY + 0.16, -tz);
       ring.scale.setScalar(2.4 + pulse * 1.15);
       ringMat.opacity = 0.52 + 0.40 * pulse;
     } else if (glint) {
-      ringMat.color.setHex(isBoss ? GLINT_BOSS_PARRY_HEX : GLINT_AMBER_HEX);
+      ringMat.color.setHex(GLINT_PARRY_CYAN_HEX);
       ring.visible = true;
       ring.position.set(enemy.x, groundY + 0.15, -enemy.y);
       ring.scale.setScalar(isBoss ? 0.62 + glintNorm * 1.28 : 0.55 + glintNorm * 1.15);
       ringMat.opacity = isBoss ? 0.36 + 0.56 * glintBuild : 0.28 + 0.54 * glintBuild;
+    } else if (utilityTelegraph) {
+      const pulse = 0.5 + 0.5 * Math.sin(ctx.elapsed * 22);
+      ringMat.color.setHex(UTILITY_SILVER_HEX);
+      ring.visible = true;
+      ring.position.set(enemy.x, groundY + 0.15, -enemy.y);
+      ring.scale.setScalar(0.85 + pulse * 0.95);
+      ringMat.opacity = 0.38 + 0.40 * pulse;
     } else if (blinking) {
-      ringMat.color.setHex(cloneVanishing ? 0x5cf29c : 0x5ef2e6);
+      ringMat.color.setHex(cloneVanishing ? 0x5cf29c : GLINT_PARRY_CYAN_HEX);
       ring.visible = true;
       ring.position.set(enemy.x, groundY + 0.15, -enemy.y);
       ring.scale.setScalar(1.25 - blinkNorm * 0.85);
       ringMat.opacity = 0.78 * (1 - blinkNorm * 0.35);
     } else if (isCrimsonGoldCast) {
       const pulse = 0.5 + 0.5 * Math.sin(ctx.elapsed * 22);
-      ringMat.color.setHex(pulse > 0.5 ? 0xffcf66 : 0xff6b3d);
+      ringMat.color.setHex(pulse > 0.5 ? TELEGRAPH_CRIMSON_CORE_HEX : TELEGRAPH_CRIMSON_HEX);
       ring.visible = true;
       ring.position.set(enemy.x, groundY + 0.15, -enemy.y);
       ring.scale.setScalar(1.05 + pulse * 0.85);
@@ -773,7 +826,7 @@ export class EnemyLayer implements IRenderLayer {
       ring.visible = true;
       ring.position.set(enemy.x, groundY + 0.15, -enemy.y);
       ring.scale.setScalar(0.85 + coilNorm * 1.35);
-      ringMat.opacity = (0.35 + 0.42 * telegraphPulse);
+      ringMat.opacity = 0.35 + 0.42 * telegraphPulse;
     } else {
       ring.visible = false;
     }
@@ -803,10 +856,21 @@ export class EnemyLayer implements IRenderLayer {
       vis.model.position.set(clone.x, groundY + yJitter, -clone.y);
       vis.model.scale.setScalar(1.24);
 
-      const fx = Math.hypot(clone.vx, clone.vy) > 0.1 ? clone.vx : clone.aimX;
-      const fy = Math.hypot(clone.vx, clone.vy) > 0.1 ? clone.vy : clone.aimY;
-      const yaw = Math.atan2(fx, -fy);
-      vis.model.rotation.y = yaw;
+      const cloneSpeed = Math.hypot(clone.vx, clone.vy);
+      const fx = cloneSpeed > 0.1 ? clone.vx : clone.aimX;
+      const fy = cloneSpeed > 0.1 ? clone.vy : clone.aimY;
+      const targetYaw = Math.atan2(fx, -fy);
+      if (!vis.hasYawInit) {
+        vis.model.rotation.y = targetYaw;
+        vis.prevYaw = targetYaw;
+        vis.hasYawInit = true;
+      } else {
+        let yawDelta = targetYaw - vis.model.rotation.y;
+        while (yawDelta > Math.PI) yawDelta -= Math.PI * 2;
+        while (yawDelta < -Math.PI) yawDelta += Math.PI * 2;
+        vis.model.rotation.y += yawDelta * (1 - Math.exp(-14 * dt));
+      }
+      const yaw = vis.model.rotation.y;
 
       for (let m = 0; m < vis.materials.length; m++) {
         vis.materials[m].opacity = opacity;
@@ -818,22 +882,29 @@ export class EnemyLayer implements IRenderLayer {
         while (dYaw < -Math.PI) dYaw += Math.PI * 2;
         vis.prevYaw = yaw;
 
-        const cloneSpeed = Math.hypot(clone.vx, clone.vy);
         anim.dt = dt;
         anim.turnRate = dt > 0 ? dYaw / dt : 0;
         anim.speedRatio = Math.min(1.5, cloneSpeed / 4.8);
         anim.hitFlinch = 0;
+        anim.swingDir = i % 2 === 0 ? 1 : -1;
+        anim.comboStep = 0;
+        anim.isChainedSwing = false;
 
         if (clone.state === 'windup') {
           const dur = Math.max(0.15, clone.telegraphDuration);
           const u = Math.max(0, Math.min(1, 1 - clone.stateTimer / dur));
           anim.state = clone.attackKind === 'bolt' ? 'spiral_cast' : 'slash';
-          anim.stateProgress = u * 0.23;
+          anim.stateProgress = clone.attackKind === 'bolt' ? u * 0.32 : u * 0.23;
         } else if (clone.state === 'lunge') {
           const dur = Math.max(0.1, clone.attackDuration);
           const u = Math.max(0, Math.min(1, 1 - clone.stateTimer / dur));
           anim.state = 'slash';
-          anim.stateProgress = 0.23 + u * 0.34;
+          anim.stateProgress = 0.23 + u * 0.31;
+        } else if (clone.state === 'recover') {
+          const dur = clone.attackKind === 'bolt' ? 0.42 : 0.46;
+          const u = Math.max(0, Math.min(1, 1 - clone.stateTimer / dur));
+          anim.state = clone.attackKind === 'bolt' ? 'spiral_cast' : 'slash';
+          anim.stateProgress = clone.attackKind === 'bolt' ? 0.78 + u * 0.22 : 0.54 + u * 0.46;
         } else if (clone.state === 'stalk' && cloneSpeed > 0.35) {
           anim.state = 'run';
           anim.stateProgress = 0;
@@ -844,7 +915,7 @@ export class EnemyLayer implements IRenderLayer {
         vis.rig.updateAnimation(anim);
       }
 
-      // Dim ash-tinted ground ring during clone windup (contrasts sharply against real Gardener's bright jade/gold).
+      // Telegraph ground ring on clone windup: Electric Cyan for parryable lunge, Deep Crimson for unparryable bolt.
       const ring = vis.glintRing;
       const ringMat = ring.material as THREE.MeshBasicMaterial;
       if (clone.state === 'windup') {
@@ -853,8 +924,8 @@ export class EnemyLayer implements IRenderLayer {
         ring.visible = true;
         ring.position.set(clone.x, groundY + 0.14, -clone.y);
         ring.scale.setScalar(0.65 + u * 0.85);
-        ringMat.color.setHex(clone.attackKind === 'bolt' ? 0xb85c54 : 0x7c8a84);
-        ringMat.opacity = 0.26 + 0.30 * u;
+        ringMat.color.setHex(clone.attackKind === 'bolt' ? TELEGRAPH_CRIMSON_HEX : GLINT_PARRY_CYAN_HEX);
+        ringMat.opacity = 0.28 + 0.34 * u;
       } else {
         ring.visible = false;
       }
@@ -912,9 +983,14 @@ export class EnemyLayer implements IRenderLayer {
         emissive: 0x44ff66,
         emissiveIntensity: 2.0,
         roughness: 0.3,
+        transparent: true,
+        opacity: 0.84,
+        depthWrite: false,
       });
       const mesh = new THREE.Mesh(this.projectileGeometry, mat);
       mesh.castShadow = false;
+      mesh.userData.isEmissive = true;
+      mesh.userData.skipDepthPrepass = true;
       this.object3D.add(mesh);
       this.projectileMeshes.push(mesh);
     }
@@ -929,21 +1005,36 @@ export class EnemyLayer implements IRenderLayer {
       mesh.visible = true;
       mesh.position.set(proj.x, this.sampleGroundY(proj.x, proj.y) + 0.6, -proj.y);
 
+      let fade = 1.0;
+      if (proj.fading) {
+        const dur = Math.max(0.05, proj.fadeDuration ?? 0.24);
+        const t = Math.max(0, Math.min(1, (proj.fadeTimer ?? 0) / dur));
+        fade = t * t;
+      } else {
+        const fadeWindow = Math.min(0.45, proj.maxLife * 0.35);
+        if (fadeWindow > 0.001 && proj.life < fadeWindow) {
+          const t = Math.max(0, Math.min(1, proj.life / fadeWindow));
+          fade = t * t * (3 - 2 * t);
+        }
+      }
+      const scaleFade = 0.45 + 0.55 * fade;
+
       const mat = mesh.material as THREE.MeshStandardMaterial;
+      mat.opacity = 0.84 * fade;
       const pulse = 0.75 + 0.25 * Math.sin(ctx.elapsed * 18 + i * 1.7);
       const golden = proj.golden === true;
       if (golden) {
         // Ronin crescent wave: a wide flat golden slash.
         mat.emissive.setRGB(1.0, 0.72, 0.2);
-        mat.emissiveIntensity = 2.6 * pulse;
-        const size = 1.1 + Math.sin(ctx.elapsed * 24 + i * 1.9) * 0.12;
+        mat.emissiveIntensity = 2.6 * pulse * fade;
+        const size = (1.1 + Math.sin(ctx.elapsed * 24 + i * 1.9) * 0.12) * scaleFade;
         mesh.scale.set(size * 1.5, size * 0.22, size * 1.5);
       } else {
         const violet = i % 2 === 0;
         mat.emissive.setRGB(violet ? 0.7 : 0.35, violet ? 0.4 : 0.95, violet ? 0.95 : 0.5);
-        mat.emissiveIntensity = 2.0 * pulse;
+        mat.emissiveIntensity = 2.0 * pulse * fade;
 
-        const size = 0.72 + Math.sin(ctx.elapsed * 20 + i * 1.3) * 0.14;
+        const size = (0.72 + Math.sin(ctx.elapsed * 20 + i * 1.3) * 0.14) * scaleFade;
         mesh.scale.setScalar(size);
       }
     }
@@ -958,9 +1049,14 @@ export class EnemyLayer implements IRenderLayer {
         emissive: 0xffffff,
         emissiveIntensity: 2.6,
         roughness: 0.25,
+        transparent: true,
+        opacity: 0.84,
+        depthWrite: false,
       });
       const mesh = new THREE.Mesh(this.friendlyProjectileGeometry, mat);
       mesh.castShadow = false;
+      mesh.userData.isEmissive = true;
+      mesh.userData.skipDepthPrepass = true;
       this.object3D.add(mesh);
       this.friendlyProjectileMeshes.push(mesh);
     }
@@ -975,12 +1071,27 @@ export class EnemyLayer implements IRenderLayer {
       mesh.visible = true;
       mesh.position.set(proj.x, this.sampleGroundY(proj.x, proj.y) + 0.6, -proj.y);
 
+      let fade = 1.0;
+      if (proj.fading) {
+        const dur = Math.max(0.05, proj.fadeDuration ?? 0.22);
+        const t = Math.max(0, Math.min(1, (proj.fadeTimer ?? 0) / dur));
+        fade = t * t;
+      } else {
+        const fadeWindow = Math.min(0.45, proj.maxLife * 0.35);
+        if (fadeWindow > 0.001 && proj.life < fadeWindow) {
+          const t = Math.max(0, Math.min(1, proj.life / fadeWindow));
+          fade = t * t * (3 - 2 * t);
+        }
+      }
+      const scaleFade = 0.45 + 0.55 * fade;
+
       const mat = mesh.material as THREE.MeshStandardMaterial;
+      mat.opacity = 0.84 * fade;
       mat.emissive.setRGB(0.9, 0.96, 1.0);
       const pulse = 0.85 + 0.15 * Math.sin(ctx.elapsed * 24 + i * 1.3);
-      mat.emissiveIntensity = 2.6 * pulse;
+      mat.emissiveIntensity = 2.6 * pulse * fade;
 
-      const size = 0.6 + Math.sin(ctx.elapsed * 22 + i * 1.7) * 0.1;
+      const size = (0.6 + Math.sin(ctx.elapsed * 22 + i * 1.7) * 0.1) * scaleFade;
       mesh.scale.setScalar(size);
     }
   }
@@ -996,11 +1107,13 @@ export class EnemyLayer implements IRenderLayer {
         continue;
       }
       mesh.visible = true;
-      // Centered on the blade clash height so the parry ring frames the steel impact cleanly.
+      // Centered on the blade clash height: Electric Cyan -> bright white flash (#7ef2ff -> #d6fbff).
       mesh.position.set(clash.x, this.sampleGroundY(clash.x, clash.y) + 0.96, -clash.y);
       const p = Math.min(1, clash.age / CLASH_SPARK_DURATION);
       mesh.scale.setScalar(0.28 + Math.pow(p, 0.65) * 1.75);
-      (mesh.material as THREE.MeshBasicMaterial).opacity = (1 - p) * 0.92;
+      const mat = mesh.material as THREE.MeshBasicMaterial;
+      mat.color.copy(PARRY_CLASH_COLOR_B).lerp(PARRY_CLASH_COLOR_A, Math.min(1, p * 1.6));
+      mat.opacity = (1 - p) * 0.92;
     }
   }
 
@@ -1015,17 +1128,10 @@ export class EnemyLayer implements IRenderLayer {
 
     for (let i = 0; i < MAX_PARRY_SPARKS; i++) {
       const sp = sparks[i];
-      if (!sp || !sp.active) {
-        if (this.hadActiveSparks) {
-          scaleScratch.set(0, 0, 0);
-          posScratch.set(0, -100, 0);
-          quatScratch.identity();
-          matScratch.compose(posScratch, quatScratch, scaleScratch);
-          this.parrySparkMesh.setMatrixAt(i, matScratch);
-        }
-        continue;
-      }
-      activeCount++;
+      if (!sp || !sp.active) continue;
+      if (activeCount >= MAX_PARRY_SPARKS) break;
+
+      const idx = activeCount++;
       const p = Math.min(1, sp.age / sp.life);
       const fade = 1 - p;
       const groundY = this.sampleGroundY(sp.x, sp.y);
@@ -1041,11 +1147,16 @@ export class EnemyLayer implements IRenderLayer {
       const thick = sp.kind === 'hit' ? 0.78 + 0.62 * fade : 0.65 + 0.55 * fade;
       scaleScratch.set(thick, thick, sp.len * (0.35 + 0.65 * fade));
       matScratch.compose(posScratch, quatScratch, scaleScratch);
-      this.parrySparkMesh.setMatrixAt(i, matScratch);
-      this.parrySparkMesh.setColorAt(i, sp.kind === 'hit' ? HIT_SPARK_COLOR : PARRY_SPARK_COLOR);
+      this.parrySparkMesh.setMatrixAt(idx, matScratch);
+      // Parry clash sparks flare Electric Cyan -> bright white core on initial burst.
+      this.parrySparkMesh.setColorAt(
+        idx,
+        sp.kind === 'hit' ? HIT_SPARK_COLOR : p < 0.35 ? PARRY_CLASH_COLOR_B : PARRY_SPARK_COLOR,
+      );
     }
 
-    if (activeCount > 0 || this.hadActiveSparks) {
+    this.parrySparkMesh.count = activeCount;
+    if (activeCount > 0) {
       this.parrySparkMesh.instanceMatrix.needsUpdate = true;
       if (this.parrySparkMesh.instanceColor) {
         this.parrySparkMesh.instanceColor.needsUpdate = true;
@@ -1117,26 +1228,77 @@ export class EnemyLayer implements IRenderLayer {
     } else if (enemy.state === 'blink_out') {
       anim.state = 'spiral_cast';
       const dur = Math.max(0.08, enemy.telegraphDuration ?? 0.22);
-      anim.stateProgress = Math.max(0, Math.min(1, 1 - enemy.stateTimer / dur));
+      anim.stateProgress = Math.max(0, Math.min(1, 1 - enemy.stateTimer / dur)) * 0.45;
+      anim.swingDir = 1;
+      anim.comboStep = 0;
+      anim.isChainedSwing = false;
     } else if (enemy.state === 'backstep') {
       anim.state = 'dash';
       anim.stateProgress = Math.max(0, Math.min(1, 1 - enemy.stateTimer / 0.2));
+      anim.swingDir = enemy.swingDir ?? 1;
+      anim.comboStep = 0;
+      anim.isChainedSwing = false;
     } else if (enemy.state === 'telegraph') {
-      anim.state = 'slash';
       const dur = Math.max(0.15, enemy.telegraphDuration ?? 0.48);
       const u = Math.max(0, Math.min(1, 1 - enemy.stateTimer / dur));
-      anim.stateProgress = u * 0.22;
+      const isCaster = enemy.assetId === 'ash_caster' || enemy.lastAttackAnim === 'spiral_cast';
+      const isThrust = enemy.assetId === 'colonnade_lancer' || enemy.lastAttackAnim === 'thrust';
+      anim.swingDir = enemy.swingDir ?? 1;
+      anim.comboStep = enemy.comboStep ?? 0;
+      anim.isChainedSwing = enemy.isChainedSwing === true;
+      if (isCaster) {
+        // Graceful staff raise into aloft hold before firing ghostfire bolt.
+        anim.state = 'spiral_cast';
+        anim.stateProgress = u * 0.56;
+      } else if (isThrust) {
+        anim.state = 'thrust';
+        anim.stateProgress = u * 0.30;
+      } else {
+        anim.state = 'slash';
+        anim.stateProgress = u * 0.23;
+      }
     } else if (enemy.state === 'attack') {
-      anim.state = 'slash';
       const dur = Math.max(0.12, enemy.attackDuration ?? 0.2);
       const u = Math.max(0, Math.min(1, 1 - enemy.stateTimer / dur));
-      anim.stateProgress = 0.23 + u * 0.40;
+      const isThrust = enemy.assetId === 'colonnade_lancer' || enemy.lastAttackAnim === 'thrust';
+      anim.swingDir = enemy.swingDir ?? 1;
+      anim.comboStep = enemy.comboStep ?? 0;
+      anim.isChainedSwing = enemy.isChainedSwing === true;
+      if (isThrust) {
+        anim.state = 'thrust';
+        anim.stateProgress = 0.30 + u * 0.38;
+      } else {
+        anim.state = 'slash';
+        anim.stateProgress = 0.23 + u * 0.31;
+      }
+    } else if (enemy.state === 'recover' && enemy.lastAttackAnim) {
+      const dur = Math.max(0.25, enemy.recoverDuration ?? 0.65);
+      const u = Math.max(0, Math.min(1, 1 - enemy.stateTimer / dur));
+      anim.swingDir = enemy.swingDir ?? 1;
+      anim.comboStep = 0;
+      anim.isChainedSwing = false;
+      if (enemy.lastAttackAnim === 'spiral_cast') {
+        anim.state = 'spiral_cast';
+        anim.stateProgress = 0.64 + u * 0.36;
+      } else if (enemy.lastAttackAnim === 'thrust') {
+        anim.state = 'thrust';
+        anim.stateProgress = 0.68 + u * 0.32;
+      } else {
+        anim.state = 'slash';
+        anim.stateProgress = 0.54 + u * 0.46;
+      }
     } else if (speed > 0.35) {
       anim.state = 'run';
       anim.stateProgress = 0;
+      anim.swingDir = 1;
+      anim.comboStep = 0;
+      anim.isChainedSwing = false;
     } else {
       anim.state = 'idle';
       anim.stateProgress = 0;
+      anim.swingDir = 1;
+      anim.comboStep = 0;
+      anim.isChainedSwing = false;
     }
 
     rig.updateAnimation(anim);
@@ -1248,11 +1410,20 @@ export class EnemyLayer implements IRenderLayer {
     const emissiveColor = emissiveHex !== undefined ? new THREE.Color(emissiveHex) : null;
 
     const materials: EnemyMaterialRef[] = [];
+    const seenMats = new Map<
+      THREE.MeshStandardMaterial | THREE.MeshPhongMaterial,
+      EnemyMaterialRef
+    >();
     model.traverse((node) => {
       if (!(node instanceof THREE.Mesh)) return;
       const mat = node.material;
       if (mat instanceof THREE.MeshStandardMaterial || mat instanceof THREE.MeshPhongMaterial) {
         const isBlade = node.userData.isBlade === true;
+        const existing = seenMats.get(mat);
+        if (existing) {
+          if (isBlade) existing.isBlade = true;
+          return;
+        }
         const isEmissive =
           node.userData.isEmissive === true ||
           ((mat.emissive.r > 0.01 || mat.emissive.g > 0.01 || mat.emissive.b > 0.01) &&
@@ -1285,21 +1456,23 @@ export class EnemyLayer implements IRenderLayer {
           }
         }
 
-        materials.push({
+        const ref: EnemyMaterialRef = {
           mat,
           baseColor: mat.color.clone(),
           baseEmissive: mat.emissive.clone(),
           baseIntensity: mat.emissiveIntensity,
           isBlade,
-        });
+        };
+        seenMats.set(mat, ref);
+        materials.push(ref);
       }
     });
 
-    const glintRing = this.createRingMesh(GLINT_AMBER_HEX);
+    const glintRing = this.createRingMesh(GLINT_PARRY_CYAN_HEX);
 
-    // Pre-allocated #ffe6a8 weapon/shoulder glint star attached directly to the enemy model.
+    // Pre-allocated Electric Cyan (#7ef2ff) weapon/shoulder glint star attached directly to the enemy model.
     const glintStarMat = new THREE.MeshBasicMaterial({
-      color: GLINT_AMBER_HEX,
+      color: GLINT_PARRY_CYAN_HEX,
       transparent: true,
       opacity: 0,
       depthWrite: false,
@@ -1313,7 +1486,7 @@ export class EnemyLayer implements IRenderLayer {
     model.add(glintStar);
 
     const rig = model.userData.articulatedRig as ArticulatedRig | undefined;
-    return { id, assetId, model, rig, prevYaw: 0, materials, glintRing, glintStar };
+    return { id, assetId, model, rig, prevYaw: 0, hasYawInit: false, materials, glintRing, glintStar };
   }
 
   /** Build one pre-allocated desaturated ash-grey Blind Gardener clone visual (0 runtime allocations). */
@@ -1325,10 +1498,13 @@ export class EnemyLayer implements IRenderLayer {
     this.object3D.add(model);
 
     const materials: Array<THREE.MeshStandardMaterial | THREE.MeshPhongMaterial> = [];
+    const seenCloneMats = new Set<THREE.MeshStandardMaterial | THREE.MeshPhongMaterial>();
     model.traverse((node) => {
       if (!(node instanceof THREE.Mesh)) return;
       const mat = node.material;
       if (mat instanceof THREE.MeshStandardMaterial || mat instanceof THREE.MeshPhongMaterial) {
+        if (seenCloneMats.has(mat)) return;
+        seenCloneMats.add(mat);
         // Desaturated ash-grey silhouette (#5a6360) with dull non-glowing shears so the real Gardener stands out!
         mat.color.copy(CLONE_ASH_COLOR);
         mat.emissive.copy(CLONE_ASH_EMISSIVE);
@@ -1340,9 +1516,9 @@ export class EnemyLayer implements IRenderLayer {
       }
     });
 
-    const glintRing = this.createRingMesh(0x7c8a84);
+    const glintRing = this.createRingMesh(GLINT_PARRY_CYAN_HEX);
     const rig = model.userData.articulatedRig as ArticulatedRig | undefined;
-    return { model, rig, materials, glintRing, prevYaw: 0 };
+    return { model, rig, materials, glintRing, prevYaw: 0, hasYawInit: false };
   }
 
   /** Build the single pre-allocated Spire Vanguard Phase 2 destructible Sun-Banner mesh (0 runtime allocs). */

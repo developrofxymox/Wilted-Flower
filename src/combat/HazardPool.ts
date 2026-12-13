@@ -28,56 +28,63 @@ const DEFLECT_DAMAGE_MULT = 2.2;
 const DEFLECT_MIN_DAMAGE = 32;
 const DEFLECT_DEFAULT_POSTURE = 35;
 const ZONE_FADE_OUT = 0.22;
+const PROJECTILE_LIFE_FADE_WINDOW = 0.50;
+const PROJECTILE_IMPACT_FADE_TIME = 0.26;
+const PROJECTILE_CLEAR_FADE_TIME = 0.34;
+const PROJECTILE_FADE_DRAG = 9.0;
 const METEOR_FALL_WINDOW = 0.28;
 const METEOR_FALL_HEIGHT = 18.0;
 const METEOR_IMPACT_BURST_TIME = 0.22;
 const METEOR_CAMERA_PUNCH = 0.08;
-const MAX_HAZARD_LUMA = 1.05;
+const MAX_HAZARD_LUMA = 1.1;
 
-// Color-coded luminance-clamped (<= 1.05 luma) hazard palette:
-// Crimson-orange (#ff3b2f) = unparryable, Electric cyan (#7ef2ff) = parryable, Gold-white (#fff2a6) = deflected friendly.
+// Linear-space luminance-clamped (<= 1.1 luma) unified hazard palette:
+// Calibrated in true linear RGB so AsciiPostProcess tonemapping renders unmistakable
+// Deep Crimson-Orange (#ff3b2f) for unparryable, Electric Cyan (#5ceeff / #7ef2ff) for parryable,
+// and Solar Gold-White (#fff2a6) for deflected friendly projectiles.
 const COL_CRIMSON_R = 1.0;
-const COL_CRIMSON_G = 0.231;
-const COL_CRIMSON_B = 0.184;
+const COL_CRIMSON_G = 0.042;
+const COL_CRIMSON_B = 0.025;
 
-const COL_CYAN_R = 0.494;
-const COL_CYAN_G = 0.949;
-const COL_CYAN_B = 1.0;
+const COL_CYAN_R = 0.045;
+const COL_CYAN_G = 0.84;
+const COL_CYAN_B = 1.05;
 
-const COL_GOLD_R = 1.0;
-const COL_GOLD_G = 0.949;
-const COL_GOLD_B = 0.651;
+const COL_GOLD_R = 1.05;
+const COL_GOLD_G = 0.88;
+const COL_GOLD_B = 0.30;
 
-// Ghostfire bolt palette: cyan-teal (#5ef2e6) when parryable, violet-crimson (#ff4d6d) when unparryable.
-const COL_GHOST_TEAL_R = 0.369;
-const COL_GHOST_TEAL_G = 0.949;
-const COL_GHOST_TEAL_B = 0.902;
+// Ghostfire bolt palette matched to unified language:
+// Electric Cyan (#5ceeff / #7ef2ff) when parryable, Deep Crimson-Orange (#ff3b2f <-> #ff5a32) when unparryable.
+const COL_GHOST_TEAL_R = COL_CYAN_R;
+const COL_GHOST_TEAL_G = COL_CYAN_G;
+const COL_GHOST_TEAL_B = COL_CYAN_B;
 
-const COL_GHOST_CRIMSON_R = 1.0;
-const COL_GHOST_CRIMSON_G = 0.302;
-const COL_GHOST_CRIMSON_B = 0.427;
+const COL_GHOST_CRIMSON_R = COL_CRIMSON_R;
+const COL_GHOST_CRIMSON_G = COL_CRIMSON_G;
+const COL_GHOST_CRIMSON_B = COL_CRIMSON_B;
 
-const COL_GHOST_VIOLET_R = 0.82;
-const COL_GHOST_VIOLET_G = 0.24;
-const COL_GHOST_VIOLET_B = 0.66;
+const COL_GHOST_CORE_R = 1.02;
+const COL_GHOST_CORE_G = 0.095;
+const COL_GHOST_CORE_B = 0.032;
 
-// Ground telegraph progression: warm amber (#ffae38) -> bright crimson (#ff3228) right before detonation.
-const COL_TELE_AMBER_R = 1.0;
-const COL_TELE_AMBER_G = 0.682;
-const COL_TELE_AMBER_B = 0.22;
+// Ground telegraph progression: Deep Crimson (#ff3b2f) -> bright orange-crimson (#ff6338) right before detonation.
+const COL_TELE_AMBER_R = COL_CRIMSON_R;
+const COL_TELE_AMBER_G = 0.075;
+const COL_TELE_AMBER_B = 0.035;
 
 const COL_TELE_CRIMS_R = 1.0;
-const COL_TELE_CRIMS_G = 0.196;
-const COL_TELE_CRIMS_B = 0.157;
+const COL_TELE_CRIMS_G = 0.145;
+const COL_TELE_CRIMS_B = 0.048;
 
-// Falling meteor lance palette (clamped <= 1.05 luma): radiant gold (#ffcf66) -> crimson-orange (#ff6b3d).
+// Falling meteor lance palette (clamped <= 1.1 luma): Deep Crimson (#ff3b2f) -> bright orange-crimson (#ff6338).
 const COL_METEOR_GOLD_R = 1.0;
-const COL_METEOR_GOLD_G = 0.812;
-const COL_METEOR_GOLD_B = 0.400;
+const COL_METEOR_GOLD_G = 0.16;
+const COL_METEOR_GOLD_B = 0.05;
 
-const COL_METEOR_CRIMS_R = 1.0;
-const COL_METEOR_CRIMS_G = 0.420;
-const COL_METEOR_CRIMS_B = 0.239;
+const COL_METEOR_CRIMS_R = COL_CRIMSON_R;
+const COL_METEOR_CRIMS_G = COL_CRIMSON_G;
+const COL_METEOR_CRIMS_B = COL_CRIMSON_B;
 
 /**
  * Build a crisp bordered corridor outline geometry in the XZ plane (1x1 unit footprint, y = 0):
@@ -163,8 +170,56 @@ function createMeteorLanceGeometry(): THREE.BufferGeometry {
   return geo;
 }
 
+const PROJECTILE_VERTEX_SHADER = /* glsl */ `
+  attribute float aOpacity;
+  varying vec3 vColor;
+  varying float vAlpha;
+  varying vec3 vViewNormal;
+
+  void main() {
+    vAlpha = aOpacity;
+    #ifdef USE_INSTANCING_COLOR
+      vColor = instanceColor;
+    #else
+      vColor = vec3(1.0);
+    #endif
+    vec4 mvPos = vec4(position, 1.0);
+    vec3 instNormal = normal;
+    #ifdef USE_INSTANCING
+      mvPos = instanceMatrix * mvPos;
+      instNormal = mat3(instanceMatrix) * normal;
+    #endif
+    vViewNormal = normalize(normalMatrix * instNormal);
+    gl_Position = projectionMatrix * modelViewMatrix * mvPos;
+  }
+`;
+
+const PROJECTILE_FRAGMENT_SHADER = /* glsl */ `
+  precision highp float;
+  uniform vec3 uBaseColor;
+  varying vec3 vColor;
+  varying float vAlpha;
+  varying vec3 vViewNormal;
+
+  void main() {
+    if (vAlpha <= 0.005) discard;
+    // Neutral white uBaseColor (0xffffff) multiplied by per-instance color with crisp core shading.
+    float facing = clamp(abs(vViewNormal.z), 0.0, 1.0);
+    float coreLift = 0.88 + 0.18 * facing;
+    vec3 col = vColor * uBaseColor * coreLift;
+    float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    if (lum > 1.1) {
+      col *= 1.1 / max(lum, 0.0001);
+    }
+    gl_FragColor = vec4(col, vAlpha);
+  }
+`;
+
 interface ProjectileSlot {
   active: boolean;
+  fading: boolean;
+  fadeTimer: number;
+  fadeDuration: number;
   style: HazardProjectileStyle;
   x: number;
   z: number;
@@ -307,7 +362,9 @@ export class HazardPool {
   private readonly beamLanes: BeamLaneSlot[] = [];
 
   private readonly projectileGeo: THREE.SphereGeometry;
-  private readonly projectileMat: THREE.MeshBasicMaterial;
+  private readonly projectileOpacities: Float32Array;
+  private readonly projectileOpacityAttr: THREE.InstancedBufferAttribute;
+  private readonly projectileMat: THREE.ShaderMaterial;
   private readonly projectileMesh: THREE.InstancedMesh;
 
   private readonly ringGeo: THREE.RingGeometry;
@@ -347,10 +404,16 @@ export class HazardPool {
   private hadActiveCircleBursts = false;
   private hadActiveBeamZones = false;
   private hadActiveMeteors = false;
+  private prevActiveMeteors = 0;
   private pulseClock = 0;
 
   // Pre-allocated scratch math objects (zero per-frame heap allocations).
   private readonly matScratch = new THREE.Matrix4();
+  private readonly hiddenMatrix = new THREE.Matrix4().compose(
+    new THREE.Vector3(0, -100, 0),
+    new THREE.Quaternion(),
+    new THREE.Vector3(0, 0, 0),
+  );
   private readonly posScratch = new THREE.Vector3();
   private readonly quatScratch = new THREE.Quaternion();
   private readonly eulerScratch = new THREE.Euler();
@@ -360,10 +423,13 @@ export class HazardPool {
   constructor() {
     this.object3D.name = 'combat_hazard_pool';
 
-    // 1. Pre-allocate 256 projectile slots + 1 InstancedMesh draw call.
+    // 1. Pre-allocate 256 projectile slots + 1 InstancedMesh draw call (per-instance fade alpha).
     for (let i = 0; i < MAX_HAZARD_PROJECTILES; i++) {
       this.projectiles.push({
         active: false,
+        fading: false,
+        fadeTimer: 0,
+        fadeDuration: PROJECTILE_IMPACT_FADE_TIME,
         style: 'orb',
         x: 0,
         z: 0,
@@ -390,10 +456,23 @@ export class HazardPool {
       });
     }
     this.projectileGeo = new THREE.SphereGeometry(0.56, 10, 8);
-    this.projectileMat = new THREE.MeshBasicMaterial({
-      color: 0xffffff,
+    this.projectileOpacities = new Float32Array(MAX_HAZARD_PROJECTILES);
+    this.projectileOpacityAttr = new THREE.InstancedBufferAttribute(this.projectileOpacities, 1);
+    this.projectileGeo.setAttribute('aOpacity', this.projectileOpacityAttr);
+    this.projectileMat = new THREE.ShaderMaterial({
+      vertexShader: PROJECTILE_VERTEX_SHADER,
+      fragmentShader: PROJECTILE_FRAGMENT_SHADER,
+      uniforms: {
+        // Neutral pure white base color (0xffffff) so instanceColor is never darkened or hue-shifted.
+        uBaseColor: { value: new THREE.Color(0xffffff) },
+      },
+      transparent: true,
+      depthWrite: false,
       toneMapped: false,
     });
+    // Keep material.opacity < 0.85 so AsciiPostProcess routes projectiles through the
+    // translucent isCharVfx path and never leaves an opaque black mask box while fading out.
+    this.projectileMat.opacity = 0.84;
     this.projectileMesh = new THREE.InstancedMesh(
       this.projectileGeo,
       this.projectileMat,
@@ -626,7 +705,8 @@ export class HazardPool {
   }
 
   private safeSetMatrixAt(mesh: THREE.InstancedMesh, idx: number, mat: THREE.Matrix4): void {
-    if (idx < 0 || idx >= mesh.count) return;
+    const cap = mesh.instanceMatrix.count;
+    if (idx < 0 || idx >= cap) return;
     const e = mat.elements;
     if (!Number.isFinite(e[12]) || !Number.isFinite(e[13]) || !Number.isFinite(e[14])) return;
     mesh.setMatrixAt(idx, mat);
@@ -643,16 +723,17 @@ export class HazardPool {
     const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
     if (luma > maxLuma && luma > 0.0001) {
       const s = maxLuma / luma;
-      col.setRGB(Math.min(1.05, r * s), Math.min(1.05, g * s), Math.min(1.05, b * s));
+      col.setRGB(Math.min(1.1, r * s), Math.min(1.1, g * s), Math.min(1.1, b * s));
     } else {
-      col.setRGB(Math.min(1.05, r), Math.min(1.05, g), Math.min(1.05, b));
+      col.setRGB(Math.min(1.1, r), Math.min(1.1, g), Math.min(1.1, b));
     }
   }
 
   private safeSetColorAt(mesh: THREE.InstancedMesh, idx: number, col: THREE.Color): void {
-    if (idx < 0 || idx >= mesh.count) return;
+    const cap = mesh.instanceMatrix.count;
+    if (idx < 0 || idx >= cap) return;
     if (!mesh.instanceColor) {
-      mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(mesh.count * 3), 3);
+      mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(cap * 3), 3);
     }
     this.clampColorLuminance(col, MAX_HAZARD_LUMA);
     mesh.setColorAt(idx, col);
@@ -677,29 +758,40 @@ export class HazardPool {
     if (!Number.isFinite(x) || !Number.isFinite(z) || !Number.isFinite(vx) || !Number.isFinite(vz)) {
       return null;
     }
-    let slot = this.projectiles[0];
+    let slotIdx = 0;
     let lowestLife = Infinity;
+    let bestFadingIdx = -1;
+    let lowestFade = Infinity;
     for (let i = 0; i < MAX_HAZARD_PROJECTILES; i++) {
       const s = this.projectiles[i];
       if (!s.active) {
-        slot = s;
+        slotIdx = i;
+        bestFadingIdx = -1;
         break;
       }
-      if (s.life < lowestLife) {
+      if (s.fading && s.fadeTimer < lowestFade) {
+        lowestFade = s.fadeTimer;
+        bestFadingIdx = i;
+      } else if (!s.fading && s.life < lowestLife) {
         lowestLife = s.life;
-        slot = s;
+        slotIdx = i;
       }
     }
+    if (bestFadingIdx >= 0) slotIdx = bestFadingIdx;
+    const slot = this.projectiles[slotIdx];
     const rawSpeed = Math.hypot(vx, vz);
     const speed = rawSpeed > 0.0001 ? rawSpeed : 1;
     slot.active = true;
+    slot.fading = false;
+    slot.fadeTimer = 0;
+    slot.fadeDuration = PROJECTILE_IMPACT_FADE_TIME;
     slot.style = style;
     slot.x = x;
     slot.z = z;
     slot.vx = rawSpeed > 0.0001 ? vx : 0;
     slot.vz = rawSpeed > 0.0001 ? vz : 1;
     slot.speed = speed;
-    slot.radius = parryable ? radius * 1.12 : radius;
+    slot.radius = parryable ? radius * 1.18 : radius;
     slot.damage = damage;
     slot.postureDamage = postureDamage;
     slot.life = life;
@@ -716,6 +808,17 @@ export class HazardPool {
     slot.bloomBurstSpeed = 0;
     slot.bloomShiftAngle = 0;
     slot.bloomTriggered = false;
+
+    // Immediately write instanceColor on spawn so the first rendered frame never flashes stale color.
+    if (parryable) {
+      this.colorScratch.setRGB(COL_CYAN_R, COL_CYAN_G, COL_CYAN_B);
+    } else {
+      this.colorScratch.setRGB(COL_CRIMSON_R, COL_CRIMSON_G, COL_CRIMSON_B);
+    }
+    this.safeSetColorAt(this.projectileMesh, slotIdx, this.colorScratch);
+    if (this.projectileMesh.instanceColor) {
+      this.projectileMesh.instanceColor.needsUpdate = true;
+    }
     return slot;
   }
 
@@ -1378,12 +1481,23 @@ export class HazardPool {
 
   /** Immediately extinguish all rotating Sun-Clock laser beams. */
   public clearRotatingBeams(): void {
+    let clearedAny = false;
     for (let k = 0; k < MAX_ROTATING_BEAMS; k++) {
-      const slot = this.beamLanes[ROTATING_BEAM_SLOT_START + k];
+      const idx = ROTATING_BEAM_SLOT_START + k;
+      const slot = this.beamLanes[idx];
+      if (slot.active) {
+        this.beamCorridorMesh.setMatrixAt(idx, this.hiddenMatrix);
+        this.beamCoreMesh.setMatrixAt(idx, this.hiddenMatrix);
+        clearedAny = true;
+      }
       slot.active = false;
       slot.rotating = false;
       slot.hasHitPlayer = false;
       slot.hitCooldown = 0;
+    }
+    if (clearedAny) {
+      this.beamCorridorMesh.instanceMatrix.needsUpdate = true;
+      this.beamCoreMesh.instanceMatrix.needsUpdate = true;
     }
   }
 
@@ -1401,7 +1515,7 @@ export class HazardPool {
     telegraphTime = 1.58,
     activeTime = 0.22,
     damage = 22,
-    colorHex = 0xffd45c,
+    colorHex = 0xff3b2f,
   ): void {
     const clampedTele = Math.max(1.45, Math.min(1.75, Number.isFinite(telegraphTime) ? telegraphTime : 1.58));
     const clampedActive = Math.max(0.16, Math.min(0.32, Number.isFinite(activeTime) ? activeTime : 0.22));
@@ -1410,7 +1524,7 @@ export class HazardPool {
 
   /**
    * Spawn a razor-thin fast iaido blade-flurry slash line (`width ~0.38`, `telegraph 0.85s-1.00s`,
-   * high-contrast crimson-white blade sheen `#ff7b5c`). Reuses the instanced beam-lane pool (zero extra draw calls).
+   * unified Deep Crimson `#ff3b2f` blade sheen). Reuses the instanced beam-lane pool (zero extra draw calls).
    */
   public spawnBladeFlurryLine(
     x: number,
@@ -1421,7 +1535,7 @@ export class HazardPool {
     telegraphTime = 0.90,
     activeTime = 0.16,
     damage = 20,
-    colorHex = 0xff7b5c,
+    colorHex = 0xff3b2f,
   ): void {
     const clampedWidth = Math.max(0.28, Math.min(0.55, Number.isFinite(width) ? width : 0.38));
     const clampedTele = Math.max(0.82, Math.min(1.05, Number.isFinite(telegraphTime) ? telegraphTime : 0.90));
@@ -1442,7 +1556,7 @@ export class HazardPool {
     width = 1.55,
     baseAngle = 0,
     telegraphTime = 1.55,
-    colorHex = 0xffcf66,
+    colorHex = 0xff3b2f,
     damage = 22,
   ): void {
     if (!Number.isFinite(centerX) || !Number.isFinite(centerZ)) return;
@@ -1572,87 +1686,111 @@ export class HazardPool {
     return slot;
   }
 
-  /** Clear only hostile (non-friendly) projectiles (e.g. during boss phase shifts). */
+  private beginProjectileFade(
+    p: ProjectileSlot,
+    duration = PROJECTILE_IMPACT_FADE_TIME,
+    velScale = 0.25,
+  ): void {
+    if (p.fading) return;
+    p.fading = true;
+    p.fadeDuration = Math.max(0.08, duration);
+    p.fadeTimer = p.fadeDuration;
+    p.parryable = false;
+    p.angularVel = 0;
+    p.accel = 0;
+    p.bloomDelay = 0;
+    p.bloomTriggered = true;
+    p.vx *= velScale;
+    p.vz *= velScale;
+    p.speed *= velScale;
+  }
+
+  /** Smoothly dissolve only hostile (non-friendly) projectiles (e.g. during boss phase shifts). */
   public clearHostileProjectiles(): void {
     for (let i = 0; i < MAX_HAZARD_PROJECTILES; i++) {
-      if (!this.projectiles[i].friendly) {
-        this.projectiles[i].active = false;
+      const p = this.projectiles[i];
+      if (p.active && !p.friendly && !p.fading) {
+        this.beginProjectileFade(p, PROJECTILE_CLEAR_FADE_TIME, 0.35);
       }
     }
   }
 
   /** Immediately clear every active projectile, shockwave ring, ground zone, beam lane, and meteor. */
   public clear(): void {
-    for (let i = 0; i < MAX_HAZARD_PROJECTILES; i++) this.projectiles[i].active = false;
+    for (let i = 0; i < MAX_HAZARD_PROJECTILES; i++) {
+      const p = this.projectiles[i];
+      p.active = false;
+      p.fading = false;
+      p.fadeTimer = 0;
+      p.parryable = false;
+      p.friendly = false;
+      p.sourceEnemyId = null;
+      this.projectileOpacities[i] = 0;
+      this.projectileMesh.setMatrixAt(i, this.hiddenMatrix);
+    }
+    this.projectileOpacityAttr.needsUpdate = true;
+    this.projectileMesh.instanceMatrix.needsUpdate = true;
+    this.projectileMesh.visible = false;
+    this.hadActiveProjectiles = false;
+
     for (let i = 0; i < MAX_HAZARD_RINGS; i++) {
-      this.rings[i].active = false;
-      this.rings[i].persistent = false;
+      const r = this.rings[i];
+      r.active = false;
+      r.persistent = false;
+      r.hasHitPlayer = false;
+      r.hitCooldown = 0;
+      this.ringMesh.setMatrixAt(i, this.hiddenMatrix);
     }
-    for (let i = 0; i < MAX_HAZARD_ZONES; i++) this.zones[i].active = false;
+    this.ringMesh.instanceMatrix.needsUpdate = true;
+    this.ringMesh.visible = false;
+    this.hadActiveRings = false;
+
+    for (let i = 0; i < MAX_HAZARD_ZONES; i++) {
+      const z = this.zones[i];
+      z.active = false;
+      z.isMeteor = false;
+      z.isBlightPool = false;
+      z.impactTriggered = false;
+      z.hasHitPlayer = false;
+      z.hitCooldown = 0;
+      z.elapsed = 0;
+      this.circleOuterMesh.setMatrixAt(i, this.hiddenMatrix);
+      this.circleInnerMesh.setMatrixAt(i, this.hiddenMatrix);
+      this.circleBurstMesh.setMatrixAt(i, this.hiddenMatrix);
+    }
+    this.circleOuterMesh.instanceMatrix.needsUpdate = true;
+    this.circleInnerMesh.instanceMatrix.needsUpdate = true;
+    this.circleBurstMesh.instanceMatrix.needsUpdate = true;
+    this.circleOuterMesh.visible = false;
+    this.circleInnerMesh.visible = false;
+    this.circleBurstMesh.visible = false;
+    this.hadActiveCircleZones = false;
+    this.hadActiveCircleBursts = false;
+
     for (let i = 0; i < MAX_BEAM_LANES; i++) {
-      this.beamLanes[i].active = false;
-      this.beamLanes[i].rotating = false;
+      const b = this.beamLanes[i];
+      b.active = false;
+      b.rotating = false;
+      b.hasHitPlayer = false;
+      b.hitCooldown = 0;
+      b.elapsed = 0;
+      this.beamCorridorMesh.setMatrixAt(i, this.hiddenMatrix);
+      this.beamCoreMesh.setMatrixAt(i, this.hiddenMatrix);
     }
+    this.beamCorridorMesh.instanceMatrix.needsUpdate = true;
+    this.beamCoreMesh.instanceMatrix.needsUpdate = true;
+    this.beamCorridorMesh.visible = false;
+    this.beamCoreMesh.visible = false;
+    this.hadActiveBeamZones = false;
 
-    this.posScratch.set(0, -100, 0);
-    this.quatScratch.identity();
-    this.scaleScratch.set(0, 0, 0);
-    this.matScratch.compose(this.posScratch, this.quatScratch, this.scaleScratch);
-
-    if (this.hadActiveProjectiles) {
-      for (let i = 0; i < MAX_HAZARD_PROJECTILES; i++) {
-        this.projectileMesh.setMatrixAt(i, this.matScratch);
-      }
-      this.projectileMesh.instanceMatrix.needsUpdate = true;
-      this.projectileMesh.visible = false;
-      this.hadActiveProjectiles = false;
+    for (let i = 0; i < MAX_HAZARD_METEORS; i++) {
+      this.meteorMesh.setMatrixAt(i, this.hiddenMatrix);
     }
-    if (this.hadActiveRings) {
-      for (let i = 0; i < MAX_HAZARD_RINGS; i++) {
-        this.ringMesh.setMatrixAt(i, this.matScratch);
-      }
-      this.ringMesh.instanceMatrix.needsUpdate = true;
-      this.ringMesh.visible = false;
-      this.hadActiveRings = false;
-    }
-    if (this.hadActiveCircleZones) {
-      for (let i = 0; i < MAX_HAZARD_ZONES; i++) {
-        this.circleOuterMesh.setMatrixAt(i, this.matScratch);
-        this.circleInnerMesh.setMatrixAt(i, this.matScratch);
-      }
-      this.circleOuterMesh.instanceMatrix.needsUpdate = true;
-      this.circleInnerMesh.instanceMatrix.needsUpdate = true;
-      this.circleOuterMesh.visible = false;
-      this.circleInnerMesh.visible = false;
-      this.hadActiveCircleZones = false;
-    }
-    if (this.hadActiveCircleBursts) {
-      for (let i = 0; i < MAX_HAZARD_ZONES; i++) {
-        this.circleBurstMesh.setMatrixAt(i, this.matScratch);
-      }
-      this.circleBurstMesh.instanceMatrix.needsUpdate = true;
-      this.circleBurstMesh.visible = false;
-      this.hadActiveCircleBursts = false;
-    }
-    if (this.hadActiveBeamZones) {
-      for (let i = 0; i < MAX_BEAM_LANES; i++) {
-        this.beamCorridorMesh.setMatrixAt(i, this.matScratch);
-        this.beamCoreMesh.setMatrixAt(i, this.matScratch);
-      }
-      this.beamCorridorMesh.instanceMatrix.needsUpdate = true;
-      this.beamCoreMesh.instanceMatrix.needsUpdate = true;
-      this.beamCorridorMesh.visible = false;
-      this.beamCoreMesh.visible = false;
-      this.hadActiveBeamZones = false;
-    }
-    if (this.hadActiveMeteors) {
-      for (let i = 0; i < MAX_HAZARD_METEORS; i++) {
-        this.meteorMesh.setMatrixAt(i, this.matScratch);
-      }
-      this.meteorMesh.instanceMatrix.needsUpdate = true;
-      this.meteorMesh.visible = false;
-      this.hadActiveMeteors = false;
-    }
+    this.meteorMesh.count = 0;
+    this.meteorMesh.instanceMatrix.needsUpdate = true;
+    this.meteorMesh.visible = false;
+    this.prevActiveMeteors = 0;
+    this.hadActiveMeteors = false;
   }
 
   // --- Per-frame Zero-Allocation Simulation & InstancedMesh Sync ------------
@@ -1695,156 +1833,171 @@ export class HazardPool {
     const px = player.x;
     const pz = player.z;
 
+    const deflectRangeSq = DEFLECT_RANGE * DEFLECT_RANGE;
+
     for (let i = 0; i < MAX_HAZARD_PROJECTILES; i++) {
       const p = this.projectiles[i];
-      if (!p.active) {
-        if (this.hadActiveProjectiles) {
-          pos.set(0, -100, 0);
-          scl.set(0, 0, 0);
-          mat.compose(pos, quat, scl);
-          this.projectileMesh.setMatrixAt(i, mat);
-        }
-        continue;
-      }
+      if (!p.active) continue;
 
-      p.age += dt;
-      if (!p.friendly) {
-        // Touhou per-bullet kinematics: delayed bloom snap, smooth curving arcs, and speed ramp/slowdown (zero allocs).
-        if (p.bloomDelay > 0 && !p.bloomTriggered && p.age >= p.bloomDelay) {
-          p.bloomTriggered = true;
-          const curAng = Math.atan2(p.vz, p.vx) + p.bloomShiftAngle;
-          p.speed = p.bloomBurstSpeed;
-          p.vx = Math.cos(curAng) * p.speed;
-          p.vz = Math.sin(curAng) * p.speed;
-          p.accel = 0;
-        } else {
-          if (p.angularVel !== 0) {
-            const dAng = p.angularVel * dt;
-            const c = Math.cos(dAng);
-            const s = Math.sin(dAng);
-            const nvx = p.vx * c - p.vz * s;
-            const nvz = p.vx * s + p.vz * c;
-            p.vx = nvx;
-            p.vz = nvz;
-          }
-          if (p.accel !== 0) {
-            const newSpeed = Math.max(p.minSpeed, Math.min(p.maxSpeed, p.speed + p.accel * dt));
-            if (p.speed > 0.0001) {
-              const ratio = newSpeed / p.speed;
-              p.vx *= ratio;
-              p.vz *= ratio;
-            }
-            p.speed = newSpeed;
-          }
-        }
-      }
+      let fade = 1.0;
 
-      p.x += p.vx * dt;
-      p.z += p.vz * dt;
-      p.life -= dt;
-
-      if (p.life <= 0 || collision.overlaps(p.x, p.z, p.radius * 0.50)) {
-        p.active = false;
-        pos.set(0, -100, 0);
-        scl.set(0, 0, 0);
-        mat.compose(pos, quat, scl);
-        this.projectileMesh.setMatrixAt(i, mat);
-        continue;
-      }
-
-      if (!p.friendly) {
-        const dx = px - p.x;
-        const dz = pz - p.z;
-        const dist = Math.hypot(dx, dz);
-        const coreHitRadius = p.radius * TOUHOU_CORE_HITBOX_RATIO;
-
-        // Parryable electric cyan orb: deflect straight back at the firing enemy at 1.8x speed!
-        if (p.parryable && player.isParryActive && dist < DEFLECT_RANGE) {
-          let dirX = player.aimX;
-          let dirZ = player.aimZ;
-          const shooter = p.sourceEnemyId ? enemies.findEnemyById(p.sourceEnemyId) : null;
-          if (shooter && shooter.hp > 0) {
-            dirX = shooter.x - p.x;
-            dirZ = shooter.y - p.z;
-          }
-          const len = Math.hypot(dirX, dirZ);
-          if (len > 0.0001) {
-            dirX /= len;
-            dirZ /= len;
-          } else {
-            const pLen = Math.hypot(p.vx, p.vz);
-            if (pLen > 0.0001) {
-              dirX = -p.vx / pLen;
-              dirZ = -p.vz / pLen;
-            } else {
-              dirX = 0;
-              dirZ = 1;
-            }
-          }
-
-          p.friendly = true;
-          p.parryable = false;
-          p.angularVel = 0;
-          p.accel = 0;
-          p.bloomDelay = 0;
-          p.bloomTriggered = true;
-          p.speed = Math.max(8.5, p.speed) * DEFLECT_SPEED_MULT;
-          p.vx = dirX * p.speed;
-          p.vz = dirZ * p.speed;
-          p.life = 2.6;
-          p.maxLife = 2.6;
-          p.damage = Math.max(DEFLECT_MIN_DAMAGE, Math.round(p.damage * DEFLECT_DAMAGE_MULT));
-          p.postureDamage = Math.max(DEFLECT_DEFAULT_POSTURE, p.postureDamage);
-          player.onParryDeflect(p.x, p.z, dirX, dirZ);
-        } else if (!player.isDashing && dist < player.radius + coreHitRadius) {
+      if (p.fading) {
+        p.fadeTimer -= dt;
+        if (p.fadeTimer <= 0) {
           p.active = false;
-          const kx = dist > 0.0001 ? dx / dist : 0;
-          const kz = dist > 0.0001 ? dz / dist : 1;
-          player.onDamage(p.damage, kx, kz);
-          pos.set(0, -100, 0);
-          scl.set(0, 0, 0);
-          mat.compose(pos, quat, scl);
-          this.safeSetMatrixAt(this.projectileMesh, i, mat);
+          p.fading = false;
+          this.projectileOpacities[i] = 0;
+          this.projectileMesh.setMatrixAt(i, this.hiddenMatrix);
           continue;
         }
+        const drag = Math.exp(-PROJECTILE_FADE_DRAG * dt);
+        p.vx *= drag;
+        p.vz *= drag;
+        p.x += p.vx * dt;
+        p.z += p.vz * dt;
+        const linearFade = Math.max(0, Math.min(1, p.fadeTimer / p.fadeDuration));
+        fade = linearFade * linearFade;
       } else {
-        // Deflected friendly gold-white projectile seeks enemies & deals HP + posture damage.
-        let hit = false;
-        for (let eIdx = 0; eIdx < enemyList.length; eIdx++) {
-          const e = enemyList[eIdx];
-          if (e.hp <= 0) continue;
-          if (e.roninInvuln !== undefined && e.roninInvuln > 0) continue;
-          const eRad = enemies.getEnemyRadius(e.assetId);
-          const dx = e.x - p.x;
-          const dz = e.y - p.z;
-          const hitR = eRad + p.radius + 0.15;
-          if (dx * dx + dz * dz <= hitR * hitR) {
-            const vLen = Math.hypot(p.vx, p.vz);
-            const hDirX = vLen > 0.0001 ? p.vx / vLen : 0;
-            const hDirZ = vLen > 0.0001 ? p.vz / vLen : 1;
-            enemies.onDeflectedHazardHit(
-              e.id,
-              p.damage,
-              p.postureDamage,
-              hDirX,
-              hDirZ,
-            );
-            p.active = false;
-            hit = true;
-            break;
+        p.age += dt;
+        if (!p.friendly) {
+          // Touhou per-bullet kinematics: delayed bloom snap, smooth curving arcs, and speed ramp/slowdown (zero allocs).
+          if (p.bloomDelay > 0 && !p.bloomTriggered && p.age >= p.bloomDelay) {
+            p.bloomTriggered = true;
+            const curAng = Math.atan2(p.vz, p.vx) + p.bloomShiftAngle;
+            p.speed = p.bloomBurstSpeed;
+            p.vx = Math.cos(curAng) * p.speed;
+            p.vz = Math.sin(curAng) * p.speed;
+            p.accel = 0;
+          } else {
+            if (p.angularVel !== 0) {
+              const dAng = p.angularVel * dt;
+              const c = Math.cos(dAng);
+              const s = Math.sin(dAng);
+              const nvx = p.vx * c - p.vz * s;
+              const nvz = p.vx * s + p.vz * c;
+              p.vx = nvx;
+              p.vz = nvz;
+            }
+            if (p.accel !== 0) {
+              const newSpeed = Math.max(p.minSpeed, Math.min(p.maxSpeed, p.speed + p.accel * dt));
+              if (p.speed > 0.0001) {
+                const ratio = newSpeed / p.speed;
+                p.vx *= ratio;
+                p.vz *= ratio;
+              }
+              p.speed = newSpeed;
+            }
           }
         }
-        if (hit) {
-          pos.set(0, -100, 0);
-          scl.set(0, 0, 0);
-          mat.compose(pos, quat, scl);
-          this.safeSetMatrixAt(this.projectileMesh, i, mat);
+
+        p.x += p.vx * dt;
+        p.z += p.vz * dt;
+        p.life -= dt;
+
+        if (p.life <= 0) {
+          p.active = false;
+          this.projectileOpacities[i] = 0;
+          this.projectileMesh.setMatrixAt(i, this.hiddenMatrix);
           continue;
+        }
+
+        const fadeWindow = Math.min(PROJECTILE_LIFE_FADE_WINDOW, p.maxLife * 0.35);
+        if (fadeWindow > 0.001 && p.life < fadeWindow) {
+          const t = Math.max(0, Math.min(1, p.life / fadeWindow));
+          fade = t * t * (3 - 2 * t);
+        }
+
+        if (collision.overlaps(p.x, p.z, p.radius * 0.50)) {
+          this.beginProjectileFade(p, PROJECTILE_IMPACT_FADE_TIME, 0.22);
+          fade = Math.min(fade, 1.0);
+        } else if (fade > 0.22) {
+          if (!p.friendly) {
+            const dx = px - p.x;
+            const dz = pz - p.z;
+            const distSq = dx * dx + dz * dz;
+            const coreHitRadius = p.radius * TOUHOU_CORE_HITBOX_RATIO;
+            const playerHitR = player.radius + coreHitRadius;
+
+            // Parryable electric cyan orb: deflect straight back at the firing enemy at 1.8x speed!
+            if (p.parryable && player.isParryActive && distSq < deflectRangeSq) {
+              let dirX = player.aimX;
+              let dirZ = player.aimZ;
+              const shooter = p.sourceEnemyId ? enemies.findEnemyById(p.sourceEnemyId) : null;
+              if (shooter && shooter.hp > 0) {
+                dirX = shooter.x - p.x;
+                dirZ = shooter.y - p.z;
+              }
+              const len = Math.hypot(dirX, dirZ);
+              if (len > 0.0001) {
+                dirX /= len;
+                dirZ /= len;
+              } else {
+                const pLen = Math.hypot(p.vx, p.vz);
+                if (pLen > 0.0001) {
+                  dirX = -p.vx / pLen;
+                  dirZ = -p.vz / pLen;
+                } else {
+                  dirX = 0;
+                  dirZ = 1;
+                }
+              }
+
+              p.friendly = true;
+              p.parryable = false;
+              p.angularVel = 0;
+              p.accel = 0;
+              p.bloomDelay = 0;
+              p.bloomTriggered = true;
+              p.speed = Math.max(8.5, p.speed) * DEFLECT_SPEED_MULT;
+              p.vx = dirX * p.speed;
+              p.vz = dirZ * p.speed;
+              p.life = 2.6;
+              p.maxLife = 2.6;
+              p.damage = Math.max(DEFLECT_MIN_DAMAGE, Math.round(p.damage * DEFLECT_DAMAGE_MULT));
+              p.postureDamage = Math.max(DEFLECT_DEFAULT_POSTURE, p.postureDamage);
+              fade = 1.0;
+              player.onParryDeflect(p.x, p.z, dirX, dirZ);
+            } else if (!player.isDashing && distSq < playerHitR * playerHitR) {
+              const dist = Math.sqrt(distSq);
+              const kx = dist > 0.0001 ? dx / dist : 0;
+              const kz = dist > 0.0001 ? dz / dist : 1;
+              player.onDamage(p.damage, kx, kz);
+              this.beginProjectileFade(p, PROJECTILE_IMPACT_FADE_TIME, 0.16);
+            }
+          } else {
+            // Deflected friendly gold-white projectile seeks enemies & deals HP + posture damage.
+            for (let eIdx = 0; eIdx < enemyList.length; eIdx++) {
+              const e = enemyList[eIdx];
+              if (e.hp <= 0) continue;
+              if (e.roninInvuln !== undefined && e.roninInvuln > 0) continue;
+              const eRad = enemies.getEnemyRadius(e.assetId);
+              const dx = e.x - p.x;
+              const dz = e.y - p.z;
+              const hitR = eRad + p.radius + 0.15;
+              if (dx * dx + dz * dz <= hitR * hitR) {
+                const vLen = Math.hypot(p.vx, p.vz);
+                const hDirX = vLen > 0.0001 ? p.vx / vLen : 0;
+                const hDirZ = vLen > 0.0001 ? p.vz / vLen : 1;
+                enemies.onDeflectedHazardHit(
+                  e.id,
+                  p.damage,
+                  p.postureDamage,
+                  hDirX,
+                  hDirZ,
+                );
+                this.beginProjectileFade(p, PROJECTILE_IMPACT_FADE_TIME, 0.15);
+                break;
+              }
+            }
+          }
         }
       }
 
-      // Sync visual transform + color-coded instance color (clamped <= 1.05 luma).
+      // Sync visual transform + per-instance fade alpha & color (clamped <= 1.05 luma).
       activeCount++;
+      this.projectileOpacities[i] = fade;
+      const scaleFade = 0.48 + 0.52 * fade;
+      const colFade = 0.25 + 0.75 * fade;
       const groundY = this.sampleGroundY(terrain, p.x, p.z);
       pos.set(p.x, groundY + 0.72, -p.z);
 
@@ -1857,55 +2010,60 @@ export class HazardPool {
         const flicker = Math.sin(this.pulseClock * 22 + i * 2.13);
         const wobble = Math.cos(this.pulseClock * 31 + i * 1.47);
         const geoNorm = 0.32 / 0.56;
-        const baseScale = (p.friendly ? 1.15 : p.parryable ? 1.08 : 1.02) * geoNorm;
-        const radial = 0.65 * baseScale * (1.0 + 0.12 * wobble);
+        // Parryable ghostfire bolts scale 1.22x larger than crimson bolts with an electric cyan pulse.
+        const baseScale = (p.friendly ? 1.22 : p.parryable ? 1.22 : 1.00) * geoNorm * scaleFade;
+        const parryPulse = p.parryable ? 1.0 + 0.08 * Math.sin(this.pulseClock * 18 + i * 1.3) : 1.0;
+        const radial = 0.65 * baseScale * parryPulse * (1.0 + 0.12 * wobble);
         const stretch = 2.4 * baseScale * (1.0 + 0.14 * flicker);
         scl.set(radial, radial, stretch);
         mat.compose(pos, quat, scl);
         this.safeSetMatrixAt(this.projectileMesh, i, mat);
 
         if (p.friendly) {
-          col.setRGB(COL_GOLD_R, COL_GOLD_G, COL_GOLD_B);
+          col.setRGB(COL_GOLD_R * colFade, COL_GOLD_G * colFade, COL_GOLD_B * colFade);
         } else if (p.parryable) {
-          // Spectral cyan-teal core (#5ef2e6) with lively flame shimmer.
-          const lum = 0.88 + 0.12 * flicker;
+          // Unified Electric Cyan (#5ceeff / #7ef2ff) parryable ghostfire bolt with lively flame shimmer.
+          const lum = (0.92 + 0.10 * flicker) * colFade;
           col.setRGB(COL_GHOST_TEAL_R * lum, COL_GHOST_TEAL_G * lum, COL_GHOST_TEAL_B * lum);
         } else {
-          // Flickering violet-crimson (#ff4d6d <-> eerie spectral violet) when unparryable.
+          // Unified Deep Crimson-Orange (#ff3b2f <-> #ff5a32) when unparryable.
           const blend = 0.5 + 0.5 * flicker;
           col.setRGB(
-            COL_GHOST_CRIMSON_R * blend + COL_GHOST_VIOLET_R * (1 - blend),
-            COL_GHOST_CRIMSON_G * blend + COL_GHOST_VIOLET_G * (1 - blend),
-            COL_GHOST_CRIMSON_B * blend + COL_GHOST_VIOLET_B * (1 - blend),
+            (COL_GHOST_CRIMSON_R * blend + COL_GHOST_CORE_R * (1 - blend)) * colFade,
+            (COL_GHOST_CRIMSON_G * blend + COL_GHOST_CORE_G * (1 - blend)) * colFade,
+            (COL_GHOST_CRIMSON_B * blend + COL_GHOST_CORE_B * (1 - blend)) * colFade,
           );
         }
         this.safeSetColorAt(this.projectileMesh, i, col);
       } else {
         quat.identity();
-        const isHangingBloom = p.bloomDelay > 0 && !p.bloomTriggered && p.speed <= 0.25;
+        const isHangingBloom = !p.fading && p.bloomDelay > 0 && !p.bloomTriggered && p.speed <= 0.25;
         const pulse = isHangingBloom
           ? 0.96 + 0.14 * Math.sin(this.pulseClock * 28 + i * 1.1)
-          : 0.94 + 0.08 * Math.sin(this.pulseClock * 18 + i * 1.3);
-        // Crisp Touhou bullet cores (scale ~0.42-0.52 on radius-0.56 sphere) with tighter 0.68x fairness hitbox.
-        const baseScale = p.friendly ? 0.54 : p.parryable ? 0.51 : 0.44;
+          : p.parryable
+            ? 0.95 + 0.10 * Math.sin(this.pulseClock * 20 + i * 1.3)
+            : 0.95 + 0.06 * Math.sin(this.pulseClock * 16 + i * 1.3);
+        // Parryable electric cyan orbs are 1.22x larger (0.537 vs 0.44) so they stand out in dense curtains.
+        const baseScale = (p.friendly ? 0.56 : p.parryable ? 0.44 * 1.22 : 0.44) * scaleFade;
         scl.setScalar(baseScale * pulse);
         mat.compose(pos, quat, scl);
         this.safeSetMatrixAt(this.projectileMesh, i, mat);
 
         if (p.friendly) {
-          col.setRGB(COL_GOLD_R, COL_GOLD_G, COL_GOLD_B);
+          col.setRGB(COL_GOLD_R * colFade, COL_GOLD_G * colFade, COL_GOLD_B * colFade);
         } else if (p.parryable) {
-          col.setRGB(COL_CYAN_R, COL_CYAN_G, COL_CYAN_B);
+          const cyanPulse = (0.94 + 0.08 * Math.sin(this.pulseClock * 18 + i)) * colFade;
+          col.setRGB(COL_CYAN_R * cyanPulse, COL_CYAN_G * cyanPulse, COL_CYAN_B * cyanPulse);
         } else if (isHangingBloom) {
           // Suspended Delayed Bloom orbs gleam warm amber-crimson right before snapping outward!
           const gleam = 0.5 + 0.5 * Math.sin(this.pulseClock * 24 + i);
           col.setRGB(
-            COL_CRIMSON_R,
-            COL_CRIMSON_G + 0.34 * gleam,
-            COL_CRIMSON_B + 0.14 * gleam,
+            COL_CRIMSON_R * colFade,
+            (COL_CRIMSON_G + 0.11 * gleam) * colFade,
+            (COL_CRIMSON_B + 0.03 * gleam) * colFade,
           );
         } else {
-          col.setRGB(COL_CRIMSON_R, COL_CRIMSON_G, COL_CRIMSON_B);
+          col.setRGB(COL_CRIMSON_R * colFade, COL_CRIMSON_G * colFade, COL_CRIMSON_B * colFade);
         }
         this.safeSetColorAt(this.projectileMesh, i, col);
       }
@@ -1913,6 +2071,7 @@ export class HazardPool {
 
     if (activeCount > 0 || this.hadActiveProjectiles) {
       this.projectileMesh.instanceMatrix.needsUpdate = true;
+      this.projectileOpacityAttr.needsUpdate = true;
       if (this.projectileMesh.instanceColor) this.projectileMesh.instanceColor.needsUpdate = true;
     }
     this.projectileMesh.visible = activeCount > 0;
@@ -1937,15 +2096,7 @@ export class HazardPool {
 
     for (let i = 0; i < MAX_HAZARD_RINGS; i++) {
       const r = this.rings[i];
-      if (!r.active) {
-        if (this.hadActiveRings) {
-          pos.set(0, -100, 0);
-          scl.set(0, 0, 0);
-          mat.compose(pos, quat, scl);
-          this.ringMesh.setMatrixAt(i, mat);
-        }
-        continue;
-      }
+      if (!r.active) continue;
 
       if (r.persistent) {
         // Persistent arena perimeter constriction hazard (Pale Sovereign Phase 3 Sunlit Haze).
@@ -1953,8 +2104,9 @@ export class HazardPool {
         if (!player.isDashing && r.hitCooldown <= 0 && r.damage > 0) {
           const dx = px - r.x;
           const dz = pz - r.z;
-          const dist = Math.hypot(dx, dz);
-          if (dist > r.safeRadius) {
+          const distSq = dx * dx + dz * dz;
+          if (distSq > r.safeRadius * r.safeRadius) {
+            const dist = Math.sqrt(distSq);
             r.hitCooldown = 0.72;
             const kx = dist > 0.0001 ? -dx / dist : 0;
             const kz = dist > 0.0001 ? -dz / dist : 1;
@@ -1977,10 +2129,7 @@ export class HazardPool {
       r.radius += r.expandSpeed * dt;
       if (r.radius >= r.maxRadius) {
         r.active = false;
-        pos.set(0, -100, 0);
-        scl.set(0, 0, 0);
-        mat.compose(pos, quat, scl);
-        this.safeSetMatrixAt(this.ringMesh, i, mat);
+        this.ringMesh.setMatrixAt(i, this.hiddenMatrix);
         continue;
       }
 
@@ -1991,17 +2140,25 @@ export class HazardPool {
       if (!r.hasHitPlayer && !player.isDashing) {
         const dx = px - r.x;
         const dz = pz - r.z;
-        const dist = Math.hypot(dx, dz);
-        const dirX = dist > 0.0001 ? dx / dist : 0;
-        const dirZ = dist > 0.0001 ? dz / dist : 1;
-        if (r.pushbackImpulse > 0 && r.damage <= 0) {
-          if (dist <= r.radius + r.thickness) {
+        const distSq = dx * dx + dz * dz;
+        const outerR = r.radius + r.thickness;
+        if (distSq <= outerR * outerR) {
+          if (r.pushbackImpulse > 0 && r.damage <= 0) {
+            const dist = Math.sqrt(distSq);
+            const dirX = dist > 0.0001 ? dx / dist : 0;
+            const dirZ = dist > 0.0001 ? dz / dist : 1;
             r.hasHitPlayer = true;
             player.onPushback?.(dirX * r.pushbackImpulse, dirZ * r.pushbackImpulse);
+          } else if (r.damage > 0) {
+            const innerR = Math.max(0, r.radius - r.thickness);
+            if (distSq >= innerR * innerR) {
+              const dist = Math.sqrt(distSq);
+              const dirX = dist > 0.0001 ? dx / dist : 0;
+              const dirZ = dist > 0.0001 ? dz / dist : 1;
+              r.hasHitPlayer = true;
+              player.onDamage(r.damage, dirX, dirZ);
+            }
           }
-        } else if (r.damage > 0 && dist >= r.radius - r.thickness && dist <= r.radius + r.thickness) {
-          r.hasHitPlayer = true;
-          player.onDamage(r.damage, dirX, dirZ);
         }
       }
 
@@ -2025,11 +2182,7 @@ export class HazardPool {
   }
 
   private hideZoneInstance(mesh: THREE.InstancedMesh, idx: number): void {
-    this.posScratch.set(0, -100, 0);
-    this.quatScratch.identity();
-    this.scaleScratch.set(0, 0, 0);
-    this.matScratch.compose(this.posScratch, this.quatScratch, this.scaleScratch);
-    this.safeSetMatrixAt(mesh, idx, this.matScratch);
+    mesh.setMatrixAt(idx, this.hiddenMatrix);
   }
 
   private updateZones(
@@ -2051,16 +2204,7 @@ export class HazardPool {
 
     for (let i = 0; i < MAX_HAZARD_ZONES; i++) {
       const z = this.zones[i];
-      if (!z.active) {
-        if (this.hadActiveCircleZones) {
-          this.hideZoneInstance(this.circleOuterMesh, i);
-          this.hideZoneInstance(this.circleInnerMesh, i);
-        }
-        if (this.hadActiveCircleBursts) {
-          this.hideZoneInstance(this.circleBurstMesh, i);
-        }
-        continue;
-      }
+      if (!z.active) continue;
 
       z.elapsed += dt;
       const totalLife = z.telegraphTime + z.activeTime + ZONE_FADE_OUT;
@@ -2249,14 +2393,16 @@ export class HazardPool {
       }
     }
 
-    // Hide any trailing unused meteor lance slots so zero ghost lances remain in flight.
+    // Hide only trailing previously-active meteor lance slots so zero ghost lances remain in flight.
     if (this.hadActiveMeteors || activeMeteors > 0) {
-      for (let m = activeMeteors; m < MAX_HAZARD_METEORS; m++) {
+      for (let m = activeMeteors; m < this.prevActiveMeteors; m++) {
         this.hideZoneInstance(this.meteorMesh, m);
       }
+      this.meteorMesh.count = activeMeteors;
       this.meteorMesh.instanceMatrix.needsUpdate = true;
       if (this.meteorMesh.instanceColor) this.meteorMesh.instanceColor.needsUpdate = true;
     }
+    this.prevActiveMeteors = activeMeteors;
     this.meteorMesh.visible = activeMeteors > 0;
     this.hadActiveMeteors = activeMeteors > 0;
 
@@ -2296,13 +2442,7 @@ export class HazardPool {
 
     for (let i = 0; i < MAX_BEAM_LANES; i++) {
       const b = this.beamLanes[i];
-      if (!b.active) {
-        if (this.hadActiveBeamZones) {
-          this.hideZoneInstance(this.beamCorridorMesh, i);
-          this.hideZoneInstance(this.beamCoreMesh, i);
-        }
-        continue;
-      }
+      if (!b.active) continue;
 
       b.elapsed += dt;
       if (!b.rotating) {
@@ -2475,6 +2615,7 @@ export class HazardPool {
       this.circleBurstMesh.visible = true;
       this.beamCorridorMesh.visible = true;
       this.beamCoreMesh.visible = true;
+      this.meteorMesh.count = Math.max(1, this.prevActiveMeteors);
       this.meteorMesh.visible = true;
     } else {
       this.projectileMesh.visible = this.hadActiveProjectiles;
@@ -2484,6 +2625,7 @@ export class HazardPool {
       this.circleBurstMesh.visible = this.hadActiveCircleBursts;
       this.beamCorridorMesh.visible = this.hadActiveBeamZones;
       this.beamCoreMesh.visible = this.hadActiveBeamZones;
+      this.meteorMesh.count = this.prevActiveMeteors;
       this.meteorMesh.visible = this.hadActiveMeteors;
     }
   }

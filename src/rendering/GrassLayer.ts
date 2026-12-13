@@ -47,6 +47,7 @@ export interface GrassOptions {
 
 const MAX_DARK_SPOTS = 24;
 const MAX_EXCLUSIONS = 32;
+export const MAX_GRASS_ACTORS = 24;
 const GRASS_RING = 36;
 const MAX_FLOWER_INSTANCES = 1600;
 // 126 x 126 jittered uniform grid = 15,876 quads (~14,817 active at default packing 2.8),
@@ -141,10 +142,19 @@ function buildTypographicFoliageAtlas(): { texture: THREE.CanvasTexture; count: 
     }
   }
 
-  ctx.font = '700 38px "JetBrains Mono", "Fira Code", Consolas, monospace';
+  ctx.font = '700 48px "JetBrains Mono", "Fira Code", Consolas, monospace';
   for (let f = 0; f < flowerChars.length; f++) {
     const cellIdx = strips.length + f;
-    ctx.fillText(flowerChars[f], cellIdx * tileW + tileW * 0.5, tileH * 0.52);
+    const cx = cellIdx * tileW + tileW * 0.5;
+    const cy = tileH * 0.52;
+    if (f === 2) {
+      // Draw a crisp solid blossom dot for '·' so mipmaps never dissolve tiny petals.
+      ctx.beginPath();
+      ctx.arc(cx, cy, 11.5, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.fillText(flowerChars[f], cx, cy);
+    }
   }
 
   const texture = new THREE.CanvasTexture(canvas);
@@ -269,6 +279,8 @@ const GRASS_VERTEX_SHADER = /* glsl */ `
   uniform float uCullCount;
   uniform vec4 uDarkSpots[${MAX_DARK_SPOTS}];
   uniform float uDarkCount;
+  uniform vec4 uGrassActors[${MAX_GRASS_ACTORS}];
+  uniform float uGrassActorCount;
   uniform float uHeightScale;
   uniform float uGrassHeightScale;
   uniform float uSwayAmp;
@@ -347,10 +359,16 @@ const GRASS_VERTEX_SHADER = /* glsl */ `
       }
     }
 
-    for (int i = 0; i < ${MAX_EXCLUSIONS}; i++) {
-      if (float(i) >= uCullCount) break;
-      vec4 c = uCull[i];
-      if (distance(wrapped, c.xy) < c.z) hide = 1.0;
+    if (hide < 0.999) {
+      for (int i = 0; i < ${MAX_EXCLUSIONS}; i++) {
+        if (float(i) >= uCullCount) break;
+        vec4 c = uCull[i];
+        vec2 cd = wrapped - c.xy;
+        if (dot(cd, cd) < c.z * c.z) {
+          hide = 1.0;
+          break;
+        }
+      }
     }
 
     if (uClearingRadius > 0.01 && t.a <= 0.72) {
@@ -380,7 +398,6 @@ const GRASS_VERTEX_SHADER = /* glsl */ `
     vec2 worldXZ = vec2(wrapped.x, -wrapped.y);
     float blobTilt = evalVoronoiBlobWind(worldXZ, uTime, uWindSpeed);
     float windAngle = blobTilt * 0.25 * mix(0.85, uSwayAmp, 0.45);
-    float rotAngle = aLean + windAngle;
 
     // Distribute evenly across the 5 densely-packed straight-stroke carpet cells (0..4).
     vGlyphIdx = min(4.0, floor(aVariety * 5.0));
@@ -397,18 +414,41 @@ const GRASS_VERTEX_SHADER = /* glsl */ `
     float pAura = 1.0 - smoothstep(0.45, max(1.3, uPlayerAuraRadius), distP);
     pAura *= pAura;
 
-    // Subtle parting cleanly around player boots.
-    float pushMask = 1.0 - smoothstep(0.15, 1.5, distP);
-    vec2 pushDir = distP > 0.001 ? normalize(toBlade) : vec2(1.0, 0.0);
-    vec2 push2D = pushDir * pushMask * 0.36 * uv.y;
+    // Part, lean, and compress grass around the player, NPCs, enemies, bosses, and clones.
+    vec2 totalPush = vec2(0.0);
+    float totalFlatten = 0.0;
+    for (int i = 0; i < ${MAX_GRASS_ACTORS}; i++) {
+      if (float(i) >= uGrassActorCount) break;
+      vec4 actor = uGrassActors[i];
+      vec2 toBladeA = wrapped - actor.xy;
+      float dA = length(toBladeA);
+      if (dA < actor.z) {
+        float m = 1.0 - smoothstep(0.10, actor.z, dA);
+        vec2 dirA = dA > 0.001 ? toBladeA / dA : vec2(1.0, 0.0);
+        totalPush += dirA * (m * actor.w);
+        totalFlatten = max(totalFlatten, m * clamp(actor.w * 1.45, 0.0, 1.0));
+      }
+    }
+    float pushLen = length(totalPush);
+    if (pushLen > 0.92) {
+      totalPush *= 0.92 / pushLen;
+    }
+    vec2 push2D = totalPush * uv.y;
 
-    // Camera-aligned root-pivoted lean rotation + cohesive blob tip shear.
+    vec3 camRight = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
+    vec3 camUp    = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
+    vec3 pushWorld = vec3(totalPush.x, 0.0, -totalPush.y);
+    float actorLean = clamp(dot(pushWorld, camRight) * 0.65, -0.58, 0.58);
+    float rotAngle = aLean + windAngle + actorLean;
+
+    // Camera-aligned root-pivoted lean rotation + cohesive blob tip shear + boot flatten.
     float packWidth = mix(0.95, 1.12, clamp((uGrassPacking - 0.5) / 3.0, 0.0, 1.0));
     float fineScale = (aScale * packWidth) / max(0.5, uGrassFineness);
     float totalHeightScale = uHeightScale * uGrassHeightScale;
     float wheatWidthBoost = mix(1.0, 1.20, clamp((totalHeightScale - 1.0) * 0.65, 0.0, 1.0));
+    float flattenHeight = mix(1.0, 0.56, totalFlatten);
     float scaleX = fineScale * aSizeVar.x * wheatWidthBoost * visibleScale;
-    float scaleY = fineScale * aSizeVar.y * totalHeightScale * pathHeightMul * visibleScale;
+    float scaleY = fineScale * aSizeVar.y * totalHeightScale * pathHeightMul * flattenHeight * visibleScale;
 
     float ca = cos(rotAngle);
     float sa = sin(rotAngle);
@@ -418,8 +458,6 @@ const GRASS_VERTEX_SHADER = /* glsl */ `
     float rx = lx * ca + ly * sa + tipSway;
     float ry = -lx * sa + ly * ca;
 
-    vec3 camRight = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
-    vec3 camUp    = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
     vec3 anchor = vec3(wrapped.x + push2D.x, groundH, -(wrapped.y + push2D.y));
     vec3 worldPos = anchor + camRight * rx + camUp * ry;
 
@@ -542,6 +580,8 @@ const FLOWER_VERTEX_SHADER = /* glsl */ `
   uniform float uSdfRange;
   uniform vec4 uCull[${MAX_EXCLUSIONS}];
   uniform float uCullCount;
+  uniform vec4 uGrassActors[${MAX_GRASS_ACTORS}];
+  uniform float uGrassActorCount;
   uniform vec2 uClearingCenter;
   uniform float uClearingRadius;
   uniform vec3 uFlowerColor;
@@ -572,8 +612,8 @@ const FLOWER_VERTEX_SHADER = /* glsl */ `
       ? mix(uHeightMin, uHeightMax, texture2D(uHeightMap, terrainUv).r)
       : 0.0;
 
-    vec4 fClip = projectionMatrix * viewMatrix * vec4(wrapped.x, groundH + 0.03, -wrapped.y, 1.0);
-    if (abs(fClip.x) > fClip.w * 1.10 || abs(fClip.y) > fClip.w * 1.14) {
+    vec4 fClip = projectionMatrix * viewMatrix * vec4(wrapped.x, groundH + 0.35, -wrapped.y, 1.0);
+    if (abs(fClip.x) > fClip.w * 1.12 || abs(fClip.y) > fClip.w * 1.16) {
       vCol = vec3(0.0);
       vWorldPos = vec3(0.0);
       vPlayerAura = 0.0;
@@ -599,10 +639,16 @@ const FLOWER_VERTEX_SHADER = /* glsl */ `
       }
     }
 
-    for (int i = 0; i < ${MAX_EXCLUSIONS}; i++) {
-      if (float(i) >= uCullCount) break;
-      vec4 c = uCull[i];
-      if (distance(wrapped, c.xy) < c.z) hide = 1.0;
+    if (hide < 0.999) {
+      for (int i = 0; i < ${MAX_EXCLUSIONS}; i++) {
+        if (float(i) >= uCullCount) break;
+        vec4 c = uCull[i];
+        vec2 cd = wrapped - c.xy;
+        if (dot(cd, cd) < c.z * c.z) {
+          hide = 1.0;
+          break;
+        }
+      }
     }
 
     if (uClearingRadius > 0.01 && t.a <= 0.72) {
@@ -621,24 +667,48 @@ const FLOWER_VERTEX_SHADER = /* glsl */ `
 
     vec2 worldXZ = vec2(wrapped.x, -wrapped.y);
     float blobTilt = evalVoronoiBlobWind(worldXZ, uTime, uWindSpeed);
-    float sway = blobTilt * 0.070 * mix(0.85, uSwayAmp, 0.45);
-    float tw = 0.86 + 0.20 * sin(wrapped.x * 3.7 - wrapped.y * 2.9 + uTime * 2.1);
+    float sway = blobTilt * 0.075 * mix(0.85, uSwayAmp, 0.45);
+    float tw = 0.88 + 0.16 * sin(wrapped.x * 3.7 - wrapped.y * 2.9 + uTime * 2.1);
     vec3 baseCol = mix(uFlowerColor, uFlowerAccentColor, aIsAccent);
-    // Blend story-progression tint & slight dimness on wilted midnight levels.
-    float bloomLift = mix(0.76, 1.06, clamp((uFlowerDensity - 0.30) / 0.95, 0.0, 1.0));
-    vec3 tintedCol = mix(baseCol, uFlowerTint, 1.0 - aIsAccent * 0.65);
-    vCol = tintedCol * aBright * tw * bloomLift;
+    // Keep live-edited uFlowerColor / uFlowerAccentColor faithful across all biomes.
+    float bloomLift = mix(0.92, 1.12, clamp((uFlowerDensity - 0.30) / 0.95, 0.0, 1.0));
+    vCol = baseCol * aBright * tw * bloomLift;
 
     float distP = length(wrapped - uPlayerPos);
     float pAura = 1.0 - smoothstep(0.45, max(1.3, uPlayerAuraRadius), distP);
     vPlayerAura = pAura * pAura;
 
-    float sc = (uFlowerScale / max(0.6, uGrassFineness)) * visibleScale;
+    // Part & dip wildflowers cleanly around the player, NPCs, enemies, bosses, and clones.
+    vec2 fPush = vec2(0.0);
+    float fFlatten = 0.0;
+    for (int i = 0; i < ${MAX_GRASS_ACTORS}; i++) {
+      if (float(i) >= uGrassActorCount) break;
+      vec4 actor = uGrassActors[i];
+      vec2 toFlower = wrapped - actor.xy;
+      float dA = length(toFlower);
+      if (dA < actor.z) {
+        float m = 1.0 - smoothstep(0.10, actor.z, dA);
+        vec2 dirA = dA > 0.001 ? toFlower / dA : vec2(1.0, 0.0);
+        fPush += dirA * (m * actor.w * 0.85);
+        fFlatten = max(fFlatten, m * clamp(actor.w * 1.35, 0.0, 1.0));
+      }
+    }
+    float fPushLen = length(fPush);
+    if (fPushLen > 0.80) {
+      fPush *= 0.80 / fPushLen;
+    }
+
+    // Lift blossom cleanly +0.12 to +0.22 units above surrounding grass blade tips
+    // so wildflowers read crisply in classic_fine and all directional/material ASCII modes.
     float flowerHeightScale = uHeightScale * uGrassHeightScale;
+    float avgGrassTipH = (0.38 / max(0.75, uGrassFineness)) * flowerHeightScale;
+    float tipClearance = mix(0.12, 0.22, clamp((aBright - 0.86) / 0.34, 0.0, 1.0));
+    float liftH = (avgGrassTipH + tipClearance) * mix(1.0, 0.42, fFlatten);
+    float sc = (uFlowerScale / max(0.75, uGrassFineness * 0.72)) * visibleScale;
     vec3 camRight = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
     vec3 camUp    = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
-    vec3 anchor = vec3(wrapped.x, groundH + 0.04 * flowerHeightScale, -wrapped.y);
-    vec3 wp = anchor + camRight * (position.x * sc + sway) + camUp * (position.y * sc * mix(1.0, flowerHeightScale, 0.58));
+    vec3 anchor = vec3(wrapped.x + fPush.x, groundH + liftH, -(wrapped.y + fPush.y));
+    vec3 wp = anchor + camRight * (position.x * sc + sway) + camUp * (position.y * sc * mix(1.0, 0.72, fFlatten));
     vWorldPos = wp;
     gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);
   }
@@ -691,17 +761,17 @@ const FLOWER_FRAGMENT_SHADER = /* glsl */ `
   void main() {
     vec2 atlasUv = vec2((vGlyph + vUv.x) / uGlyphCount, vUv.y);
     float a = texture2D(uGlyphTex, atlasUv).a;
-    if (a < 0.46) discard;
+    if (a < 0.32) discard;
 
     float dirShadow = sampleDirectionalShadow(vWorldPos);
-    float shadowLiftCap = min(uLocalShadowLift, 0.08) * vPlayerAura;
+    float shadowLiftCap = min(uLocalShadowLift, 0.14) * vPlayerAura;
     float effectiveShadow = min(1.0, dirShadow + (1.0 - dirShadow) * shadowLiftCap);
-    float shadowMult = mix(0.24, 1.0, effectiveShadow);
+    float shadowMult = mix(0.45, 1.0, effectiveShadow);
     vec3 outCol = vCol * shadowMult;
-    // Clamp peak bloom luminance safely below optical white-bloom firefly threshold.
+    // Clamp blossom luminance safely <= 1.05 luma so flower pops read crisply without bloom blowout.
     float fLum = dot(outCol, vec3(0.299, 0.587, 0.114));
-    if (fLum > 0.84) {
-      outCol *= 0.84 / max(fLum, 0.0001);
+    if (fLum > 1.05) {
+      outCol *= 1.05 / max(fLum, 0.0001);
     }
     gl_FragColor = vec4(outCol, 1.0);
   }
@@ -806,6 +876,9 @@ export class GrassLayer implements IRenderLayer {
 
     const darkSpotUniforms = new Float32Array(MAX_DARK_SPOTS * 4);
     const cullUniforms = new Float32Array(MAX_EXCLUSIONS * 4);
+    const actorUniforms = new Float32Array(MAX_GRASS_ACTORS * 4);
+    actorUniforms[2] = 1.65;
+    actorUniforms[3] = 0.46;
 
     this.material = new THREE.ShaderMaterial({
       vertexShader: GRASS_VERTEX_SHADER,
@@ -827,6 +900,8 @@ export class GrassLayer implements IRenderLayer {
         uCullCount: { value: 0 },
         uDarkSpots: { value: darkSpotUniforms },
         uDarkCount: { value: 0 },
+        uGrassActors: { value: actorUniforms },
+        uGrassActorCount: { value: 1 },
         uGrassBaseColor: { value: options.foliageBase?.clone() ?? new THREE.Color(cfg.grassBaseColor) },
         uGrassTipColor: { value: options.foliageTip?.clone() ?? new THREE.Color(cfg.grassTipColor) },
         uOverallLightColor: {
@@ -868,8 +943,8 @@ export class GrassLayer implements IRenderLayer {
     const flowerDensity = options.flowerDensity ?? 1.0;
     const flowerScale = options.flowerScale ?? 1.0;
     const flowerCount = MAX_FLOWER_INSTANCES;
-    const fQuad = new THREE.PlaneGeometry(0.23, 0.10);
-    fQuad.translate(0, 0.16, 0);
+    const fQuad = new THREE.PlaneGeometry(0.30, 0.24);
+    fQuad.translate(0, 0.08, 0);
     this.flowerGeo = new THREE.InstancedBufferGeometry();
     this.flowerGeo.index = fQuad.index;
     this.flowerGeo.attributes.position = fQuad.attributes.position;
@@ -881,7 +956,7 @@ export class GrassLayer implements IRenderLayer {
     const fBright = new Float32Array(flowerCount);
 
     const warm = options.warmWildflowers === true;
-    const accentChance = warm ? 0.55 : 0.06;
+    const accentChance = warm ? 0.48 : 0.28;
 
     const fGridSide = Math.ceil(Math.sqrt(flowerCount));
     const fCellStep = areaSize / fGridSide;
@@ -930,6 +1005,9 @@ export class GrassLayer implements IRenderLayer {
     const defaultFlowerTint = options.flowerTint?.clone() ?? defaultFlowerPrimary.clone();
 
     const flowerCullUniforms = new Float32Array(MAX_EXCLUSIONS * 4);
+    const flowerActorUniforms = new Float32Array(MAX_GRASS_ACTORS * 4);
+    flowerActorUniforms[2] = 1.65;
+    flowerActorUniforms[3] = 0.46;
     this.flowerMaterial = new THREE.ShaderMaterial({
       vertexShader: FLOWER_VERTEX_SHADER,
       fragmentShader: FLOWER_FRAGMENT_SHADER,
@@ -953,6 +1031,8 @@ export class GrassLayer implements IRenderLayer {
         uSdfRange: { value: SDF_RANGE },
         uCull: { value: flowerCullUniforms },
         uCullCount: { value: 0 },
+        uGrassActors: { value: flowerActorUniforms },
+        uGrassActorCount: { value: 1 },
         uClearingCenter: {
           value: new THREE.Vector2(options.clearingCenter?.x ?? 0, options.clearingCenter?.y ?? 0),
         },
@@ -1110,6 +1190,13 @@ export class GrassLayer implements IRenderLayer {
     (this.material.uniforms.uGrassTipColor.value as THREE.Color).copy(tip);
   }
 
+  /** Live-update wildflower primary & accent colours (Palette Studio). */
+  public setFlowerColors(primary: THREE.Color, accent: THREE.Color): void {
+    (this.flowerMaterial.uniforms.uFlowerColor.value as THREE.Color).copy(primary);
+    (this.flowerMaterial.uniforms.uFlowerAccentColor.value as THREE.Color).copy(accent);
+    (this.flowerMaterial.uniforms.uFlowerTint.value as THREE.Color).copy(primary);
+  }
+
   /** Live-update directional & ambient light tints from the active theme/palette. */
   public setLightingColors(overall: THREE.Color, ambient: THREE.Color): void {
     (this.material.uniforms.uOverallLightColor.value as THREE.Color).copy(overall);
@@ -1145,6 +1232,8 @@ export class GrassLayer implements IRenderLayer {
     this.flowerMaterial.uniforms.uGrassFineness.value = config.grassFineness;
     this.flowerMaterial.uniforms.uPlayerAuraRadius.value = config.playerAuraRadius;
     this.flowerMaterial.uniforms.uLocalShadowLift.value = config.localShadowLift;
+    (this.flowerMaterial.uniforms.uFlowerColor.value as THREE.Color).set(config.flowerColor);
+    (this.flowerMaterial.uniforms.uFlowerAccentColor.value as THREE.Color).set(config.flowerAccentColor);
 
     this.grassGeo.instanceCount = this.computeInstanceCount(config.grassPacking);
   }
@@ -1160,6 +1249,21 @@ export class GrassLayer implements IRenderLayer {
       value[i * 4 + 3] = 0;
     }
     material.uniforms.uCullCount.value = count;
+  }
+
+  /** Update dynamic grass-parting actors (player, NPCs, enemies, bosses, clones) with zero allocations. */
+  public setActors(packed: Float32Array, count: number): void {
+    const clamped = Math.max(0, Math.min(MAX_GRASS_ACTORS, count | 0));
+    const grassArr = this.material.uniforms.uGrassActors.value as Float32Array;
+    const flowerArr = this.flowerMaterial.uniforms.uGrassActors.value as Float32Array;
+    const len = clamped * 4;
+    for (let i = 0; i < len; i++) {
+      const v = packed[i];
+      grassArr[i] = v;
+      flowerArr[i] = v;
+    }
+    this.material.uniforms.uGrassActorCount.value = clamped;
+    this.flowerMaterial.uniforms.uGrassActorCount.value = clamped;
   }
 
   public update(ctx: FrameContext): void {

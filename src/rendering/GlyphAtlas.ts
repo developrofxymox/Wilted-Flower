@@ -2,12 +2,16 @@ import * as THREE from 'three';
 import type { GlyphAtlasConfig } from '../core/types';
 
 /**
- * Engine V2.2 5-row specialized monospace ASCII ramps:
+ * Engine V2.2 9-row specialized monospace ASCII ramps (all baked into 1 texture):
  * - Row 0: World structures / rocks / bark (coarse 1x)
  * - Row 1: 2x Character / Moon / High-detail reflections (26-glyph ramp)
  * - Row 2: Directional water flow & wakes (cols 0..7 = _ , - ~ / \ ( ), cols 8..25 = foam fallback)
  * - Row 3: Fine micro-ASCII ground stipple (1.5x)
  * - Row 4: Ultra-fine micro-ASCII drifting fog (2x)
+ * - Row 5: Directional contours (cols 0..7 = _ - | / \ + = #) + Bold Terminal ramp (cols 8..25)
+ * - Row 6: Material Ramp — World / ruins / stone (#, =, [, ], +, :, .)
+ * - Row 7: Material Ramp — Grass / foliage (,, ', ;, ", v, *)
+ * - Row 8: Material Ramp — Horizontal water waves (_, -, ~, =)
  */
 export const ASCII_ROWS: readonly string[] = [
   ' .:-=+*o0Q8%#MW@',
@@ -15,6 +19,10 @@ export const ASCII_ROWS: readonly string[] = [
   '_,-~/\\() \u00b7.:;-~=+*o08Q#@~-',
   " .,:;'~-+o8Q",
   " .:'-~+*",
+  '_-|/\\+=# .:-=+*#%@08Q#MW@$',
+  '  ...:::+++===[=]===######',
+  "  ,,,,'''';;;;\"\"\"\"vvvv****",
+  '  ______------~~~~~~======',
 ];
 
 /** Default 26-glyph ramp (Row 1), kept exported for compatibility. */
@@ -61,7 +69,8 @@ export class GlyphAtlas {
     for (let r = 0; r < this.rows; r++) {
       const ramp = ASCII_ROWS[r] ?? this.charset;
       // Ground (row 3) and micro-fog (row 4) use slightly heavier strokes so 2-3px micro cells stay legible.
-      ctx.font = r >= 3 ? `700 ${microFontPx}px ${fontFamily}` : `700 ${baseFontPx}px ${fontFamily}`;
+      ctx.font =
+        r === 3 || r === 4 ? `700 ${microFontPx}px ${fontFamily}` : `700 ${baseFontPx}px ${fontFamily}`;
 
       for (let c = 0; c < this.cols; c++) {
         const idx = Math.floor((c / Math.max(1, this.cols - 1)) * (ramp.length - 1) + 0.0001);

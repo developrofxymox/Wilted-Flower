@@ -13,6 +13,7 @@ export class DialogueBox {
 
   private readonly speakerEl: HTMLDivElement;
   private readonly lineEl: HTMLDivElement;
+  private readonly hintEl: HTMLDivElement;
 
   private active = false;
   private lines: string[] = [];
@@ -31,6 +32,11 @@ export class DialogueBox {
 
     this.speakerEl = this.element.querySelector('.dialogue-box__speaker') as HTMLDivElement;
     this.lineEl = this.element.querySelector('.dialogue-box__line') as HTMLDivElement;
+    this.hintEl = this.element.querySelector('.dialogue-box__hint') as HTMLDivElement;
+  }
+
+  public setContinueKeyLabel(interactLabel: string): void {
+    this.hintEl.textContent = `[${interactLabel} / Click] Continue`;
   }
 
   get isOpen(): boolean {

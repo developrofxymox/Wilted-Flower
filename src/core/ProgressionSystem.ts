@@ -67,7 +67,9 @@ export class ProgressionSystem {
     if (
       npcAssetId === 'npc_ronin' ||
       npcAssetId === 'npc_ronin_shrine' ||
-      npcAssetId === 'npc_ronin_phase2'
+      npcAssetId === 'npc_ronin_phase2' ||
+      npcAssetId === 'npc_tutorial_keeper' ||
+      npcAssetId === 'npc_tutorial_herbalist'
     ) {
       return { speaker: entry.speaker, lines: entry.default };
     }

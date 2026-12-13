@@ -9,6 +9,7 @@ export interface StartScreenLevel {
 export interface StartScreenCallbacks {
   onSelectLevel(id: string): void;
   onOpenOptions(): void;
+  onOpenControls(): void;
   onOpenAssets(): void;
   getCustomLevels(): Array<{ id: string; name: string }>;
 }
@@ -170,6 +171,7 @@ export class StartScreen {
         <div class="wf-start__label">LEVEL SELECT</div>
         <div class="wf-start__levels"></div>
         <div class="wf-start__actions">
+          <button class="wf-start__action" data-action="controls" type="button">Controls &amp; Keybinds</button>
           <button class="wf-start__action" data-action="options" type="button">Options</button>
           <button class="wf-start__action" data-action="assets" type="button">Asset Studio &amp; Level Loader</button>
         </div>
@@ -187,7 +189,8 @@ export class StartScreen {
         return;
       }
       const action = target.closest('[data-action]') as HTMLElement | null;
-      if (action?.dataset.action === 'options') this.callbacks.onOpenOptions();
+      if (action?.dataset.action === 'controls') this.callbacks.onOpenControls();
+      else if (action?.dataset.action === 'options') this.callbacks.onOpenOptions();
       else if (action?.dataset.action === 'assets') this.callbacks.onOpenAssets();
     });
 
@@ -199,7 +202,10 @@ export class StartScreen {
     const builtIn: StartScreenLevel[] = LEVEL_DEFINITIONS.map((def) => ({
       id: def.id,
       label: `${def.shortLabel} (${def.timeOfDay})`,
-      subtitle: `${def.name} — ${def.boss.name}`,
+      subtitle:
+        def.generatorKind === 'tutorial'
+          ? 'Learn movement, dashing, parrying, shrines, and combat'
+          : `${def.name} — ${def.boss.name}`,
     }));
     const custom: StartScreenLevel[] = this.callbacks.getCustomLevels().map((lvl) => ({
       id: lvl.id,

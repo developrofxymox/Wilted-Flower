@@ -1,15 +1,28 @@
 import type { IInputManager, InputState, Vec2 } from './types';
+import {
+  createDefaultKeybinds,
+  KEYBIND_SPECS,
+  loadKeybinds,
+  mouseButtonToCode,
+  saveKeybinds,
+  type KeybindAction,
+  type KeybindMap,
+} from './Keybinds';
 
-const MOVE_KEYS: ReadonlySet<string> = new Set([
-  'KeyW',
-  'KeyA',
-  'KeyS',
-  'KeyD',
+const PREVENT_DEFAULT_KEYS: ReadonlySet<string> = new Set([
+  'Space',
+  'Tab',
   'ArrowUp',
   'ArrowDown',
   'ArrowLeft',
   'ArrowRight',
 ]);
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+}
 
 export class InputManager implements IInputManager {
   private readonly element: HTMLElement;
@@ -21,6 +34,10 @@ export class InputManager implements IInputManager {
     sprint: false,
     mouseNdc: { x: 0, y: 0 },
   };
+  private keybinds: KeybindMap = loadKeybinds();
+  private readonly boundCodes: Set<string> = new Set();
+  private suspended = false;
+
   private wheelDelta = 0;
   private attackQueued = false;
   private parryQueued = false;
@@ -30,39 +47,95 @@ export class InputManager implements IInputManager {
   private cancelQueued = false;
   private inventoryQueued = false;
   private healQueued = false;
+  private rectLeft = 0;
+  private rectTop = 0;
+  private rectWidth = 0;
+  private rectHeight = 0;
+  private rectDirty = true;
+
+  private readonly handleRectInvalidate = (): void => {
+    this.rectDirty = true;
+  };
+
+  private refreshRect(): void {
+    const rect = this.element.getBoundingClientRect();
+    this.rectLeft = rect.left;
+    this.rectTop = rect.top;
+    this.rectWidth = rect.width;
+    this.rectHeight = rect.height;
+    this.rectDirty = false;
+  }
+
+  private rebuildBoundCodeSet(): void {
+    this.boundCodes.clear();
+    for (const spec of KEYBIND_SPECS) {
+      this.boundCodes.add(this.keybinds[spec.action]);
+    }
+  }
+
+  private triggerActionForCode(code: string): boolean {
+    const b = this.keybinds;
+    let matched = false;
+    if (code === b.attack) {
+      this.attackQueued = true;
+      matched = true;
+    }
+    if (code === b.parry) {
+      this.parryQueued = true;
+      matched = true;
+    }
+    if (code === b.dash) {
+      this.dashQueued = true;
+      matched = true;
+    }
+    if (code === b.interact) {
+      this.interactQueued = true;
+      matched = true;
+    }
+    if (code === b.radiant) {
+      this.lightAbilityQueued = true;
+      matched = true;
+    }
+    if (code === b.heal) {
+      this.healQueued = true;
+      matched = true;
+    }
+    if (code === b.inventory || (code === 'Tab' && !this.boundCodes.has('Tab'))) {
+      this.inventoryQueued = true;
+      matched = true;
+    }
+    return matched;
+  }
 
   private readonly handleKeyDown = (event: KeyboardEvent): void => {
-    if (MOVE_KEYS.has(event.code)) {
-      event.preventDefault();
-    }
-    if (!event.repeat) {
-      switch (event.code) {
-        case 'Space':
-          event.preventDefault();
-          this.dashQueued = true;
-          break;
-        case 'KeyE':
-          this.interactQueued = true;
-          break;
-        case 'KeyQ':
-          this.lightAbilityQueued = true;
-          break;
-        case 'KeyR':
-          this.healQueued = true;
-          break;
-        case 'KeyI':
-          this.inventoryQueued = true;
-          break;
-        case 'Tab':
-          event.preventDefault();
-          this.inventoryQueued = true;
-          break;
-        case 'Escape':
-          this.cancelQueued = true;
-          break;
-        default:
-          break;
+    if (this.suspended) return;
+
+    if (event.code === 'Escape') {
+      if (!event.repeat) {
+        this.cancelQueued = true;
       }
+      return;
+    }
+
+    if (isEditableTarget(event.target)) {
+      return;
+    }
+
+    if (PREVENT_DEFAULT_KEYS.has(event.code) || this.boundCodes.has(event.code)) {
+      if (
+        event.code === 'Space' ||
+        event.code === 'Tab' ||
+        event.code === 'ArrowUp' ||
+        event.code === 'ArrowDown' ||
+        event.code === 'ArrowLeft' ||
+        event.code === 'ArrowRight'
+      ) {
+        event.preventDefault();
+      }
+    }
+
+    if (!event.repeat) {
+      this.triggerActionForCode(event.code);
     }
     this.pressed.add(event.code);
   };
@@ -72,12 +145,14 @@ export class InputManager implements IInputManager {
   };
 
   private readonly handleMouseMove = (event: MouseEvent): void => {
-    const rect = this.element.getBoundingClientRect();
-    if (rect.width === 0 || rect.height === 0) {
+    if (this.rectDirty || this.rectWidth === 0 || this.rectHeight === 0) {
+      this.refreshRect();
+    }
+    if (this.rectWidth === 0 || this.rectHeight === 0) {
       return;
     }
-    this.mouseNdc.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
-    this.mouseNdc.y = -(((event.clientY - rect.top) / rect.height) * 2 - 1);
+    this.mouseNdc.x = ((event.clientX - this.rectLeft) / this.rectWidth) * 2 - 1;
+    this.mouseNdc.y = -(((event.clientY - this.rectTop) / this.rectHeight) * 2 - 1);
   };
 
   private readonly handleWheel = (event: WheelEvent): void => {
@@ -86,8 +161,17 @@ export class InputManager implements IInputManager {
   };
 
   private readonly handlePointerDown = (event: PointerEvent): void => {
-    if (event.button === 0) this.attackQueued = true;
-    else if (event.button === 2) this.parryQueued = true;
+    if (this.suspended) return;
+    const code = mouseButtonToCode(event.button);
+    if (!code) return;
+    this.pressed.add(code);
+    this.triggerActionForCode(code);
+  };
+
+  private readonly handlePointerUp = (event: PointerEvent): void => {
+    const code = mouseButtonToCode(event.button);
+    if (!code) return;
+    this.pressed.delete(code);
   };
 
   private readonly handleContextMenu = (event: MouseEvent): void => {
@@ -100,23 +184,84 @@ export class InputManager implements IInputManager {
 
   constructor(element: HTMLElement) {
     this.element = element;
+    this.rebuildBoundCodeSet();
     window.addEventListener('keydown', this.handleKeyDown);
     window.addEventListener('keyup', this.handleKeyUp);
+    window.addEventListener('pointerup', this.handlePointerUp);
     window.addEventListener('blur', this.handleBlur);
+    window.addEventListener('resize', this.handleRectInvalidate);
+    window.addEventListener('scroll', this.handleRectInvalidate, { passive: true });
     element.addEventListener('mousemove', this.handleMouseMove);
     element.addEventListener('wheel', this.handleWheel, { passive: false });
     element.addEventListener('pointerdown', this.handlePointerDown);
     element.addEventListener('contextmenu', this.handleContextMenu);
   }
 
+  /** Return a snapshot copy of all active keybinds. */
+  public getKeybinds(): KeybindMap {
+    return { ...this.keybinds };
+  }
+
+  /** Rebind an action to `code` (swapping cleanly if another action already holds `code`). */
+  public setKeybind(action: KeybindAction, code: string): KeybindMap {
+    if (!code || code === 'Escape') {
+      return this.getKeybinds();
+    }
+    const prevCode = this.keybinds[action];
+    if (prevCode !== code) {
+      for (const spec of KEYBIND_SPECS) {
+        if (spec.action !== action && this.keybinds[spec.action] === code) {
+          this.keybinds[spec.action] = prevCode;
+          break;
+        }
+      }
+      this.keybinds[action] = code;
+      this.rebuildBoundCodeSet();
+      saveKeybinds(this.keybinds);
+    }
+    this.pressed.clear();
+    return this.getKeybinds();
+  }
+
+  /** Restore all default keybinds and persist them. */
+  public resetKeybinds(): KeybindMap {
+    this.keybinds = createDefaultKeybinds();
+    this.rebuildBoundCodeSet();
+    saveKeybinds(this.keybinds);
+    this.pressed.clear();
+    return this.getKeybinds();
+  }
+
+  /** Temporarily suspend normal input capture (e.g. while listening for a new keybind). */
+  public setInputSuspended(suspended: boolean): void {
+    this.suspended = suspended;
+    if (suspended) {
+      this.pressed.clear();
+    }
+  }
+
   getState(): InputState {
     let moveX = 0;
     let moveY = 0;
 
-    if (this.pressed.has('KeyA') || this.pressed.has('ArrowLeft')) moveX -= 1;
-    if (this.pressed.has('KeyD') || this.pressed.has('ArrowRight')) moveX += 1;
-    if (this.pressed.has('KeyW') || this.pressed.has('ArrowUp')) moveY += 1;
-    if (this.pressed.has('KeyS') || this.pressed.has('ArrowDown')) moveY -= 1;
+    const b = this.keybinds;
+    const leftPressed =
+      this.pressed.has(b.moveLeft) ||
+      (!this.boundCodes.has('ArrowLeft') && this.pressed.has('ArrowLeft'));
+    const rightPressed =
+      this.pressed.has(b.moveRight) ||
+      (!this.boundCodes.has('ArrowRight') && this.pressed.has('ArrowRight'));
+    const upPressed =
+      this.pressed.has(b.moveUp) ||
+      (!this.boundCodes.has('ArrowUp') && this.pressed.has('ArrowUp'));
+    const downPressed =
+      this.pressed.has(b.moveDown) ||
+      (!this.boundCodes.has('ArrowDown') && this.pressed.has('ArrowDown'));
+
+    if (leftPressed) moveX -= 1;
+    if (rightPressed) moveX += 1;
+    if (upPressed) moveY += 1;
+    if (downPressed) moveY -= 1;
 
     const length = Math.hypot(moveX, moveY);
     if (length > 1) {
@@ -124,7 +269,11 @@ export class InputManager implements IInputManager {
       moveY /= length;
     }
 
-    const sprint = this.pressed.has('ShiftLeft') || this.pressed.has('ShiftRight');
+    const sprint =
+      this.pressed.has(b.sprint) ||
+      (b.sprint === 'ShiftLeft' &&
+        !this.boundCodes.has('ShiftRight') &&
+        this.pressed.has('ShiftRight'));
 
     const out = this.stateScratch;
     out.moveX = moveX;
@@ -135,35 +284,35 @@ export class InputManager implements IInputManager {
     return out;
   }
 
-  /** True once per sword swing (left click only), then cleared. */
+  /** True once per sword swing (default LMB), then cleared. */
   takeAttack(): boolean {
     const value = this.attackQueued;
     this.attackQueued = false;
     return value;
   }
 
-  /** True once per parry (right click), then cleared. */
+  /** True once per parry (default RMB), then cleared. */
   consumeParry(): boolean {
     const value = this.parryQueued;
     this.parryQueued = false;
     return value;
   }
 
-  /** True once per dash press (Space), then cleared. */
+  /** True once per dash press (default Space), then cleared. */
   consumeDash(): boolean {
     const value = this.dashQueued;
     this.dashQueued = false;
     return value;
   }
 
-  /** True once per interact press (E), then cleared. */
+  /** True once per interact press (default E), then cleared. */
   consumeInteract(): boolean {
     const value = this.interactQueued;
     this.interactQueued = false;
     return value;
   }
 
-  /** True once per light-ability press (Q), then cleared. */
+  /** True once per light-ability press (default Q), then cleared. */
   consumeLightAbility(): boolean {
     const value = this.lightAbilityQueued;
     this.lightAbilityQueued = false;
@@ -177,14 +326,14 @@ export class InputManager implements IInputManager {
     return value;
   }
 
-  /** True once per inventory press (I or Tab), then cleared. */
+  /** True once per inventory press (default I or unbound Tab), then cleared. */
   consumeInventory(): boolean {
     const value = this.inventoryQueued;
     this.inventoryQueued = false;
     return value;
   }
 
-  /** True once per health-potion press (R), then cleared. */
+  /** True once per health-potion press (default R), then cleared. */
   consumeHeal(): boolean {
     const value = this.healQueued;
     this.healQueued = false;
@@ -201,7 +350,10 @@ export class InputManager implements IInputManager {
   dispose(): void {
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
+    window.removeEventListener('pointerup', this.handlePointerUp);
     window.removeEventListener('blur', this.handleBlur);
+    window.removeEventListener('resize', this.handleRectInvalidate);
+    window.removeEventListener('scroll', this.handleRectInvalidate);
     this.element.removeEventListener('mousemove', this.handleMouseMove);
     this.element.removeEventListener('wheel', this.handleWheel);
     this.element.removeEventListener('pointerdown', this.handlePointerDown);

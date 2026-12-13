@@ -57,6 +57,7 @@ const WEATHER_VERTEX_SHADER = /* glsl */ `
 const WEATHER_FRAGMENT_SHADER = /* glsl */ `
   uniform sampler2D uAtlas;
   uniform vec2 uAtlasGrid;
+  uniform vec3 uWeatherTint;
 
   varying vec2 vUv;
   varying float vGlyphIndex;
@@ -76,7 +77,9 @@ const WEATHER_FRAGMENT_SHADER = /* glsl */ `
     float glyphAlpha = texture2D(uAtlas, atlasUv).a;
     if (glyphAlpha < 0.15) discard;
 
-    gl_FragColor = vec4(vColor, glyphAlpha * vAlpha);
+    float particleLum = clamp(dot(vColor, vec3(0.299, 0.587, 0.114)), 0.35, 1.0);
+    vec3 tinted = mix(vColor, uWeatherTint * (0.68 + 0.52 * particleLum), 0.78);
+    gl_FragColor = vec4(tinted, glyphAlpha * vAlpha);
   }
 `;
 
@@ -99,6 +102,7 @@ const FOG_FRAGMENT_SHADER = /* glsl */ `
   uniform vec3 uPlayerPos;
   uniform vec3 uOverallLightColor;
   uniform vec3 uAmbientTintColor;
+  uniform vec3 uFogColor;
 
   float fHash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
   float fNoise(vec2 p) {
@@ -137,8 +141,8 @@ const FOG_FRAGMENT_SHADER = /* glsl */ `
     float alpha = clamp(density * uFogOpacity * 0.24, 0.0, 0.34);
     if (alpha < 0.003) discard;
 
-    vec3 lowFog = mix(vec3(0.30, 0.38, 0.46), uAmbientTintColor * 1.15 + vec3(0.10), 0.50);
-    vec3 hiFog  = mix(vec3(0.56, 0.66, 0.74), uOverallLightColor * 0.82, 0.55);
+    vec3 lowFog = mix(uFogColor * 1.15 + vec3(0.06), uAmbientTintColor * 0.95 + vec3(0.08), 0.25);
+    vec3 hiFog  = mix(uFogColor * 1.85 + vec3(0.14), uOverallLightColor * 0.85, 0.38);
     vec3 fogCol = mix(lowFog, hiFog, density);
     gl_FragColor = vec4(fogCol, alpha);
   }
@@ -220,6 +224,7 @@ export class WeatherLayer implements IRenderLayer {
         uTime: { value: 0 },
         uPlayerPos: { value: new THREE.Vector2(0, 0) },
         uBounds: { value: new THREE.Vector2(boundsX, boundsY) },
+        uWeatherTint: { value: new THREE.Color(petals ? '#ffd2a8' : '#8ca6c4') },
       },
       transparent: true,
       depthWrite: false,
@@ -239,6 +244,7 @@ export class WeatherLayer implements IRenderLayer {
         uPlayerPos: { value: new THREE.Vector3(0, 0, 0) },
         uOverallLightColor: { value: new THREE.Color(config.overallLightColor) },
         uAmbientTintColor: { value: new THREE.Color(config.ambientTintColor) },
+        uFogColor: { value: new THREE.Color('#192434') },
       },
       transparent: true,
       depthTest: true,
@@ -257,6 +263,7 @@ export class WeatherLayer implements IRenderLayer {
     fogMid.position.y = 1.18;
     fogMid.frustumCulled = false;
     this.fogObject3D.add(fogMid);
+    this.fogObject3D.visible = config.fogOpacity > 0.005;
   }
 
   public setLightingColors(overall: THREE.Color, ambient: THREE.Color): void {
@@ -264,27 +271,39 @@ export class WeatherLayer implements IRenderLayer {
     (this.fogMaterial.uniforms.uAmbientTintColor.value as THREE.Color).copy(ambient);
   }
 
+  public setFogColor(color: THREE.Color): void {
+    (this.fogMaterial.uniforms.uFogColor.value as THREE.Color).copy(color);
+  }
+
+  public setWeatherTint(color: THREE.Color): void {
+    (this.material.uniforms.uWeatherTint.value as THREE.Color).copy(color);
+  }
+
   public setConfig(config: Readonly<V2RenderConfig>): void {
     this.fogMaterial.uniforms.uWindSpeed.value = config.windSpeed;
     this.fogMaterial.uniforms.uFogOpacity.value = config.fogOpacity;
+    this.fogObject3D.visible = config.fogOpacity > 0.005;
   }
 
   public update(ctx: FrameContext): void {
     this.material.uniforms.uTime.value = ctx.elapsed;
     (this.material.uniforms.uPlayerPos.value as THREE.Vector2).set(ctx.playerPos.x, ctx.playerPos.y);
 
-    this.fogMaterial.uniforms.uTime.value = ctx.elapsed;
-    (this.fogMaterial.uniforms.uPlayerPos.value as THREE.Vector3).set(
-      ctx.playerPos.x,
-      0,
-      -ctx.playerPos.y,
-    );
-    // Keep the 56x56 fog planes centered under the player while FBM stays world-anchored.
-    this.fogObject3D.position.set(ctx.playerPos.x, 0, -ctx.playerPos.y);
+    if (this.fogObject3D.visible) {
+      this.fogMaterial.uniforms.uTime.value = ctx.elapsed;
+      (this.fogMaterial.uniforms.uPlayerPos.value as THREE.Vector3).set(
+        ctx.playerPos.x,
+        0,
+        -ctx.playerPos.y,
+      );
+      // Keep the 56x56 fog planes centered under the player while FBM stays world-anchored.
+      this.fogObject3D.position.set(ctx.playerPos.x, 0, -ctx.playerPos.y);
+    }
   }
 
   public dispose(): void {
     this.object3D.geometry.dispose();
+    this.object3D.dispose();
     this.material.dispose();
     this.fogGeometry.dispose();
     this.fogMaterial.dispose();

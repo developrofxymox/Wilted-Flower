@@ -5,7 +5,15 @@ import { getLevelDefinition, LEVEL_DEFINITIONS } from '../world/LevelDefinitions
 import type { PaletteChannel, PaletteConfig } from '../core/LevelTheme';
 import type { CustomPngAsset, CustomPngKind, CustomPngStyle } from '../data/levelTypes';
 import {
+  formatKeyCode,
+  KEYBIND_SPECS,
+  mouseButtonToCode,
+  type KeybindAction,
+  type KeybindMap,
+} from '../core/Keybinds';
+import {
   getLevelV2Defaults,
+  type AsciiStyleMode,
   type FogMode,
   type V2RenderConfig,
   type WaterMode,
@@ -17,6 +25,10 @@ export type LegacyTab = 'gear' | 'quests' | 'settings' | 'assets';
 export interface SettingsBindings {
   getCameraLeanEnabled(): boolean;
   setCameraLeanEnabled(enabled: boolean): void;
+  getKeybinds(): KeybindMap;
+  setKeybind(action: KeybindAction, code: string): void;
+  resetKeybinds(): void;
+  setInputSuspended(suspended: boolean): void;
 }
 
 export interface WorldBindings {
@@ -100,49 +112,64 @@ const V2_GROUPS: ReadonlyArray<{ id: V2SliderSpec['group']; title: string }> = [
 
 interface ColorFieldSpec {
   label: string;
-  source: 'palette' | 'v2';
-  key: PaletteChannel | 'flowerColor' | 'flowerAccentColor';
+  key: PaletteChannel;
 }
+
+const ASCII_STYLE_MODES: ReadonlyArray<{ id: AsciiStyleMode; label: string; hint: string }> = [
+  { id: 'classic_fine', label: 'Classic', hint: 'Baseline V2.2 multi-row ASCII look' },
+  { id: 'edge_ink', label: 'Edge Ink', hint: '3x3 Sobel directional / \\ | _ contours over lit fill' },
+  { id: 'material_ramps', label: 'Materials', hint: 'Surface-routed stone, foliage, wave & character ramps' },
+  { id: 'bold_terminal', label: 'Terminal', hint: 'Crisp terminal ink with edges, stepped tones & cell breathing room' },
+];
 
 const COLOR_SECTIONS: ReadonlyArray<{ title: string; fields: ReadonlyArray<ColorFieldSpec> }> = [
   {
-    title: 'Atmosphere & Ground',
+    title: 'Sky, Fog & Ground',
     fields: [
-      { label: 'Ground', source: 'palette', key: 'groundColor' },
-      { label: 'ASCII Void', source: 'palette', key: 'asciiVoidColor' },
-      { label: 'Sun / Moon', source: 'palette', key: 'sunColor' },
-      { label: 'Sky Fill', source: 'palette', key: 'skyFillColor' },
-      { label: 'Bloom Tint', source: 'palette', key: 'bloomTint' },
+      { label: 'Background / Void', key: 'asciiVoidColor' },
+      { label: 'Fog / Mist', key: 'fogColor' },
+      { label: 'Ground / Floor', key: 'groundColor' },
+      { label: 'Road / Path Dirt', key: 'pathColor' },
     ],
   },
   {
-    title: 'Flora & Terrain',
+    title: 'Lighting',
     fields: [
-      { label: 'Grass Base', source: 'palette', key: 'foliageBase' },
-      { label: 'Grass Tip', source: 'palette', key: 'foliageTip' },
-      { label: 'Flower Tint', source: 'v2', key: 'flowerColor' },
-      { label: 'Flower Accent', source: 'v2', key: 'flowerAccentColor' },
-      { label: 'Water', source: 'palette', key: 'waterColor' },
+      { label: 'Key Light / Sun', key: 'sunColor' },
+      { label: 'Ambient Light', key: 'ambientColor' },
+      { label: 'Hemi Sky', key: 'skyFillColor' },
+      { label: 'Hemi Ground', key: 'hemiGroundColor' },
+      { label: 'Bloom Tint', key: 'bloomTint' },
+      { label: 'Dungeon Torch', key: 'dungeonTorchColor' },
+      { label: 'Dungeon Ambient', key: 'dungeonAmbientColor' },
     ],
   },
   {
-    title: 'Structures & Stone',
+    title: 'Flora & Grass',
     fields: [
-      { label: 'Ruins / Stone', source: 'palette', key: 'structureColor' },
+      { label: 'Grass Base', key: 'foliageBase' },
+      { label: 'Grass Tip', key: 'foliageTip' },
+      { label: 'Wildflower Primary', key: 'flowerColor' },
+      { label: 'Wildflower Accent', key: 'flowerAccentColor' },
+      { label: 'Tree Foliage', key: 'treeFoliageColor' },
+      { label: 'Tree Bark / Trunk', key: 'treeBarkColor' },
     ],
   },
-];
-
-const KEYBINDS: ReadonlyArray<{ action: string; keys: string }> = [
-  { action: 'Move', keys: 'W A S D' },
-  { action: 'Light / Heavy Strike', keys: 'LMB / J' },
-  { action: 'Deflect / Parry', keys: 'RMB / K' },
-  { action: 'Double Dash', keys: 'SPACE / SHIFT' },
-  { action: 'Radiant Burst', keys: 'Q' },
-  { action: 'Healing Flask', keys: 'R' },
-  { action: 'Interact / Shrine', keys: 'E' },
-  { action: 'Tuning Drawer', keys: 'ESC / I / TAB' },
-  { action: 'Camera Zoom', keys: 'SCROLL' },
+  {
+    title: 'Water & Weather',
+    fields: [
+      { label: 'Water Shallow', key: 'waterColor' },
+      { label: 'Water Deep / Edge', key: 'waterDeepColor' },
+      { label: 'Weather / Particles', key: 'weatherTintColor' },
+    ],
+  },
+  {
+    title: 'Architecture & Stone',
+    fields: [
+      { label: 'Ruins / Stone', key: 'structureColor' },
+      { label: 'Rock / Cliff', key: 'rockColor' },
+    ],
+  },
 ];
 
 /**
@@ -164,6 +191,35 @@ export class InventoryModal {
   private activeTab: DrawerTab = 'colors';
   private visible = false;
   private copyResetTimer: number | null = null;
+  private listeningAction: KeybindAction | null = null;
+  private readonly handleRebindKeyDown = (event: KeyboardEvent): void => {
+    if (!this.listeningAction) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const action = this.listeningAction;
+    if (event.code !== 'Escape') {
+      this.settings.setKeybind(action, event.code);
+    }
+    this.stopRebindListening();
+    this.render();
+  };
+  private readonly handleRebindPointerDown = (event: PointerEvent): void => {
+    if (!this.listeningAction) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const code = mouseButtonToCode(event.button);
+    const action = this.listeningAction;
+    if (code) {
+      this.settings.setKeybind(action, code);
+    }
+    this.stopRebindListening();
+    this.render();
+  };
+  private readonly handleRebindContextMenu = (event: MouseEvent): void => {
+    if (!this.listeningAction) return;
+    event.preventDefault();
+    event.stopPropagation();
+  };
 
   // PNG importer form state (persists while switching tabs)
   private pendingPngDataUrl = '';
@@ -276,8 +332,8 @@ export class InventoryModal {
     resetLevelBtn.textContent = 'Reset Level';
     resetLevelBtn.title = 'Restore baseline LevelDefinition colors and renderer sliders';
     resetLevelBtn.addEventListener('click', () => {
-      this.world.resetPalette();
       this.world.resetRenderConfig();
+      this.world.resetPalette();
       this.render();
     });
 
@@ -317,6 +373,7 @@ export class InventoryModal {
   }
 
   public close(): void {
+    this.stopRebindListening();
     this.visible = false;
     this.element.hidden = true;
   }
@@ -334,16 +391,37 @@ export class InventoryModal {
   }
 
   public setTab(tab: DrawerTab | LegacyTab): void {
+    this.stopRebindListening();
     this.activeTab = this.mapTabName(tab);
     if (this.visible) this.render();
   }
 
   public dispose(): void {
+    this.stopRebindListening();
     if (this.copyResetTimer !== null) {
       window.clearTimeout(this.copyResetTimer);
       this.copyResetTimer = null;
     }
     this.element.remove();
+  }
+
+  private startRebindListening(action: KeybindAction): void {
+    this.stopRebindListening();
+    this.listeningAction = action;
+    this.settings.setInputSuspended(true);
+    window.addEventListener('keydown', this.handleRebindKeyDown, true);
+    window.addEventListener('pointerdown', this.handleRebindPointerDown, true);
+    window.addEventListener('contextmenu', this.handleRebindContextMenu, true);
+    this.render();
+  }
+
+  private stopRebindListening(): void {
+    if (this.listeningAction === null) return;
+    this.listeningAction = null;
+    window.removeEventListener('keydown', this.handleRebindKeyDown, true);
+    window.removeEventListener('pointerdown', this.handleRebindPointerDown, true);
+    window.removeEventListener('contextmenu', this.handleRebindContextMenu, true);
+    this.settings.setInputSuspended(false);
   }
 
   private mapTabName(tab: DrawerTab | LegacyTab): DrawerTab {
@@ -361,6 +439,7 @@ export class InventoryModal {
     btn.className = 'inventory-modal__tab';
     btn.textContent = label;
     btn.addEventListener('click', () => {
+      this.stopRebindListening();
       this.activeTab = id;
       this.render();
     });
@@ -457,7 +536,6 @@ export class InventoryModal {
     wrap.className = 'drawer-section';
 
     const palette = this.world.getPalette();
-    const cfg = this.world.getRenderConfig();
 
     for (const section of COLOR_SECTIONS) {
       const card = document.createElement('div');
@@ -472,11 +550,7 @@ export class InventoryModal {
       grid.className = 'drawer-color-grid';
 
       for (const field of section.fields) {
-        const currentHex =
-          field.source === 'palette'
-            ? palette[field.key as PaletteChannel]
-            : cfg[field.key as 'flowerColor' | 'flowerAccentColor'];
-
+        const currentHex = palette[field.key];
         const normalized = normalizeHex(currentHex) ?? '#888888';
 
         const item = document.createElement('div');
@@ -502,11 +576,7 @@ export class InventoryModal {
         hexInput.value = normalized;
 
         const applyColor = (hex: string): void => {
-          if (field.source === 'palette') {
-            this.world.setPaletteChannel(field.key as PaletteChannel, hex);
-          } else {
-            this.world.setRenderConfig({ [field.key]: hex } as Partial<V2RenderConfig>);
-          }
+          this.world.setPaletteChannel(field.key, hex);
         };
 
         swatch.addEventListener('input', () => {
@@ -561,6 +631,152 @@ export class InventoryModal {
 
     const cfg = this.world.getRenderConfig();
     const levelDefaults = getLevelV2Defaults(this.world.getActiveLevelId());
+
+    // 1. Live ASCII Style Mode selector (4-button segmented control + 3 fine-tuning sliders)
+    const styleCard = document.createElement('div');
+    styleCard.className = 'drawer-card';
+
+    const styleTitle = document.createElement('div');
+    styleTitle.className = 'drawer-card__title';
+    styleTitle.textContent = 'ASCII Style Mode';
+    styleCard.appendChild(styleTitle);
+
+    const segRow = document.createElement('div');
+    segRow.className = 'drawer-segmented';
+    const segButtons: Array<{ id: AsciiStyleMode; btn: HTMLButtonElement }> = [];
+    for (const mode of ASCII_STYLE_MODES) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'drawer-segmented__btn';
+      btn.classList.toggle('is-active', cfg.asciiStyleMode === mode.id);
+      btn.textContent = mode.label;
+      btn.title = mode.hint;
+      btn.addEventListener('click', () => {
+        this.world.setRenderConfig({ asciiStyleMode: mode.id });
+        for (const item of segButtons) {
+          item.btn.classList.toggle('is-active', item.id === mode.id);
+        }
+      });
+      segButtons.push({ id: mode.id, btn });
+      segRow.appendChild(btn);
+    }
+    styleCard.appendChild(segRow);
+
+    const styleSlidersGrid = document.createElement('div');
+    styleSlidersGrid.className = 'inventory-modal__v2-grid';
+
+    // Edge Outline Strength (0.0 – 1.0)
+    {
+      const row = document.createElement('div');
+      row.className = 'inventory-modal__stat-slider';
+      row.title = 'Double-click slider to reset to level default';
+      const head = document.createElement('div');
+      head.className = 'inventory-modal__stat-slider-head';
+      const labelEl = document.createElement('span');
+      labelEl.className = 'inventory-modal__stat-slider-label';
+      labelEl.textContent = 'Edge Strength';
+      const valueEl = document.createElement('span');
+      valueEl.className = 'inventory-modal__stat-slider-value';
+      valueEl.textContent = cfg.asciiEdgeStrength.toFixed(2);
+      head.append(labelEl, valueEl);
+      const input = document.createElement('input');
+      input.type = 'range';
+      input.min = '0';
+      input.max = '1';
+      input.step = '0.05';
+      input.value = String(cfg.asciiEdgeStrength);
+      input.addEventListener('input', () => {
+        const next = Number(input.value);
+        valueEl.textContent = next.toFixed(2);
+        this.world.setRenderConfig({ asciiEdgeStrength: next });
+      });
+      input.addEventListener('dblclick', () => {
+        const defVal = levelDefaults.asciiEdgeStrength;
+        input.value = String(defVal);
+        valueEl.textContent = defVal.toFixed(2);
+        this.world.setRenderConfig({ asciiEdgeStrength: defVal });
+      });
+      row.append(head, input);
+      styleSlidersGrid.appendChild(row);
+    }
+
+    // Tone Banding Steps (0 = Smooth, 4 – 16 = stepped ink bands)
+    {
+      const toSlider = (steps: number): number => (steps < 4 ? 3 : Math.min(16, Math.round(steps)));
+      const fromSlider = (raw: number): number => (raw <= 3 ? 0 : Math.min(16, Math.round(raw)));
+      const formatSteps = (steps: number): string => (steps < 4 ? 'Smooth' : `${Math.round(steps)}`);
+
+      const row = document.createElement('div');
+      row.className = 'inventory-modal__stat-slider';
+      row.title = '0 = Smooth, 4–16 = Stepped Ink Bands (double-click to reset)';
+      const head = document.createElement('div');
+      head.className = 'inventory-modal__stat-slider-head';
+      const labelEl = document.createElement('span');
+      labelEl.className = 'inventory-modal__stat-slider-label';
+      labelEl.textContent = 'Tone Banding';
+      const valueEl = document.createElement('span');
+      valueEl.className = 'inventory-modal__stat-slider-value';
+      valueEl.textContent = formatSteps(cfg.asciiToneSteps);
+      head.append(labelEl, valueEl);
+      const input = document.createElement('input');
+      input.type = 'range';
+      input.min = '3';
+      input.max = '16';
+      input.step = '1';
+      input.value = String(toSlider(cfg.asciiToneSteps));
+      input.addEventListener('input', () => {
+        const nextSteps = fromSlider(Number(input.value));
+        valueEl.textContent = formatSteps(nextSteps);
+        this.world.setRenderConfig({ asciiToneSteps: nextSteps });
+      });
+      input.addEventListener('dblclick', () => {
+        const defSteps = levelDefaults.asciiToneSteps;
+        input.value = String(toSlider(defSteps));
+        valueEl.textContent = formatSteps(defSteps);
+        this.world.setRenderConfig({ asciiToneSteps: defSteps });
+      });
+      row.append(head, input);
+      styleSlidersGrid.appendChild(row);
+    }
+
+    // Cell Scale / Density (0.85 – 1.65)
+    {
+      const row = document.createElement('div');
+      row.className = 'inventory-modal__stat-slider';
+      row.style.gridColumn = '1 / -1';
+      row.title = 'Double-click slider to reset to level default';
+      const head = document.createElement('div');
+      head.className = 'inventory-modal__stat-slider-head';
+      const labelEl = document.createElement('span');
+      labelEl.className = 'inventory-modal__stat-slider-label';
+      labelEl.textContent = 'Cell Scale / Density';
+      const valueEl = document.createElement('span');
+      valueEl.className = 'inventory-modal__stat-slider-value';
+      valueEl.textContent = `${cfg.asciiCellScale.toFixed(2)}x`;
+      head.append(labelEl, valueEl);
+      const input = document.createElement('input');
+      input.type = 'range';
+      input.min = '0.85';
+      input.max = '1.65';
+      input.step = '0.05';
+      input.value = String(cfg.asciiCellScale);
+      input.addEventListener('input', () => {
+        const next = Number(input.value);
+        valueEl.textContent = `${next.toFixed(2)}x`;
+        this.world.setRenderConfig({ asciiCellScale: next });
+      });
+      input.addEventListener('dblclick', () => {
+        const defVal = levelDefaults.asciiCellScale;
+        input.value = String(defVal);
+        valueEl.textContent = `${defVal.toFixed(2)}x`;
+        this.world.setRenderConfig({ asciiCellScale: defVal });
+      });
+      row.append(head, input);
+      styleSlidersGrid.appendChild(row);
+    }
+
+    styleCard.appendChild(styleSlidersGrid);
+    wrap.appendChild(styleCard);
 
     // Atmosphere mode selects card
     const modeCard = document.createElement('div');
@@ -706,7 +922,7 @@ export class InventoryModal {
     levelCard.className = 'drawer-card';
     const levelTitle = document.createElement('div');
     levelTitle.className = 'drawer-card__title';
-    levelTitle.textContent = 'Level Select (1 - 5)';
+    levelTitle.textContent = 'Level Select';
     levelCard.appendChild(levelTitle);
 
     const activeId = this.world.getActiveLevelId();
@@ -1203,7 +1419,7 @@ export class InventoryModal {
     tuningCard.appendChild(resetStatsBtn);
     wrap.appendChild(tuningCard);
 
-    // Keybind Reference
+    // Keybinds (interactive rebinding — keyboard + mouse buttons)
     const keysCard = document.createElement('div');
     keysCard.className = 'drawer-card';
     const keysTitle = document.createElement('div');
@@ -1211,17 +1427,61 @@ export class InventoryModal {
     keysTitle.textContent = 'Keybinds';
     keysCard.appendChild(keysTitle);
 
+    const binds = this.settings.getKeybinds();
     const keysList = document.createElement('div');
     keysList.className = 'drawer-keybind-list';
-    for (const kb of KEYBINDS) {
+    for (const spec of KEYBIND_SPECS) {
       const row = document.createElement('div');
       row.className = 'drawer-keybind-row';
-      row.innerHTML =
-        `<span>${kb.action}</span>` +
-        `<span class="drawer-keybind-key">${kb.keys}</span>`;
+
+      const actionEl = document.createElement('span');
+      actionEl.textContent = spec.label;
+
+      const isListening = this.listeningAction === spec.action;
+      const keyBtn = document.createElement('button');
+      keyBtn.type = 'button';
+      keyBtn.className = `drawer-keybind-key drawer-keybind-btn${isListening ? ' is-listening' : ''}`;
+      keyBtn.textContent = isListening ? 'PRESS KEY...' : formatKeyCode(binds[spec.action]);
+      keyBtn.title = isListening
+        ? 'Press any key or mouse button (ESC to cancel)'
+        : 'Click to rebind';
+      keyBtn.addEventListener('click', (event) => {
+        event.stopPropagation();
+        if (this.listeningAction === spec.action) {
+          this.stopRebindListening();
+          this.render();
+        } else {
+          this.startRebindListening(spec.action);
+        }
+      });
+
+      row.append(actionEl, keyBtn);
       keysList.appendChild(row);
     }
+
+    const zoomRow = document.createElement('div');
+    zoomRow.className = 'drawer-keybind-row';
+    zoomRow.innerHTML = `<span>Camera Zoom</span><span class="drawer-keybind-key">SCROLL</span>`;
+    keysList.appendChild(zoomRow);
+
     keysCard.appendChild(keysList);
+
+    const keysNote = document.createElement('p');
+    keysNote.className = 'inventory-modal__settings-note';
+    keysNote.textContent =
+      'Click any bind, then press a key or mouse button. ESC cancels. Arrow keys remain secondary movement unless rebound.';
+    keysCard.appendChild(keysNote);
+
+    const resetKeysBtn = document.createElement('button');
+    resetKeysBtn.type = 'button';
+    resetKeysBtn.className = 'inventory-modal__action';
+    resetKeysBtn.textContent = 'Reset Keybinds';
+    resetKeysBtn.addEventListener('click', () => {
+      this.stopRebindListening();
+      this.settings.resetKeybinds();
+      this.render();
+    });
+    keysCard.appendChild(resetKeysBtn);
     wrap.appendChild(keysCard);
 
     this.body.appendChild(wrap);

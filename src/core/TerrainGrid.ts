@@ -447,6 +447,7 @@ export class TerrainGrid {
     const other = TerrainGrid.fromBase64(base64, this.resolution, this.worldSize);
     this.data.set(other.data);
     this.texture.needsUpdate = true;
+    other.dispose();
   }
 
   /**
@@ -485,6 +486,54 @@ export class TerrainGrid {
         // A — suppress grass cleanly on the north shrine stone steps & torii apron, neutral elsewhere.
         const onNorthSteps = Math.abs(wx) < 5.6 && wy > 10.6 && wy < 15.2;
         grid.data[grid.index(ix, iy, 3)] = onNorthSteps ? 0 : GRASS_OVERRIDE_NEUTRAL;
+      }
+    }
+
+    grid.texture.needsUpdate = true;
+    return grid;
+  }
+
+  /**
+   * Bake the Tutorial Level (`act0_tutorial`: The Proving Glade) — a serene
+   * twilight meadow framed by perimeter trees, with a narrow mossy trail so
+   * rich interactive grass carpets the glade beneath the player, NPCs, and
+   * training foes.
+   */
+  public static bakeTutorialGlade(resolution = 256, worldSize = 112): TerrainGrid {
+    const grid = new TerrainGrid(resolution, worldSize);
+    const half = worldSize / 2;
+
+    for (let iy = 0; iy < resolution; iy++) {
+      const wy = ((iy + 0.5) / resolution) * worldSize - half;
+      for (let ix = 0; ix < resolution; ix++) {
+        const wx = ((ix + 0.5) / resolution) * worldSize - half;
+
+        // R — dry land everywhere.
+        grid.data[grid.index(ix, iy, 0)] = 255;
+
+        // G — clean earth except a faint pocket around the optional Poison Node at (5.4, -19.5).
+        const nodeDist = Math.hypot(wx - 5.4, wy + 19.5);
+        const nodeBlight = (1 - smoothstep(1.2, 4.2, nodeDist)) * 0.65;
+        grid.data[grid.index(ix, iy, 1)] = Math.round(clamp(nodeBlight, 0, 1) * 255);
+
+        // B — PATH_CLEARED (128) keeps the glade open & grassy while keeping perimeter forest out;
+        // narrow center stepping path & north portal apron use PATH_DIRT (255).
+        const inGlade = Math.abs(wx) < 17.5 && wy > -35.5 && wy < 35.5;
+        const trailX = Math.sin(wy * 0.10) * 1.1;
+        const onTrail = wy >= -31.0 && wy <= 28.5 && Math.abs(wx - trailX) < 1.15;
+        const onPortalPad = Math.hypot(wx, wy - 30.0) < 3.0;
+
+        let pathByte = PATH_WILD;
+        if (onTrail || onPortalPad) {
+          pathByte = PATH_DIRT;
+        } else if (inGlade) {
+          pathByte = PATH_CLEARED;
+        }
+        grid.data[grid.index(ix, iy, 2)] = pathByte;
+
+        // A — keep grass clear right inside the Sun Seal Portal circle, neutral elsewhere.
+        const inPortalCenter = Math.hypot(wx, wy - 30.0) < 2.6;
+        grid.data[grid.index(ix, iy, 3)] = inPortalCenter ? 0 : GRASS_OVERRIDE_NEUTRAL;
       }
     }
 
@@ -616,6 +665,12 @@ export class TerrainGrid {
       heights[i] = heightMin + ((lo | (hi << 8)) / 65535) * span;
     }
     this.setHeightMap(heights);
+  }
+
+  /** Release WebGL DataTextures owned by this terrain grid. */
+  public dispose(): void {
+    this.texture.dispose();
+    this.heightTex.dispose();
   }
 
   /** Build a TerrainGrid directly from a procedural Level 1 generation output. */

@@ -84,11 +84,21 @@ export class Player3D {
     stateProgress: 0,
     legsYawOffset: 0,
   };
+  private portraitAnimAccumDt = 0;
+
+  // Cached non-emissive traveler materials for subtle silver-cyan dodge i-frame rim shimmer (zero allocs).
+  private readonly shimmerRefs: Array<{
+    mat: THREE.MeshStandardMaterial;
+    baseEmissive: THREE.Color;
+    baseIntensity: number;
+  }> = [];
+  private shimmerActive = false;
 
   constructor() {
     this.rig = createArticulatedRig(PLAYER_TRAVELER_RIG_STYLE);
     this.handPivot = this.rig.joints.weaponMount;
     this.group.add(this.rig.root);
+    this.collectShimmerMaterials();
 
     // Dedicated HUD portrait rig sharing the exact same cached GPU geometries.
     this.portraitRig = createArticulatedRig({
@@ -188,15 +198,15 @@ export class Player3D {
     return this.rig.joints.rightHandSocket;
   }
 
-  /** Zero-allocation world-space blade base position (follows articulated swing). */
+  /** Zero-allocation world-space blade base position (updates ancestor chain only). */
   public getBladeBaseWorldPosition(out: THREE.Vector3): THREE.Vector3 {
-    this.group.updateMatrixWorld(true);
+    this.rig.joints.bladeBaseAnchor.updateWorldMatrix(true, false);
     return this.rig.joints.bladeBaseAnchor.getWorldPosition(out);
   }
 
-  /** Zero-allocation world-space blade tip position (follows articulated swing). */
+  /** Zero-allocation world-space blade tip position (updates ancestor chain only). */
   public getBladeTipWorldPosition(out: THREE.Vector3): THREE.Vector3 {
-    this.group.updateMatrixWorld(true);
+    this.rig.joints.bladeTipAnchor.updateWorldMatrix(true, false);
     return this.rig.joints.bladeTipAnchor.getWorldPosition(out);
   }
 
@@ -282,6 +292,45 @@ export class Player3D {
     return null;
   }
 
+  private collectShimmerMaterials(): void {
+    const seen = new Set<THREE.MeshStandardMaterial>();
+    this.rig.root.traverse((node) => {
+      if (!(node instanceof THREE.Mesh)) return;
+      // Skip the weapon mount subtree and emissive lantern core so their colors stay untouched.
+      if (node.userData.isEmissive || node.userData.isBlade) return;
+      const mat = node.material;
+      if (!(mat instanceof THREE.MeshStandardMaterial)) return;
+      if (seen.has(mat)) return;
+      seen.add(mat);
+      if (this.isEmissive(mat)) return;
+      this.shimmerRefs.push({
+        mat,
+        baseEmissive: mat.emissive.clone(),
+        baseIntensity: mat.emissiveIntensity,
+      });
+    });
+  }
+
+  private applyDodgeIFrameShimmer(ratio: number): void {
+    if (ratio > 0.005) {
+      // Smooth silver-cyan rim shimmer (#9cecff) clamped cleanly <= 0.42 so ASCII silhouette stays crisp.
+      const strength = Math.pow(Math.min(1, ratio), 0.72) * 0.42;
+      for (let i = 0; i < this.shimmerRefs.length; i++) {
+        const ref = this.shimmerRefs[i];
+        ref.mat.emissive.setRGB(0.56, 0.91, 1.0);
+        ref.mat.emissiveIntensity = ref.baseIntensity + strength;
+      }
+      this.shimmerActive = true;
+    } else if (this.shimmerActive) {
+      for (let i = 0; i < this.shimmerRefs.length; i++) {
+        const ref = this.shimmerRefs[i];
+        ref.mat.emissive.copy(ref.baseEmissive);
+        ref.mat.emissiveIntensity = ref.baseIntensity;
+      }
+      this.shimmerActive = false;
+    }
+  }
+
   private isEmissive(mat: THREE.Material): boolean {
     if (!('emissive' in mat)) return false;
     const emissive = (mat as THREE.MeshStandardMaterial).emissive;
@@ -307,6 +356,7 @@ export class Player3D {
     parryProgress = 0,
     dashProgress = 0,
     staggerProgress = 0,
+    dodgeIFrameRatio = 0,
   ): void {
     this.group.position.set(worldX, groundY, -worldY);
 
@@ -406,18 +456,11 @@ export class Player3D {
       this.slashArcMat.opacity = 0;
     }
 
+    this.applyDodgeIFrameShimmer(dodgeIFrameRatio);
     this.updateGltf(dt, moving, swinging, sink);
 
-    // Keep the HUD portrait rig alive with subtle breathing + mirrored facing.
-    this.portraitRig.root.rotation.y = this.facingAngle;
-    const pp = this.portraitAnimParams;
-    pp.dt = dt;
-    pp.speedRatio = 0;
-    pp.turnRate = 0;
-    pp.state = 'idle';
-    pp.stateProgress = 0;
-    pp.legsYawOffset = 0;
-    this.portraitRig.updateAnimation(pp);
+    // Accumulate elapsed dt for the throttled HUD portrait rig (avoids 60 Hz idle updates when hidden/throttled).
+    this.portraitAnimAccumDt += dt;
   }
 
   private updateGltf(dt: number, moving: boolean, swinging: boolean, sink: number): void {
@@ -463,6 +506,18 @@ export class Player3D {
     if (elapsed - this.lastPortraitTime < minInterval) return;
     this.lastPortraitTime = elapsed;
     this.lastPortraitFacing = this.facingAngle;
+
+    // Advance the HUD portrait rig only when a throttled portrait render actually fires.
+    this.portraitRig.root.rotation.y = this.facingAngle;
+    const pp = this.portraitAnimParams;
+    pp.dt = Math.min(0.5, this.portraitAnimAccumDt || 1 / 60);
+    this.portraitAnimAccumDt = 0;
+    pp.speedRatio = 0;
+    pp.turnRate = 0;
+    pp.state = 'idle';
+    pp.stateProgress = 0;
+    pp.legsYawOffset = 0;
+    this.portraitRig.updateAnimation(pp);
 
     const prevTarget = renderer.getRenderTarget();
     renderer.getClearColor(this.portraitPrevColor);

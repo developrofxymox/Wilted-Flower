@@ -1,3 +1,5 @@
+import { formatKeyCode, type KeybindMap } from '../core/Keybinds';
+
 export interface HudState {
   health: number;
   maxHealth: number;
@@ -116,6 +118,7 @@ export class Hud {
   private readonly interactEl: HTMLDivElement;
 
   private readonly dashBadge: HTMLDivElement;
+  private readonly dashKeyEl: HTMLSpanElement;
   private readonly dashSweep: HTMLDivElement;
   private readonly dashName: HTMLSpanElement;
   private readonly dashState: HTMLSpanElement;
@@ -123,14 +126,17 @@ export class Hud {
   private readonly dashPip1: HTMLSpanElement;
 
   private readonly burstBadge: HTMLDivElement;
+  private readonly burstKeyEl: HTMLSpanElement;
   private readonly burstSweep: HTMLDivElement;
   private readonly burstState: HTMLSpanElement;
 
   private readonly parryBadge: HTMLDivElement;
+  private readonly parryKeyEl: HTMLSpanElement;
   private readonly parrySweep: HTMLDivElement;
   private readonly parryState: HTMLSpanElement;
 
   private readonly flaskBadge: HTMLDivElement;
+  private readonly flaskKeyEl: HTMLSpanElement;
   private readonly flaskState: HTMLSpanElement;
 
   private readonly bossBar: HTMLDivElement;
@@ -140,6 +146,7 @@ export class Hud {
   private readonly bossPostureFill: HTMLDivElement;
 
   private readonly inventoryButton: HTMLButtonElement;
+  private readonly inventoryKeyEl: HTMLSpanElement;
 
   private toastTimer: number | null = null;
   private whisperTimer: number | null = null;
@@ -341,6 +348,7 @@ export class Hud {
     this.interactEl = this.element.querySelector('.hud-interact') as HTMLDivElement;
 
     this.dashBadge = this.element.querySelector('.hud-ability--dash') as HTMLDivElement;
+    this.dashKeyEl = this.dashBadge.querySelector('.hud-ability__key') as HTMLSpanElement;
     this.dashSweep = this.dashBadge.querySelector('.hud-ability__sweep') as HTMLDivElement;
     this.dashName = this.dashBadge.querySelector('.hud-ability__name--dash') as HTMLSpanElement;
     this.dashState = this.dashBadge.querySelector('.hud-ability__state--dash') as HTMLSpanElement;
@@ -348,14 +356,17 @@ export class Hud {
     this.dashPip1 = this.dashBadge.querySelector('.hud-dash-pip--1') as HTMLSpanElement;
 
     this.burstBadge = this.element.querySelector('.hud-ability--burst') as HTMLDivElement;
+    this.burstKeyEl = this.burstBadge.querySelector('.hud-ability__key') as HTMLSpanElement;
     this.burstSweep = this.burstBadge.querySelector('.hud-ability__sweep') as HTMLDivElement;
     this.burstState = this.burstBadge.querySelector('.hud-ability__state--burst') as HTMLSpanElement;
 
     this.parryBadge = this.element.querySelector('.hud-ability--parry') as HTMLDivElement;
+    this.parryKeyEl = this.parryBadge.querySelector('.hud-ability__key') as HTMLSpanElement;
     this.parrySweep = this.parryBadge.querySelector('.hud-ability__sweep') as HTMLDivElement;
     this.parryState = this.parryBadge.querySelector('.hud-ability__state--parry') as HTMLSpanElement;
 
     this.flaskBadge = this.element.querySelector('.hud-ability--flask') as HTMLDivElement;
+    this.flaskKeyEl = this.flaskBadge.querySelector('.hud-ability__key') as HTMLSpanElement;
     this.flaskState = this.flaskBadge.querySelector('.hud-ability__state--flask') as HTMLSpanElement;
 
     this.bossBar = this.element.querySelector('.hud-bossbar') as HTMLDivElement;
@@ -365,7 +376,17 @@ export class Hud {
     this.bossPostureFill = this.element.querySelector('.hud-bossbar__posture-fill') as HTMLDivElement;
 
     this.inventoryButton = this.element.querySelector('.hud-inventory-button') as HTMLButtonElement;
+    this.inventoryKeyEl = this.inventoryButton.querySelector('.hud-ability__key') as HTMLSpanElement;
     this.inventoryButton.addEventListener('click', () => this.inventoryHandler?.());
+  }
+
+  /** Sync sidebar ability keycap badges with the active user keybinds. */
+  public setKeybinds(binds: Readonly<KeybindMap>): void {
+    this.dashKeyEl.textContent = `[${formatKeyCode(binds.dash, true)}]`;
+    this.burstKeyEl.textContent = `[${formatKeyCode(binds.radiant, true)}]`;
+    this.parryKeyEl.textContent = `[${formatKeyCode(binds.parry, true)}]`;
+    this.flaskKeyEl.textContent = `[${formatKeyCode(binds.heal, true)}]`;
+    this.inventoryKeyEl.textContent = `[${formatKeyCode(binds.inventory, true)}]`;
   }
 
   /** Wire the sidebar [I] button to the engine's inventory toggle. */

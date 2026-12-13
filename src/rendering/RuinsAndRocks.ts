@@ -14,6 +14,7 @@ import {
 } from '../world/ProceduralWorldGen';
 import {
   applyV2SurfacePatch,
+  untrackV2Material,
   untrackV2Materials,
   type ProceduralNormalKind,
 } from './ProceduralNormals';
@@ -96,11 +97,24 @@ function createMulberry32(seed: number): () => number {
 function configureAntialiasedNormalMap(mat: THREE.MeshStandardMaterial): void {
   const map = mat.normalMap;
   if (!map) return;
-  map.minFilter = THREE.LinearMipmapLinearFilter;
-  map.magFilter = THREE.LinearFilter;
-  map.generateMipmaps = true;
-  map.anisotropy = Math.max(map.anisotropy, 4);
-  map.needsUpdate = true;
+  let dirty = false;
+  if (map.minFilter !== THREE.LinearMipmapLinearFilter) {
+    map.minFilter = THREE.LinearMipmapLinearFilter;
+    dirty = true;
+  }
+  if (map.magFilter !== THREE.LinearFilter) {
+    map.magFilter = THREE.LinearFilter;
+    dirty = true;
+  }
+  if (!map.generateMipmaps) {
+    map.generateMipmaps = true;
+    dirty = true;
+  }
+  if (map.anisotropy < 4) {
+    map.anisotropy = 4;
+    dirty = true;
+  }
+  if (dirty) map.needsUpdate = true;
 }
 
 /**
@@ -3621,11 +3635,14 @@ export function buildLevel1ProceduralStructures(
   const stoneDarkMat = createPatchedMaterial(0x36404a, 'stone', 1.25, 0.90, 0.03, true, true);
   const stoneTrimMat = createPatchedMaterial(0x8895a3, 'stone', 1.05, 0.78, 0.05, true, true);
   const rubbleMat = createPatchedMaterial(0x46515c, 'rock', 1.25, 0.92, 0.03, true, true);
+  rubbleMat.userData.isRockMaterial = true;
   const timberMat = createPatchedMaterial(0x412f22, 'bark', 1.15, 0.92, 0.02, true, true);
 
   // 2 instanced natural-rock materials (InstancedMesh rock geometries carry no vertex color attr).
   const mossRockMat = createPatchedMaterial(0x2f3e38, 'rock', 1.30, 0.88, 0.04, false);
+  mossRockMat.userData.isRockMaterial = true;
   const wetBoulderMat = createPatchedMaterial(0x313e4b, 'rock', 1.22, 0.52, 0.14, false);
+  wetBoulderMat.userData.isRockMaterial = true;
 
   const materials = [
     stoneWallMat,
@@ -3755,6 +3772,7 @@ export function buildLevel1ProceduralStructures(
       ctx.geometries[i].dispose();
     }
     for (let i = 0; i < materials.length; i++) {
+      untrackV2Material(materials[i]);
       materials[i].dispose();
     }
     root.clear();

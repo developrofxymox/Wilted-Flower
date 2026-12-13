@@ -1053,6 +1053,14 @@ export class ArticulatedRig {
   private stridePhase = 0;
   private runBlend = 0;
   private smoothedLegsYaw = 0;
+  private pelvisYCur = 0;
+  private pelvisYawCur = 0;
+  private lHipCur = 0;
+  private rHipCur = 0;
+  private lKneeCur = 0.14;
+  private rKneeCur = 0.14;
+  private lFootCur = -0.05;
+  private rFootCur = -0.05;
   private torsoPitch = 0;
   private torsoYaw = 0;
   private torsoRoll = 0;
@@ -1138,8 +1146,9 @@ export class ArticulatedRig {
     const hitFlinch = clamp(params.hitFlinch ?? 0, -1, 1);
 
     const j = this.joints;
-    const dampFast = 1 - Math.exp(-18 * dt);
-    const dampMed = 1 - Math.exp(-12 * dt);
+    const dampActive = 1 - Math.exp(-22 * dt);
+    const dampMed = 1 - Math.exp(-11.5 * dt);
+    const dampSoft = 1 - Math.exp(-10.5 * dt);
 
     const moving =
       speedRatio > 0.05 &&
@@ -1164,7 +1173,7 @@ export class ArticulatedRig {
     const rb = this.runBlend;
 
     // ------------------------------------------------------------------
-    // 1. LOWER BODY (Pelvis + Legs + Knees + Feet)
+    // 1. LOWER BODY (Pelvis + Legs + Knees + Feet — smoothly damped)
     // ------------------------------------------------------------------
     const idleBreath = Math.sin(this.elapsed * 2.1);
     let pelvisYOffset = idleBreath * 0.014 * (1 - rb) + Math.abs(cosSwing) * 0.055 * rb;
@@ -1175,6 +1184,7 @@ export class ArticulatedRig {
     let rKneeX = Math.max(0, -Math.sin(this.stridePhase - 0.35)) * 1.02 * rb + 0.14 * (1 - rb);
     let lFootX = -lKneeX * 0.35;
     let rFootX = -rKneeX * 0.35;
+    let lowerDamp = dampMed;
 
     if (state === 'dash') {
       // Deep athletic forward lunge during dash.
@@ -1187,6 +1197,7 @@ export class ArticulatedRig {
       rKneeX = 0.88;
       lFootX = 0.15;
       rFootX = -0.3;
+      lowerDamp = dampActive;
     } else if (state === 'ronin_flow') {
       // Master-swordsman flowing lower-body stance: hips initiate rotation ahead of torso & blade.
       const dir = params.swingDir ?? 1;
@@ -1203,6 +1214,7 @@ export class ArticulatedRig {
         rHipX = lerp(chained ? 0.30 : 0.12, deepDraw ? 0.46 : 0.32, u);
         lKneeX = lerp(0.30, deepDraw ? 0.68 : 0.46, u);
         rKneeX = lerp(0.30, deepDraw ? 0.62 : 0.42, u);
+        lowerDamp = dampMed;
       } else if (progress < 0.70) {
         const rawU = (progress - 0.25) / 0.45;
         // Hips snap ahead of torso and sword arm for authentic kenjutsu torque.
@@ -1213,6 +1225,7 @@ export class ArticulatedRig {
         rHipX = lerp(deepDraw ? 0.46 : 0.32, 0.42, hipU);
         lKneeX = lerp(deepDraw ? 0.68 : 0.46, 0.52, hipU);
         rKneeX = lerp(deepDraw ? 0.62 : 0.42, 0.48, hipU);
+        lowerDamp = dampActive;
       } else {
         const u = easeInOutCubic((progress - 0.70) / 0.30);
         pelvisYaw = lerp(dir * (deepDraw ? 0.54 : 0.44), 0, u);
@@ -1221,6 +1234,42 @@ export class ArticulatedRig {
         rHipX = lerp(0.42, 0.10, u);
         lKneeX = lerp(0.52, 0.14, u);
         rKneeX = lerp(0.48, 0.14, u);
+        lowerDamp = dampSoft;
+      }
+      lFootX = -lKneeX * 0.35;
+      rFootX = -rKneeX * 0.35;
+    } else if (state === 'slash') {
+      // Universal melee slash footwork: hips coil with windup and drive smoothly ahead of the swing.
+      const dir = params.swingDir ?? 1;
+      const chained = params.isChainedSwing === true;
+      if (progress < 0.23) {
+        const u = easeInOutCubic(progress / 0.23);
+        pelvisYaw = lerp(chained ? -dir * 0.34 : 0, -dir * 0.38, u);
+        pelvisYOffset = lerp(chained ? -0.08 : 0, -0.09, u);
+        lHipX = lerp(chained ? -0.26 : -0.10, -0.28, u);
+        rHipX = lerp(chained ? 0.24 : 0.10, 0.26, u);
+        lKneeX = lerp(0.22, 0.38, u);
+        rKneeX = lerp(0.22, 0.36, u);
+        lowerDamp = dampMed;
+      } else if (progress < 0.54) {
+        const rawU = (progress - 0.23) / 0.31;
+        const hipU = easeInOutCubic(clamp((rawU + 0.18) / 1.18, 0, 1));
+        pelvisYaw = lerp(-dir * 0.38, dir * 0.36, hipU);
+        pelvisYOffset = lerp(-0.09, -0.11, hipU) - Math.sin(hipU * Math.PI) * 0.03;
+        lHipX = lerp(-0.28, -0.36, hipU);
+        rHipX = lerp(0.26, 0.34, hipU);
+        lKneeX = lerp(0.38, 0.44, hipU);
+        rKneeX = lerp(0.36, 0.40, hipU);
+        lowerDamp = dampActive;
+      } else {
+        const u = easeInOutCubic((progress - 0.54) / 0.46);
+        pelvisYaw = lerp(dir * 0.36, 0, u);
+        pelvisYOffset = lerp(-0.11, 0, u);
+        lHipX = lerp(-0.36, -0.08, u);
+        rHipX = lerp(0.34, 0.10, u);
+        lKneeX = lerp(0.44, 0.14, u);
+        rKneeX = lerp(0.40, 0.14, u);
+        lowerDamp = dampSoft;
       }
       lFootX = -lKneeX * 0.35;
       rFootX = -rKneeX * 0.35;
@@ -1234,91 +1283,116 @@ export class ArticulatedRig {
       rKneeX = 0.32;
       lFootX = -0.08;
       rFootX = -0.08;
+      lowerDamp = dampActive;
     } else if (state === 'slam') {
       // Overhead leap/heft during windup (0..0.38), crushing drop on impact (0.38..0.70).
       if (progress < 0.38) {
-        const u = smoothstep(0, 0.38, progress);
+        const u = easeInOutCubic(progress / 0.38);
         pelvisYOffset = lerp(0, 0.12, u);
         lHipX = -0.20 * u;
         rHipX = 0.24 * u;
         lKneeX = 0.26 * u;
         rKneeX = 0.28 * u;
+        lowerDamp = dampMed;
       } else if (progress < 0.70) {
-        const u = smoothstep(0.38, 0.70, progress);
+        const u = easeInOutCubic((progress - 0.38) / 0.32);
         pelvisYOffset = lerp(0.12, -0.19, u);
         lHipX = lerp(-0.20, -0.54, u);
         rHipX = lerp(0.24, 0.46, u);
         lKneeX = lerp(0.26, 0.74, u);
         rKneeX = lerp(0.28, 0.70, u);
+        lowerDamp = dampActive;
       } else {
-        const u = smoothstep(0.70, 1.0, progress);
+        const u = easeInOutCubic((progress - 0.70) / 0.30);
         pelvisYOffset = lerp(-0.19, 0, u);
         lHipX = lerp(-0.54, -0.08, u);
         rHipX = lerp(0.46, 0.10, u);
         lKneeX = lerp(0.74, 0.14, u);
         rKneeX = lerp(0.70, 0.14, u);
+        lowerDamp = dampSoft;
       }
+      lFootX = -lKneeX * 0.35;
+      rFootX = -rKneeX * 0.35;
     } else if (state === 'thrust') {
-      // Deep fencing/lancer lunge stance during active piercing thrust.
+      // Deep fencing/lancer lunge stance during active piercing thrust (alternates stance angle on chained thrusts).
+      const dir = params.swingDir ?? 1;
+      const chained = params.isChainedSwing === true;
       if (progress < 0.30) {
-        const u = smoothstep(0, 0.30, progress);
-        pelvisYOffset = -0.08 * u;
-        pelvisYaw = -0.44 * u;
-        lHipX = -0.24 * u;
-        rHipX = 0.32 * u;
-        lKneeX = 0.34 * u;
-        rKneeX = 0.42 * u;
+        const u = easeInOutCubic(progress / 0.30);
+        pelvisYOffset = lerp(chained ? -0.10 : 0, -0.09, u);
+        pelvisYaw = lerp(chained ? dir * 0.18 : 0, -dir * 0.42, u);
+        lHipX = lerp(chained ? -0.32 : -0.08, -0.26, u);
+        rHipX = lerp(chained ? 0.30 : 0.10, 0.32, u);
+        lKneeX = lerp(0.26, 0.36, u);
+        rKneeX = lerp(0.26, 0.42, u);
+        lowerDamp = dampMed;
       } else if (progress < 0.68) {
-        const u = smoothstep(0.30, 0.68, progress);
-        pelvisYOffset = lerp(-0.08, -0.17, u);
-        pelvisYaw = lerp(-0.44, 0.26, u);
-        lHipX = lerp(-0.24, -0.74, u);
-        rHipX = lerp(0.32, 0.66, u);
-        lKneeX = lerp(0.34, 0.80, u);
-        rKneeX = lerp(0.42, 0.58, u);
+        const rawU = (progress - 0.30) / 0.38;
+        const hipU = easeInOutCubic(clamp((rawU + 0.16) / 1.16, 0, 1));
+        pelvisYOffset = lerp(-0.09, -0.17, hipU);
+        pelvisYaw = lerp(-dir * 0.42, dir * 0.28, hipU);
+        lHipX = lerp(-0.26, -0.74, hipU);
+        rHipX = lerp(0.32, 0.66, hipU);
+        lKneeX = lerp(0.36, 0.80, hipU);
+        rKneeX = lerp(0.42, 0.58, hipU);
+        lowerDamp = dampActive;
       } else {
-        const u = smoothstep(0.68, 1.0, progress);
+        const u = easeInOutCubic((progress - 0.68) / 0.32);
         pelvisYOffset = lerp(-0.17, 0, u);
-        pelvisYaw = lerp(0.26, 0, u);
+        pelvisYaw = lerp(dir * 0.28, 0, u);
         lHipX = lerp(-0.74, -0.08, u);
         rHipX = lerp(0.66, 0.10, u);
         lKneeX = lerp(0.80, 0.14, u);
         rKneeX = lerp(0.58, 0.14, u);
+        lowerDamp = dampSoft;
       }
+      lFootX = -lKneeX * 0.35;
+      rFootX = -rKneeX * 0.35;
     } else if (state === 'spiral_cast') {
-      // Wide grounded channeling stance.
-      pelvisYOffset = -0.05 + Math.sin(progress * Math.PI * 4) * 0.02;
-      lHipX = -0.18;
-      rHipX = 0.18;
-      lKneeX = 0.26;
-      rKneeX = 0.26;
+      // Wide grounded channeling stance (smooth raise -> steady channel -> gentle lower).
+      const castBlend =
+        progress < 0.28
+          ? easeInOutCubic(progress / 0.28)
+          : progress > 0.78
+            ? 1 - easeInOutCubic((progress - 0.78) / 0.22)
+            : 1;
+      pelvisYOffset = (-0.05 + Math.sin(this.elapsed * 4.2) * 0.016) * castBlend;
+      lHipX = lerp(-0.08, -0.18, castBlend);
+      rHipX = lerp(0.10, 0.18, castBlend);
+      lKneeX = lerp(0.14, 0.26, castBlend);
+      rKneeX = lerp(0.14, 0.26, castBlend);
+      lFootX = -lKneeX * 0.35;
+      rFootX = -rKneeX * 0.35;
+      lowerDamp = dampSoft;
     } else if (state === 'phase_shift') {
       // Crouch gather (0..0.35) then explosive rising eruption (0.35..1.0).
       if (progress < 0.35) {
-        const u = smoothstep(0, 0.35, progress);
+        const u = easeInOutCubic(progress / 0.35);
         pelvisYOffset = -0.16 * u;
-        lKneeX = 0.52 * u;
-        rKneeX = 0.52 * u;
+        lKneeX = lerp(0.14, 0.52, u);
+        rKneeX = lerp(0.14, 0.52, u);
       } else {
-        const u = smoothstep(0.35, 1.0, progress);
+        const u = easeInOutCubic((progress - 0.35) / 0.65);
         pelvisYOffset = lerp(-0.16, 0.06, u);
         lKneeX = lerp(0.52, 0.10, u);
         rKneeX = lerp(0.52, 0.10, u);
       }
+      lowerDamp = dampMed;
     } else if (state === 'stagger') {
       // Recoil step back.
       const recoil = Math.sin(progress * Math.PI);
       pelvisYOffset = -0.07 * recoil;
       lHipX = 0.22 * recoil;
       rHipX = -0.18 * recoil;
-      lKneeX = 0.32 * recoil;
-      rKneeX = 0.28 * recoil;
+      lKneeX = 0.14 + 0.22 * recoil;
+      rKneeX = 0.14 + 0.18 * recoil;
+      lowerDamp = dampSoft;
     } else if (state === 'punish_recover') {
       // Deep Souls-style recovery slump during a post-attack punish window.
       const hold =
         progress < 0.80
-          ? smoothstep(0, 0.15, progress)
-          : 1 - smoothstep(0.80, 1.0, progress);
+          ? easeInOutCubic(clamp(progress / 0.18, 0, 1))
+          : 1 - easeInOutCubic((progress - 0.80) / 0.20);
       const heave = Math.sin(this.elapsed * 3.6) * 0.022 * hold;
       pelvisYOffset = -0.14 * hold + heave;
       lHipX = -0.18 * hold;
@@ -1327,16 +1401,26 @@ export class ArticulatedRig {
       rKneeX = 0.14 + 0.30 * hold;
       lFootX = -lKneeX * 0.35;
       rFootX = -rKneeX * 0.35;
+      lowerDamp = dampSoft;
     }
 
-    j.pelvis.position.y = this.pelvisBaseY + pelvisYOffset;
-    j.pelvis.rotation.y = pelvisYaw;
-    j.leftHip.rotation.x = lHipX;
-    j.rightHip.rotation.x = rHipX;
-    j.leftKnee.rotation.x = lKneeX;
-    j.rightKnee.rotation.x = rKneeX;
-    j.leftFoot.rotation.x = lFootX;
-    j.rightFoot.rotation.x = rFootX;
+    this.pelvisYCur += (pelvisYOffset - this.pelvisYCur) * lowerDamp;
+    this.pelvisYawCur += (pelvisYaw - this.pelvisYawCur) * lowerDamp;
+    this.lHipCur += (lHipX - this.lHipCur) * lowerDamp;
+    this.rHipCur += (rHipX - this.rHipCur) * lowerDamp;
+    this.lKneeCur += (lKneeX - this.lKneeCur) * lowerDamp;
+    this.rKneeCur += (rKneeX - this.rKneeCur) * lowerDamp;
+    this.lFootCur += (lFootX - this.lFootCur) * lowerDamp;
+    this.rFootCur += (rFootX - this.rFootCur) * lowerDamp;
+
+    j.pelvis.position.y = this.pelvisBaseY + this.pelvisYCur;
+    j.pelvis.rotation.y = this.pelvisYawCur;
+    j.leftHip.rotation.x = this.lHipCur;
+    j.rightHip.rotation.x = this.rHipCur;
+    j.leftKnee.rotation.x = this.lKneeCur;
+    j.rightKnee.rotation.x = this.rKneeCur;
+    j.leftFoot.rotation.x = this.lFootCur;
+    j.rightFoot.rotation.x = this.rFootCur;
 
     // ------------------------------------------------------------------
     // 2. UPPER BODY TARGETS (Torso, Head, Arms, Weapon Hand Socket)
@@ -1387,7 +1471,7 @@ export class ArticulatedRig {
       rhX = 0.38;
       rhY = -0.35;
       rhZ = 0.1;
-      poseDamp = dampFast;
+      poseDamp = dampActive;
       cloakExtraPitch =
         this.style.backAccessory === 'traveler_scarf' || this.style.backAccessory === 'split_haori'
           ? 0.82
@@ -1403,7 +1487,6 @@ export class ArticulatedRig {
       const step = params.comboStep ?? 0;
       const chained = params.isChainedSwing === true;
       const reverseDraw = step >= 2;
-      poseDamp = 1 - Math.exp(-32 * dt);
 
       // Coil & follow-through endpoints mirrored cleanly by swingDir (+1 forehand / -1 backhand).
       const coilTorsoYaw = -dir * (reverseDraw ? 1.12 : 0.96);
@@ -1418,6 +1501,7 @@ export class ArticulatedRig {
       const endRhZ = dir * (reverseDraw ? 0.46 : 0.38);
 
       if (progress < 0.25) {
+        poseDamp = dampMed;
         const u = easeInOutCubic(progress / 0.25);
         // When chained, previous strike's follow-through is ALREADY on the -dir side -> seamless deepen with zero neutral snap!
         const startTorsoYaw = chained ? -dir * 1.02 : 0;
@@ -1452,6 +1536,7 @@ export class ArticulatedRig {
         cloakExtraYaw = -dir * 0.42 * u;
         targetTailFlare = 0.55 + 0.25 * u;
       } else if (progress < 0.70) {
+        poseDamp = dampActive;
         const rawU = (progress - 0.25) / 0.45;
         // Torso leads arm swing by ~15% phase for genuine flowing sword-whip momentum!
         const torsoU = easeInOutCubic(clamp((rawU + 0.15) / 1.15, 0, 1));
@@ -1482,6 +1567,7 @@ export class ArticulatedRig {
         cloakExtraYaw = lerp(-dir * 0.42, dir * 0.66, torsoU);
         targetTailFlare = 0.72 + 0.48 * sweepPeak;
       } else {
+        poseDamp = dampSoft;
         const u = easeInOutCubic((progress - 0.70) / 0.30);
         tPitch = baseHunch + lerp(reverseDraw ? 0.36 : 0.26, 0.08, u);
         tYaw = -pelvisYaw * 0.40 + lerp(endTorsoYaw, 0, u);
@@ -1504,119 +1590,164 @@ export class ArticulatedRig {
         targetTailFlare = lerp(0.55, 0, u);
       }
     } else if (state === 'slash') {
-      // Distinct 3-phase articulated sword swing synced to Weapon & BossController timings:
-      //   0.00..0.23 Windup: exaggerated coil pulling the weapon arm high & back away from dark torso.
-      //   0.23..0.54 Active arc: level horizontal strike plane (rhX compensated so blade reaches true tip distance).
-      //   0.54..1.00 Recovery: smooth return to guard (cancellable at >= 0.77).
-      poseDamp = 1 - Math.exp(-38 * dt);
+      // Universal fluid 3-phase articulated sword swing for all melee enemies, bosses & player:
+      // - Smooth easeInOutCubic S-curve arcs with ~15% torso-lead rotation during active sweep.
+      // - Alternates swingDir (+1 forehand / -1 backhand) and chains straight from previous follow-through!
+      //   0.00..0.23 Windup (silky damped coil)
+      //   0.23..0.54 Active arc (crisp rate ~22 sweep)
+      //   0.54..1.00 Follow-through recovery (silky rate ~10.5 settle)
+      const dir = params.swingDir ?? 1;
+      const chained = params.isChainedSwing === true;
+      const coilTorsoYaw = -dir * 0.88;
+      const endTorsoYaw = dir * 0.96;
+      const coilRsY = -dir * 0.94;
+      const endRsY = dir * 1.12;
+      const coilRsZ = dir > 0 ? -0.96 : 0.34;
+      const endRsZ = dir > 0 ? 0.26 : -0.90;
+      const coilRhY = -dir * 0.58;
+      const endRhY = dir * 0.62;
+      const coilRhZ = -dir * 0.46;
+      const endRhZ = dir * 0.36;
+
       if (progress < 0.23) {
-        const u = smoothstep(0, 0.23, progress);
-        tPitch = baseHunch + lerp(0.10, 0.18, u);
-        tYaw = -pelvisYaw + lerp(0, -0.88, u);
-        tRoll = lerp(0, -0.14, u);
-        hYaw = lerp(0, 0.52, u);
+        poseDamp = dampMed;
+        const u = easeInOutCubic(progress / 0.23);
+        const startTorsoYaw = chained ? -dir * 0.92 : 0;
+        const startTorsoPitch = baseHunch + (chained ? 0.26 : 0.10);
+        const startRsX = chained ? -1.00 : -0.22;
+        const startRsY = chained ? -dir * 1.04 : -0.14;
+        const startRsZ = chained ? coilRsZ * 0.85 : -0.18;
+        const startReX = chained ? -0.20 : -0.36;
+        const startRhX = chained ? 0.78 : 0.16;
+        const startRhY = chained ? -dir * 0.56 : -0.22;
+        const startRhZ = chained ? -dir * 0.34 : 0.18;
 
-        // Pull weapon arm noticeably higher & further back so colorful blade separates from dark body.
-        rsX = lerp(-0.22, -1.42, u);
-        rsY = lerp(-0.14, -0.92, u);
-        rsZ = lerp(-0.18, -0.98, u);
-        reX = lerp(-0.36, -0.64, u);
-        rhX = lerp(0.16, -0.34, u);
-        rhY = lerp(-0.22, -0.58, u);
-        rhZ = lerp(0.18, -0.52, u);
+        tPitch = lerp(startTorsoPitch, baseHunch + 0.18, u);
+        tYaw = -pelvisYaw * 0.45 + lerp(startTorsoYaw, coilTorsoYaw, u);
+        tRoll = lerp(chained ? -dir * 0.12 : 0, -dir * 0.14, u);
+        hYaw = lerp(chained ? dir * 0.46 : 0, dir * 0.52, u);
 
-        lsX = lerp(0.08, -0.58, u);
+        rsX = lerp(startRsX, dir > 0 ? -1.42 : -1.22, u);
+        rsY = lerp(startRsY, coilRsY, u);
+        rsZ = lerp(startRsZ, coilRsZ, u);
+        reX = lerp(startReX, -0.64, u);
+        rhX = lerp(startRhX, -0.24, u);
+        rhY = lerp(startRhY, coilRhY, u);
+        rhZ = lerp(startRhZ, coilRhZ, u);
+
+        lsX = lerp(chained ? 0.46 : 0.08, dir > 0 ? -0.58 : 0.48, u);
+        lsY = lerp(0, -dir * 0.30, u);
         lsZ = lerp(0.14, 0.42, u);
         leX = lerp(-0.24, -0.74, u);
-        cloakExtraYaw = -0.38 * u;
+        cloakExtraYaw = -dir * 0.38 * u;
         targetTailFlare = 0.45 * u;
       } else if (progress < 0.54) {
-        const u = smoothstep(0.23, 0.54, progress);
-        tPitch = baseHunch + lerp(0.18, 0.30, u);
-        tYaw = -pelvisYaw + lerp(-0.88, 0.96, u);
-        tRoll = lerp(-0.14, 0.14, u);
-        hYaw = lerp(0.52, -0.52, u);
+        poseDamp = dampActive;
+        const rawU = (progress - 0.23) / 0.31;
+        // Subtle torso-lead rotation (~15% ahead of swinging arm and wrist).
+        const torsoU = easeInOutCubic(clamp((rawU + 0.15) / 1.15, 0, 1));
+        const armU = easeInOutCubic(clamp((rawU - 0.03) / 0.97, 0, 1));
+        const wristU = easeInOutCubic(clamp((rawU - 0.07) / 0.93, 0, 1));
+        const sweepPeak = Math.sin(armU * Math.PI);
 
-        // Sweep cleanly in the horizontal XZ plane: rhX pitches forward to compensate rsX+reX,
-        // keeping the entire blade extended horizontally along the true melee strike plane.
-        rsX = lerp(-1.42, -0.98, u);
-        rsY = lerp(-0.92, 1.12, u);
-        rsZ = lerp(-0.98, 0.22, u);
-        reX = lerp(-0.64, -0.14, u);
-        rhX = lerp(0.32, 0.88, smoothstep(0.0, 0.55, u));
-        rhY = lerp(-0.58, 0.62, u);
-        rhZ = lerp(-0.32, 0.34, u);
+        tPitch = baseHunch + lerp(0.18, 0.30, torsoU);
+        tYaw = -pelvisYaw * 0.45 + lerp(coilTorsoYaw, endTorsoYaw, torsoU);
+        tRoll = lerp(-dir * 0.14, dir * 0.14, torsoU);
+        hYaw = lerp(dir * 0.52, -dir * 0.50, torsoU);
 
-        lsX = lerp(-0.58, 0.64, u);
-        lsZ = lerp(0.42, 0.34, u);
-        leX = lerp(-0.74, -0.28, u);
-        cloakExtraPitch = 0.36 * Math.sin(u * Math.PI);
-        cloakExtraYaw = lerp(-0.38, 0.58, u);
-        targetTailFlare = 0.85 * Math.sin(u * Math.PI);
+        // Sweep cleanly in the horizontal XZ plane with wrist extension at zenith.
+        rsX = lerp(dir > 0 ? -1.42 : -1.22, -0.98, armU) - sweepPeak * 0.12;
+        rsY = lerp(coilRsY, endRsY, armU);
+        rsZ = lerp(coilRsZ, endRsZ, armU);
+        reX = lerp(-0.64, -0.14, armU);
+        rhX = lerp(0.32, 0.88, smoothstep(0.0, 0.55, wristU));
+        rhY = lerp(coilRhY, endRhY, wristU);
+        rhZ = lerp(coilRhZ, endRhZ, wristU);
+
+        lsX = lerp(dir > 0 ? -0.58 : 0.48, dir > 0 ? 0.64 : -0.54, torsoU);
+        lsY = lerp(-dir * 0.30, dir * 0.32, torsoU);
+        lsZ = lerp(0.42, 0.34, torsoU);
+        leX = lerp(-0.74, -0.28, torsoU);
+        cloakExtraPitch = 0.36 * sweepPeak;
+        cloakExtraYaw = lerp(-dir * 0.38, dir * 0.58, torsoU);
+        targetTailFlare = 0.85 * sweepPeak;
       } else {
-        const u = smoothstep(0.54, 1.0, progress);
+        poseDamp = dampSoft;
+        const u = easeInOutCubic((progress - 0.54) / 0.46);
         tPitch = baseHunch + lerp(0.30, 0.10, u);
-        tYaw = -pelvisYaw + lerp(0.96, 0.0, u);
-        tRoll = lerp(0.14, 0.0, u);
-        hYaw = lerp(-0.52, 0.0, u);
+        tYaw = -pelvisYaw * 0.45 + lerp(endTorsoYaw, 0.0, u);
+        tRoll = lerp(dir * 0.14, 0.0, u);
+        hYaw = lerp(-dir * 0.50, 0.0, u);
 
         rsX = lerp(-0.98, -0.20, u);
-        rsY = lerp(1.12, -0.14, u);
-        rsZ = lerp(0.22, -0.18, u);
+        rsY = lerp(endRsY, -0.14, u);
+        rsZ = lerp(endRsZ, -0.18, u);
         reX = lerp(-0.14, -0.36, u);
         rhX = lerp(0.88, 0.16, u);
-        rhY = lerp(0.62, -0.22, u);
-        rhZ = lerp(0.34, 0.18, u);
+        rhY = lerp(endRhY, -0.22, u);
+        rhZ = lerp(endRhZ, 0.18, u);
 
-        lsX = lerp(0.64, 0.08, u);
+        lsX = lerp(dir > 0 ? 0.64 : -0.54, 0.08, u);
+        lsY = lerp(dir * 0.32, 0, u);
         lsZ = lerp(0.34, 0.14, u);
         leX = lerp(-0.28, -0.24, u);
-        cloakExtraYaw = lerp(0.52, 0.0, u);
+        cloakExtraYaw = lerp(dir * 0.52, 0.0, u);
       }
     } else if (state === 'thrust') {
-      // Crisp piercing spear/blade thrust: wide coiled draw-back (0..0.30), level lunge (0.30..0.68), recover.
-      poseDamp = 1 - Math.exp(-34 * dt);
+      // Fluid piercing spear/blade thrust with S-curve easing, torso-lead torque, and alternating multi-hit cadence.
+      const dir = params.swingDir ?? 1;
+      const chained = params.isChainedSwing === true;
+      const crossBias = dir > 0 ? 0 : 0.24;
       if (progress < 0.30) {
-        const u = smoothstep(0, 0.30, progress);
-        tPitch = baseHunch + lerp(0.08, 0.24, u);
-        tYaw = -pelvisYaw + lerp(0, -0.74, u);
-        hYaw = lerp(0, 0.50, u);
-        // Pull spear/blade clearly further back & higher out from the torso during windup.
-        rsX = lerp(-0.20, 0.78, u);
-        rsY = lerp(-0.14, -0.48, u);
-        rsZ = lerp(-0.18, -0.46, u);
-        reX = lerp(-0.36, -1.36, u);
-        rhX = lerp(0.16, 0.42, u);
-        rhY = lerp(-0.22, 0.08, u);
-        rhZ = lerp(0.18, 0.06, u);
-        lsX = lerp(0.08, -1.04, u);
-        lsZ = lerp(0.14, 0.22, u);
+        poseDamp = dampMed;
+        const u = easeInOutCubic(progress / 0.30);
+        tPitch = baseHunch + lerp(chained ? 0.34 : 0.08, 0.24, u);
+        tYaw = -pelvisYaw * 0.45 + lerp(chained ? dir * 0.36 : 0, -dir * 0.74, u);
+        tRoll = lerp(chained ? dir * 0.08 : 0, -dir * 0.10, u);
+        hYaw = lerp(chained ? -dir * 0.24 : 0, dir * 0.48, u);
+        // Pull spear/blade clearly back & out from the torso during coiled anticipation.
+        rsX = lerp(chained ? -0.92 : -0.20, 0.78, u);
+        rsY = lerp(chained ? 0.10 : -0.14, -0.48 + crossBias, u);
+        rsZ = lerp(chained ? -0.08 : -0.18, -0.46 + crossBias * 0.5, u);
+        reX = lerp(chained ? -0.16 : -0.36, -1.36, u);
+        rhX = lerp(chained ? 0.72 : 0.16, 0.42, u);
+        rhY = lerp(0, 0.08 * dir, u);
+        rhZ = lerp(0.10, 0.06 * dir, u);
+        lsX = lerp(chained ? 0.48 : 0.08, -1.04, u);
+        lsZ = lerp(0.14, 0.24, u);
         leX = lerp(-0.24, -0.22, u);
-        cloakExtraYaw = -0.32 * u;
+        cloakExtraYaw = -dir * 0.32 * u;
       } else if (progress < 0.68) {
-        const u = smoothstep(0.30, 0.68, progress);
-        tPitch = baseHunch + lerp(0.24, 0.42, u);
-        tYaw = -pelvisYaw + lerp(-0.74, 0.50, u);
-        hYaw = lerp(0.50, -0.34, u);
-        rsX = lerp(0.78, -1.16, u);
-        rsY = lerp(-0.48, 0.16, u);
-        rsZ = lerp(-0.46, -0.06, u);
-        reX = lerp(-1.36, -0.06, u);
-        rhX = lerp(0.42, 0.82, u);
-        rhY = lerp(0.08, 0.0, u);
-        rhZ = lerp(0.06, 0.0, u);
-        lsX = lerp(-1.04, 0.66, u);
-        lsZ = lerp(0.22, 0.36, u);
-        leX = lerp(-0.22, -0.35, u);
-        cloakExtraPitch = 0.58 * Math.sin(u * Math.PI);
-        cloakExtraYaw = lerp(-0.32, 0.38, u);
-        targetTailFlare = 0.75 * Math.sin(u * Math.PI);
+        poseDamp = dampActive;
+        const rawU = (progress - 0.30) / 0.38;
+        const torsoU = easeInOutCubic(clamp((rawU + 0.15) / 1.15, 0, 1));
+        const armU = easeInOutCubic(clamp((rawU - 0.03) / 0.97, 0, 1));
+        tPitch = baseHunch + lerp(0.24, 0.42, torsoU);
+        tYaw = -pelvisYaw * 0.45 + lerp(-dir * 0.74, dir * 0.50, torsoU);
+        tRoll = lerp(-dir * 0.10, dir * 0.10, torsoU);
+        hYaw = lerp(dir * 0.48, -dir * 0.34, torsoU);
+        rsX = lerp(0.78, -1.16, armU);
+        rsY = lerp(-0.48 + crossBias, 0.16 - crossBias * 0.5, armU);
+        rsZ = lerp(-0.46 + crossBias * 0.5, -0.06, armU);
+        reX = lerp(-1.36, -0.06, armU);
+        rhX = lerp(0.42, 0.82, armU);
+        rhY = lerp(0.08 * dir, 0.0, armU);
+        rhZ = lerp(0.06 * dir, 0.0, armU);
+        lsX = lerp(-1.04, 0.66, torsoU);
+        lsZ = lerp(0.24, 0.36, torsoU);
+        leX = lerp(-0.22, -0.35, torsoU);
+        cloakExtraPitch = 0.58 * Math.sin(armU * Math.PI);
+        cloakExtraYaw = lerp(-dir * 0.32, dir * 0.38, torsoU);
+        targetTailFlare = 0.75 * Math.sin(armU * Math.PI);
       } else {
-        const u = smoothstep(0.68, 1.0, progress);
+        poseDamp = dampSoft;
+        const u = easeInOutCubic((progress - 0.68) / 0.32);
         tPitch = baseHunch + lerp(0.42, 0.08, u);
-        tYaw = -pelvisYaw + lerp(0.50, 0.0, u);
+        tYaw = -pelvisYaw * 0.45 + lerp(dir * 0.50, 0.0, u);
+        tRoll = lerp(dir * 0.10, 0.0, u);
+        hYaw = lerp(-dir * 0.34, 0.0, u);
         rsX = lerp(-1.16, -0.20, u);
-        rsY = lerp(0.16, -0.14, u);
+        rsY = lerp(0.16 - crossBias * 0.5, -0.14, u);
         rsZ = lerp(-0.06, -0.18, u);
         reX = lerp(-0.06, -0.36, u);
         rhX = lerp(0.82, 0.16, u);
@@ -1627,10 +1758,10 @@ export class ArticulatedRig {
         leX = lerp(-0.35, -0.24, u);
       }
     } else if (state === 'slam') {
-      // Heavy overhead weapon slam: exaggerated high hoist (0..0.38), crushing drop (0.38..0.70), recover.
-      poseDamp = 1 - Math.exp(-30 * dt);
+      // Heavy overhead weapon slam with smooth S-curve hoist (0..0.38), torso-lead crush (0.38..0.70), and soft recovery.
       if (progress < 0.38) {
-        const u = smoothstep(0, 0.38, progress);
+        poseDamp = dampSoft;
+        const u = easeInOutCubic(progress / 0.38);
         tPitch = baseHunch + lerp(0.06, -0.30, u);
         hPitch = lerp(0, 0.22, u);
         rsX = lerp(-0.20, -2.76, u);
@@ -1643,22 +1774,29 @@ export class ArticulatedRig {
         leX = lerp(-0.24, -0.48, u);
         cloakExtraPitch = -0.14 * u;
       } else if (progress < 0.70) {
-        const u = smoothstep(0.38, 0.70, progress);
-        tPitch = baseHunch + lerp(-0.30, 0.60, u);
-        hPitch = lerp(0.22, -0.26, u);
-        rsX = lerp(-2.76, -0.38, u);
-        rsY = lerp(0.10, 0.10, u);
-        rsZ = lerp(-0.28, -0.06, u);
-        reX = lerp(-0.42, -0.14, u);
-        rhX = lerp(-0.30, 0.62, u);
-        lsX = lerp(-2.38, -0.42, u);
-        lsZ = lerp(0.30, 0.18, u);
-        leX = lerp(-0.48, -0.22, u);
-        cloakExtraPitch = 0.68 * Math.sin(u * Math.PI);
+        poseDamp = dampActive;
+        const rawU = (progress - 0.38) / 0.32;
+        const torsoU = easeInOutCubic(clamp((rawU + 0.15) / 1.15, 0, 1));
+        const armU = easeInOutCubic(clamp((rawU - 0.03) / 0.97, 0, 1));
+        tPitch = baseHunch + lerp(-0.30, 0.60, torsoU);
+        hPitch = lerp(0.22, -0.26, torsoU);
+        rsX = lerp(-2.76, -0.38, armU);
+        rsY = lerp(0.10, 0.10, armU);
+        rsZ = lerp(-0.28, -0.06, armU);
+        reX = lerp(-0.42, -0.14, armU);
+        rhX = lerp(-0.30, 0.62, armU);
+        lsX = lerp(-2.38, -0.42, armU);
+        lsZ = lerp(0.30, 0.18, armU);
+        leX = lerp(-0.48, -0.22, armU);
+        cloakExtraPitch = 0.68 * Math.sin(armU * Math.PI);
       } else {
-        const u = smoothstep(0.70, 1.0, progress);
+        poseDamp = dampSoft;
+        const u = easeInOutCubic((progress - 0.70) / 0.30);
         tPitch = baseHunch + lerp(0.60, 0.08, u);
+        hPitch = lerp(-0.26, 0, u);
         rsX = lerp(-0.38, -0.20, u);
+        rsY = lerp(0.10, -0.14, u);
+        rsZ = lerp(-0.06, -0.18, u);
         reX = lerp(-0.14, -0.36, u);
         rhX = lerp(0.62, 0.16, u);
         lsX = lerp(-0.42, 0.08, u);
@@ -1666,31 +1804,38 @@ export class ArticulatedRig {
         leX = lerp(-0.22, -0.24, u);
       }
     } else if (state === 'spiral_cast') {
-      // Wide-armed bullet-hell channeling stance with rhythmic torso sweep.
-      poseDamp = 1 - Math.exp(-22 * dt);
-      const sway = Math.sin(progress * Math.PI * 4);
-      tPitch = baseHunch - 0.08;
-      tYaw = -pelvisYaw + sway * 0.44;
-      tRoll = -sway * 0.10;
-      hPitch = -0.10;
-      rsX = -1.32;
-      rsY = 0.25 + sway * 0.25;
-      rsZ = -0.82;
-      reX = -0.28;
-      rhX = -0.12;
-      rhZ = -0.24;
-      lsX = -1.32;
-      lsY = -0.25 + sway * 0.25;
-      lsZ = 0.82;
-      leX = -0.28;
-      cloakExtraPitch = 0.48;
-      cloakExtraYaw = -sway * 0.42;
-      targetTailFlare = 0.65;
+      // Graceful spell/staff cast: smooth raise into aloft hold (0..0.32), rhythmic channel (0.32..0.78), soft lower (0.78..1.0).
+      poseDamp = dampSoft;
+      const raiseBlend =
+        progress < 0.32
+          ? easeInOutCubic(progress / 0.32)
+          : progress > 0.78
+            ? 1 - easeInOutCubic((progress - 0.78) / 0.22)
+            : 1;
+      const sway = Math.sin(this.elapsed * 5.2) * raiseBlend;
+      const isStaffCaster = this.style.weaponStyle === 'amber_staff';
+      tPitch = baseHunch + lerp(0.04, isStaffCaster ? -0.12 : -0.08, raiseBlend);
+      tYaw = -pelvisYaw * 0.4 + sway * (isStaffCaster ? 0.22 : 0.40);
+      tRoll = -sway * 0.08;
+      hPitch = lerp(0, -0.12, raiseBlend);
+      rsX = lerp(-0.18, isStaffCaster ? -1.86 : -1.32, raiseBlend);
+      rsY = lerp(-0.14, (isStaffCaster ? 0.10 : 0.25) + sway * 0.20, raiseBlend);
+      rsZ = lerp(-0.18, isStaffCaster ? -0.36 : -0.82, raiseBlend);
+      reX = lerp(-0.36, isStaffCaster ? -0.18 : -0.28, raiseBlend);
+      rhX = lerp(0.16, isStaffCaster ? 0.32 : -0.12, raiseBlend);
+      rhZ = lerp(0.18, -0.20, raiseBlend);
+      lsX = lerp(0.08, isStaffCaster ? -1.04 : -1.32, raiseBlend);
+      lsY = lerp(0, -0.22 + sway * 0.20, raiseBlend);
+      lsZ = lerp(0.14, isStaffCaster ? 0.44 : 0.82, raiseBlend);
+      leX = lerp(-0.24, -0.34, raiseBlend);
+      cloakExtraPitch = 0.44 * raiseBlend;
+      cloakExtraYaw = -sway * 0.36;
+      targetTailFlare = 0.62 * raiseBlend;
     } else if (state === 'phase_shift') {
       // Dramatic 0.85s phase transition: gather inward (0..0.35), erupt arms wide (0.35..1.0).
-      poseDamp = 1 - Math.exp(-26 * dt);
+      poseDamp = dampMed;
       if (progress < 0.35) {
-        const u = smoothstep(0, 0.35, progress);
+        const u = easeInOutCubic(progress / 0.35);
         tPitch = baseHunch + lerp(0.08, 0.34, u);
         hPitch = 0.24 * u;
         rsX = lerp(-0.20, -1.05, u);
@@ -1702,7 +1847,8 @@ export class ArticulatedRig {
         lsZ = lerp(0.14, -0.22, u);
         leX = lerp(-0.24, -1.15, u);
       } else {
-        const u = smoothstep(0.35, 1.0, progress);
+        poseDamp = dampActive;
+        const u = easeInOutCubic((progress - 0.35) / 0.65);
         tPitch = baseHunch + lerp(0.34, -0.28, u);
         hPitch = lerp(0.24, -0.32, u);
         rsX = lerp(-1.05, -1.65, u);
@@ -1718,7 +1864,7 @@ export class ArticulatedRig {
       }
     } else if (state === 'parry') {
       // Shoulders squared, weapon snapped diagonally across chest guard.
-      poseDamp = 1 - Math.exp(-28 * dt);
+      poseDamp = dampActive;
       const brace = Math.sin(clamp(progress, 0, 1) * Math.PI);
       tPitch = 0.12 + brace * 0.06;
       tYaw = -pelvisYaw + 0.18;
@@ -1740,8 +1886,8 @@ export class ArticulatedRig {
       leX = -0.96;
       cloakExtraPitch = 0.14 * brace;
     } else if (state === 'stagger') {
-      // Recoil lean backward with arms splayed wide.
-      poseDamp = 1 - Math.exp(-24 * dt);
+      // Recoil lean backward with arms splayed wide (silky damping prevents harsh entry/exit snaps).
+      poseDamp = dampMed;
       const recoil = Math.sin(clamp(progress, 0, 1) * Math.PI);
       tPitch = -0.34 * recoil;
       tYaw = -pelvisYaw;
@@ -1759,11 +1905,11 @@ export class ArticulatedRig {
     } else if (state === 'punish_recover') {
       // Unmistakable Souls-style punish opening: visibly pitched forward torso,
       // heavy breathing heave, and weapon tip dropped clearly low toward the ground.
-      poseDamp = 1 - Math.exp(-12 * dt);
+      poseDamp = dampSoft;
       const hold =
         progress < 0.80
-          ? smoothstep(0, 0.14, progress)
-          : 1 - smoothstep(0.80, 1.0, progress);
+          ? easeInOutCubic(clamp(progress / 0.16, 0, 1))
+          : 1 - easeInOutCubic((progress - 0.80) / 0.20);
       const heave = Math.sin(this.elapsed * 3.6) * 0.036 * hold;
       tPitch = baseHunch + 0.44 * hold + heave;
       tYaw = -pelvisYaw * 0.4;

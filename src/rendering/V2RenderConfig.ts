@@ -3,8 +3,13 @@ import { getLevelDefinition } from '../world/LevelDefinitions';
 export type FogMode = 'micro-ascii' | 'fine-ascii' | 'smooth';
 export type GridLockMode = 'entity-world' | 'screen';
 export type WaterMode = 'true-ascii' | 'hybrid';
+export type AsciiStyleMode = 'classic_fine' | 'edge_ink' | 'material_ramps' | 'bold_terminal';
 
 export interface V2RenderConfig {
+  asciiStyleMode: AsciiStyleMode;
+  asciiEdgeStrength: number;
+  asciiToneSteps: number;
+  asciiCellScale: number;
   worldCellSize: number;
   charDensity: number;
   groundDensity: number;
@@ -47,6 +52,10 @@ export interface V2RenderConfig {
 
 /** Locked Engine V2.2 "Moonlit Ruins" default rendering configuration. */
 export const V2_RENDER_DEFAULTS: Readonly<V2RenderConfig> = {
+  asciiStyleMode: 'classic_fine',
+  asciiEdgeStrength: 0.55,
+  asciiToneSteps: 0,
+  asciiCellScale: 1.0,
   worldCellSize: 4,
   charDensity: 2,
   groundDensity: 1.5,

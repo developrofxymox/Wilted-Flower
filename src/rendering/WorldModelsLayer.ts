@@ -95,6 +95,8 @@ export class WorldModelsLayer implements IRenderLayer {
   private boonClaimedVisual = false;
   private highlightId: string | null = null;
   private structureTintHex: string | null = null;
+  private rockTintHex: string | null = null;
+  private dungeonTorchHex: string | null = null;
 
   private readonly lightScene: THREE.Scene | null;
   private readonly pool: THREE.PointLight[] = [];
@@ -231,7 +233,8 @@ export class WorldModelsLayer implements IRenderLayer {
       );
     }
 
-    if (this.structureTintHex) this.applyStructureTint();
+    if (this.structureTintHex || this.rockTintHex) this.applyStructureTint();
+    if (this.dungeonTorchHex) this.applyDungeonTorchColor();
   }
 
   /** Toggle off-map dungeon emissive cues & pooled golden torch lights (enabled only while inDungeon). */
@@ -359,6 +362,18 @@ export class WorldModelsLayer implements IRenderLayer {
   public setStructureTint(hex: string): void {
     this.structureTintHex = hex;
     this.applyStructureTint();
+  }
+
+  /** Palette Rock / Cliff channel: tint sculpted rock outcrops, boulders & rubble live. */
+  public setRockTint(hex: string): void {
+    this.rockTintHex = hex;
+    this.applyStructureTint();
+  }
+
+  /** Palette Dungeon Torch channel: tint pooled dungeon & archway torch lights + flame cores live. */
+  public setDungeonTorchColor(hex: string): void {
+    this.dungeonTorchHex = hex;
+    this.applyDungeonTorchColor();
   }
 
   public update(ctx: FrameContext): void {
@@ -635,9 +650,10 @@ export class WorldModelsLayer implements IRenderLayer {
   }
 
   private applyStructureTint(): void {
-    if (!this.structureTintHex) return;
-    const tint = new THREE.Color(this.structureTintHex);
-    const applyOnRoot = (root: THREE.Object3D): void => {
+    if (!this.structureTintHex && !this.rockTintHex) return;
+    const structureTint = this.structureTintHex ? new THREE.Color(this.structureTintHex) : new THREE.Color(0xffffff);
+    const rockTint = this.rockTintHex ? new THREE.Color(this.rockTintHex) : structureTint;
+    const applyOnRoot = (root: THREE.Object3D, isBoulderEntry = false): void => {
       root.traverse((node) => {
         if (!(node instanceof THREE.Mesh)) return;
         const mat = node.material;
@@ -645,14 +661,41 @@ export class WorldModelsLayer implements IRenderLayer {
         if (isStructuralEmissive(mat, node)) return;
         const base = mat.userData.baseColor as THREE.Color | undefined;
         if (!base) return;
-        mat.color.copy(base).multiply(tint);
+        const isRock = isBoulderEntry || mat.userData.isRockMaterial === true;
+        mat.color.copy(base).multiply(isRock ? rockTint : structureTint);
       });
     };
     for (const entry of this.entries) {
-      applyOnRoot(entry.model);
+      applyOnRoot(entry.model, entry.placement.kind === 'boulder');
     }
     if (this.proceduralBuild) {
-      applyOnRoot(this.proceduralBuild.root);
+      applyOnRoot(this.proceduralBuild.root, false);
+    }
+  }
+
+  private applyDungeonTorchColor(): void {
+    if (!this.dungeonTorchHex) return;
+    const col = new THREE.Color(this.dungeonTorchHex);
+    for (let i = 0; i < this.dungeonTorchPool.length; i++) {
+      this.dungeonTorchPool[i].color.copy(col);
+    }
+    for (let i = 0; i < this.outdoorTorchSources.length; i++) {
+      this.outdoorTorchSources[i].color.copy(col);
+    }
+    const tintFlame = (mesh: THREE.Mesh): void => {
+      const mat = mesh.material;
+      if (mat instanceof THREE.MeshStandardMaterial) {
+        mat.color.copy(col);
+        mat.emissive.copy(col);
+      } else if (mat instanceof THREE.MeshBasicMaterial) {
+        mat.color.copy(col);
+      }
+    };
+    for (let i = 0; i < this.dungeonFlameMeshes.length; i++) {
+      tintFlame(this.dungeonFlameMeshes[i]);
+    }
+    for (let i = 0; i < this.outdoorFlameMeshes.length; i++) {
+      tintFlame(this.outdoorFlameMeshes[i]);
     }
   }
 
@@ -1001,17 +1044,32 @@ function configureAntialiasedNormalMap(
 ): void {
   const map = mat.normalMap;
   if (!map) return;
-  map.minFilter = THREE.LinearMipmapLinearFilter;
-  map.magFilter = THREE.LinearFilter;
-  map.generateMipmaps = true;
-  map.anisotropy = Math.max(map.anisotropy, 4);
-  map.needsUpdate = true;
+  let dirty = false;
+  if (map.minFilter !== THREE.LinearMipmapLinearFilter) {
+    map.minFilter = THREE.LinearMipmapLinearFilter;
+    dirty = true;
+  }
+  if (map.magFilter !== THREE.LinearFilter) {
+    map.magFilter = THREE.LinearFilter;
+    dirty = true;
+  }
+  if (!map.generateMipmaps) {
+    map.generateMipmaps = true;
+    dirty = true;
+  }
+  if (map.anisotropy < 4) {
+    map.anisotropy = 4;
+    dirty = true;
+  }
+  if (dirty) map.needsUpdate = true;
 }
 
 function applyWorldAssetTonalCompression(
   mat: THREE.MeshStandardMaterial | THREE.MeshPhongMaterial,
   lumaCap = 0.72,
 ): void {
+  if (mat.userData.v2TonalPatched) return;
+  mat.userData.v2TonalPatched = true;
   const prevCompile = mat.onBeforeCompile;
   const prevKey = mat.customProgramCacheKey;
   const capLiteral = lumaCap.toFixed(2);

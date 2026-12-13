@@ -5,6 +5,9 @@ const STAGGER_VISUAL_DURATION = 0.28;
 
 // Dash tuning (2-charge chainable Double Dash, zero cooldown between Dash 1 & Dash 2).
 const DASH_DURATION = 0.16;
+/** Forgiving post-dash i-frame grace (+0.15s past the 0.16s impulse = 0.31s total dodge i-frames). */
+const DASH_IFRAME_GRACE = 0.15;
+const DASH_IFRAME_DURATION = DASH_DURATION + DASH_IFRAME_GRACE;
 const MAX_DASH_CHARGES = 2;
 const DASH_RECHARGE_TIME = 0.78;
 const DASH_STAMINA_COST = 20;
@@ -66,6 +69,7 @@ export class PlayerStats {
   private invulnTimer = 0;
   private staggerTimer = 0;
   private dashTimer = 0;
+  private dashIFrameTimer = 0;
   private dashActive = false;
   /** Remaining seconds of Blight Pool slow (30% move speed penalty + pauses dash recharge). */
   public blightSlowTimer = 0;
@@ -140,6 +144,18 @@ export class PlayerStats {
     return this.dashActive;
   }
 
+  /** True during the dash impulse AND the +0.15s post-dash i-frame grace window (0.31s total). */
+  get isDodgeInvulnerable(): boolean {
+    return this.dashActive || this.dashIFrameTimer > 0;
+  }
+
+  /** Normalized 0..1 remaining dodge i-frame shimmer intensity (1 on dash start -> 0 at grace end). */
+  get dodgeIFrameRatio(): number {
+    return this.dashIFrameTimer > 0
+      ? Math.min(1, this.dashIFrameTimer / DASH_IFRAME_DURATION)
+      : 0;
+  }
+
   /** Normalized 0..1 progress through the active dash (0 when not dashing). */
   get dashProgress(): number {
     return this.dashActive ? Math.min(1, Math.max(0, 1 - this.dashTimer / DASH_DURATION)) : 0;
@@ -201,9 +217,9 @@ export class PlayerStats {
     return true;
   }
 
-  /** True while a hit's mercy window or a dash i-frame window is active. */
+  /** True while a hit's mercy window or a dash i-frame window (+0.15s grace) is active. */
   isInvulnerable(): boolean {
-    return this.invulnTimer > 0 || this.dashActive;
+    return this.invulnTimer > 0 || this.isDodgeInvulnerable;
   }
 
   /** Restore health without exceeding the cap (ignored while dead). */
@@ -233,6 +249,7 @@ export class PlayerStats {
     this.dashCharges -= 1;
     this.dashActive = true;
     this.dashTimer = DASH_DURATION;
+    this.dashIFrameTimer = DASH_IFRAME_DURATION;
     if (this.dashRechargeTimer <= 0) {
       this.dashRechargeTimer = this.dashRechargeDuration;
     }
@@ -252,11 +269,14 @@ export class PlayerStats {
     }
   }
 
-  /** Advance active dash impulse & per-charge recharge timers (called each gameplay frame). */
+  /** Advance active dash impulse, +0.15s i-frame grace, & per-charge recharge timers (called each gameplay frame). */
   updateDash(dt: number): void {
     if (this.dashTimer > 0) {
       this.dashTimer = Math.max(0, this.dashTimer - dt);
       if (this.dashTimer <= 0) this.dashActive = false;
+    }
+    if (this.dashIFrameTimer > 0) {
+      this.dashIFrameTimer = Math.max(0, this.dashIFrameTimer - dt);
     }
     // Blight Pool slow pauses dash recharge while afflicted (active dash still finishes normally).
     if (this.blightSlowTimer > 0) {
@@ -289,6 +309,7 @@ export class PlayerStats {
     this.invulnTimer = 0;
     this.staggerTimer = 0;
     this.dashTimer = 0;
+    this.dashIFrameTimer = 0;
     this.dashActive = false;
     this.blightSlowTimer = 0;
     this.dashCharges = this.maxDashCharges;

@@ -15,6 +15,7 @@ import type { BuildingPlacement } from '../rendering/BuildingLayer';
 import { WorldModelsLayer } from '../rendering/WorldModelsLayer';
 import type { WorldModelPlacement } from '../rendering/WorldModelsLayer';
 import { SunSealPortal } from '../rendering/SunSealPortal';
+import { EmberBrazier } from '../rendering/EmberBrazier';
 import { AssetRegistry } from '../data/AssetRegistry';
 import type { LevelData, PlacedEntity } from '../data/levelTypes';
 import { getLevelTheme, clonePalette, hexToColor, type LevelTheme } from './LevelTheme';
@@ -45,11 +46,15 @@ export class LevelManager {
   private data!: LevelData;
   private terrain!: TerrainGrid;
   private theme: LevelTheme = getLevelTheme('act1_hollow');
-  private activeDef: LevelDefinition | null = LEVEL_DEFINITIONS[0];
+  private activeDef: LevelDefinition | null = getLevelDefinition('act1_hollow') ?? LEVEL_DEFINITIONS[0];
   private readonly engine: Engine;
   private valleyWorld: GeneratedGuidedValley | null = null;
   private dungeonLayout: DungeonLayout | null = null;
   private interactableCache: PlacedEntity[] = [];
+  private npcEntitiesCache: PlacedEntity[] = [];
+  private readonly valleyBoundsCache = { halfWidth: 0, halfLength: 0 };
+  private readonly standaloneBossArenaCache: BossArena = { x: 0, z: 0, radius: 17.5 };
+  private readonly brazierPosCache = { x: 0, z: 0 };
 
   /** Custom levels loaded via the Level Loader (selectable from the UI). */
   private readonly customLevels = new Map<string, LevelData>();
@@ -62,6 +67,7 @@ export class LevelManager {
   private building: BuildingLayer | null = null;
   private worldModels: WorldModelsLayer | null = null;
   private portal: SunSealPortal | null = null;
+  private brazier: EmberBrazier | null = null;
 
   constructor(engine: Engine) {
     this.engine = engine;
@@ -85,11 +91,14 @@ export class LevelManager {
   }
 
   /**
-   * Build any of the 5 canonical levels (`act1_hollow` through `act5_citadel`,
+   * Build any canonical level (`act0_tutorial` + `act1_hollow` through `act5_citadel`,
    * plus legacy aliases `act1_harbor` and `act2_wheatfield`) from `LevelDefinitions`.
    */
   public static createLevel(id: string): LevelData {
-    const def = getLevelDefinition(id) ?? LEVEL_DEFINITIONS[0];
+    const def = getLevelDefinition(id) ?? getLevelDefinition('act1_hollow') ?? LEVEL_DEFINITIONS[0];
+    if (def.generatorKind === 'tutorial') {
+      return LevelManager.createTutorialLevel();
+    }
     if (def.generatorKind === 'wheatfield') {
       return LevelManager.createSunsetWheatfieldLevel();
     }
@@ -222,9 +231,82 @@ export class LevelManager {
     return LevelManager.createLevel('act1_hollow');
   }
 
+  /** Tutorial Level (`act0_tutorial`): serene twilight Proving Glade teaching all core mechanics. */
+  public static createTutorialLevel(): LevelData {
+    const def = getLevelDefinition('act0_tutorial') ?? LEVEL_DEFINITIONS[0];
+    const terrain = TerrainGrid.bakeTutorialGlade(def.terrain.resolution, def.terrain.worldSize);
+
+    const entities: PlacedEntity[] = [
+      // Friendly NPC mentors standing directly in the meadow grass.
+      { id: 'tutorial_keeper', kind: 'npc', assetId: 'npc_lantern_keeper', x: -3.2, y: -22.5 },
+      { id: 'tutorial_herbalist', kind: 'npc', assetId: 'npc_herbalist', x: 3.8, y: -13.0 },
+
+      // Alignment interactables: Light Shrine (+Virtue / Radiant Burst) & optional Poison Node (+Corruption / Blight Dash).
+      { id: 'tutorial_light_shrine', kind: 'shrine', assetId: 'light_shrine', x: -4.2, y: -13.0 },
+      { id: 'tutorial_poison_node', kind: 'node', assetId: 'poison_node', x: 5.4, y: -19.5 },
+
+      // Gentle training foes spaced along the north glade so each combat lesson stays clear and isolated.
+      {
+        id: 'tutorial_husk',
+        kind: 'enemy',
+        assetId: 'hollow_husk',
+        x: 0,
+        y: -1.5,
+        group: 'tutorial_melee',
+        bossMaxHp: 60,
+        bossDamage: 8,
+        bossSpeed: 2.7,
+      },
+      {
+        id: 'tutorial_caster',
+        kind: 'enemy',
+        assetId: 'ash_caster',
+        x: 0,
+        y: 18.5,
+        group: 'tutorial_ranged',
+        bossMaxHp: 55,
+        bossDamage: 8,
+        bossSpeed: 2.8,
+      },
+
+      // Stone lanterns illuminating each training station & framing the north Sun Seal Portal.
+      { id: 'tut_lantern_s1', kind: 'prop', assetId: 'stone_lantern', x: -3.6, y: -27.5 },
+      { id: 'tut_lantern_s2', kind: 'prop', assetId: 'stone_lantern', x: 3.6, y: -27.5 },
+      { id: 'tut_lantern_m1', kind: 'prop', assetId: 'stone_lantern', x: -6.8, y: -1.5 },
+      { id: 'tut_lantern_m2', kind: 'prop', assetId: 'stone_lantern', x: 6.8, y: -1.5 },
+      { id: 'tut_lantern_r1', kind: 'prop', assetId: 'stone_lantern', x: -6.8, y: 17.5 },
+      { id: 'tut_lantern_r2', kind: 'prop', assetId: 'stone_lantern', x: 6.8, y: 17.5 },
+      { id: 'tut_lantern_p1', kind: 'prop', assetId: 'stone_lantern', x: -4.0, y: 27.5 },
+      { id: 'tut_lantern_p2', kind: 'prop', assetId: 'stone_lantern', x: 4.0, y: 27.5 },
+
+      // Hand-framed twilight trees lining the east & west borders of the Proving Glade.
+      { id: 'tut_tree_w1', kind: 'tree', assetId: 'ancient_pine', x: -14.5, y: -27.0 },
+      { id: 'tut_tree_w2', kind: 'tree', assetId: 'gnarled_oak', x: -15.5, y: -15.5 },
+      { id: 'tut_tree_w3', kind: 'tree', assetId: 'ancient_pine', x: -14.8, y: -3.0 },
+      { id: 'tut_tree_w4', kind: 'tree', assetId: 'gnarled_oak', x: -15.2, y: 10.5 },
+      { id: 'tut_tree_w5', kind: 'tree', assetId: 'ancient_pine', x: -14.2, y: 23.0 },
+      { id: 'tut_tree_e1', kind: 'tree', assetId: 'gnarled_oak', x: 14.5, y: -26.0 },
+      { id: 'tut_tree_e2', kind: 'tree', assetId: 'ancient_pine', x: 15.2, y: -14.0 },
+      { id: 'tut_tree_e3', kind: 'tree', assetId: 'gnarled_oak', x: 14.8, y: -1.5 },
+      { id: 'tut_tree_e4', kind: 'tree', assetId: 'ancient_pine', x: 15.4, y: 12.0 },
+      { id: 'tut_tree_e5', kind: 'tree', assetId: 'gnarled_oak', x: 14.2, y: 24.0 },
+    ];
+
+    return {
+      id: def.id,
+      name: def.name,
+      worldSize: terrain.worldSize,
+      gridResolution: terrain.resolution,
+      terrainBase64: terrain.toBase64(),
+      forestSeed: def.seed,
+      spawn: { x: 0, y: -29.5 },
+      entities,
+    };
+  }
+
   /** Level 3 (`act3_wheatfield`): preserved Sunset Wheatfield + great_sunset_tree + The Ronin duel. */
   public static createSunsetWheatfieldLevel(): LevelData {
-    const def = getLevelDefinition('act3_wheatfield') ?? LEVEL_DEFINITIONS[2];
+    const def = getLevelDefinition('act3_wheatfield') ?? LEVEL_DEFINITIONS[0];
     const terrain = TerrainGrid.bakeAct2Wheatfield(256, def.terrain.worldSize);
 
     const entities: PlacedEntity[] = [
@@ -319,7 +401,10 @@ export class LevelManager {
       this.weather.fogObject3D.visible = showOutdoor;
     }
     if (this.portal) {
-      this.portal.object3D.visible = showOutdoor && this.portal.isActive;
+      this.portal.setVisualVisible(showOutdoor);
+    }
+    if (this.brazier) {
+      this.brazier.object3D.visible = showOutdoor;
     }
     this.worldModels?.setDungeonAccentsVisible(inDungeon, boonClaimed, playerX, playerY);
     this.engine.invalidatePostProcessCache();
@@ -341,23 +426,50 @@ export class LevelManager {
   public getBossArena(): BossArena | null {
     if (this.valleyWorld) return this.valleyWorld.bossArena;
     if (this.activeDef?.id === 'act3_wheatfield') {
-      return { x: 0, z: 0, radius: this.activeDef.terrain.bossArenaRadius };
+      this.standaloneBossArenaCache.x = 0;
+      this.standaloneBossArenaCache.z = 0;
+      this.standaloneBossArenaCache.radius = this.activeDef.terrain.bossArenaRadius;
+      return this.standaloneBossArenaCache;
     }
     return null;
   }
 
-  /** Playable valley half-extents for soft boundary backstop in Engine. */
+  /** Playable valley / tutorial glade half-extents for soft boundary backstop in Engine. */
   public getValleyBounds(): { halfWidth: number; halfLength: number } | null {
-    if (!this.valleyWorld) return null;
-    return {
-      halfWidth: this.valleyWorld.valleyWidth * 0.5 + 3.5,
-      halfLength: this.valleyWorld.valleyLength * 0.5 + 3.5,
-    };
+    if (this.valleyWorld) {
+      this.valleyBoundsCache.halfWidth = this.valleyWorld.valleyWidth * 0.5 + 3.5;
+      this.valleyBoundsCache.halfLength = this.valleyWorld.valleyLength * 0.5 + 3.5;
+      return this.valleyBoundsCache;
+    }
+    if (this.activeDef?.generatorKind === 'tutorial') {
+      this.valleyBoundsCache.halfWidth = 15.5;
+      this.valleyBoundsCache.halfLength = 34.0;
+      return this.valleyBoundsCache;
+    }
+    return null;
+  }
+
+  /** Pre-boss Ember Brazier checkpoint position (zero allocations, null on tutorial/non-boss levels). */
+  public getCheckpointBrazierPos(): { x: number; z: number } | null {
+    if (!this.brazier) return null;
+    this.brazierPosCache.x = this.brazier.worldX;
+    this.brazierPosCache.z = this.brazier.worldZ;
+    return this.brazierPosCache;
+  }
+
+  public isCheckpointBrazierLit(): boolean {
+    return this.brazier?.isLit ?? false;
+  }
+
+  public setCheckpointBrazierLit(lit: boolean): void {
+    this.brazier?.setLit(lit);
   }
 
   /** Awaken the glowing Sun Seal Portal after the current level's boss falls. */
   public activatePortal(): void {
-    this.portal?.activate();
+    if (!this.portal || this.portal.isActive) return;
+    this.portal.activate();
+    this.engine.invalidatePostProcessCache();
   }
 
   public isPortalActive(): boolean {
@@ -373,12 +485,26 @@ export class LevelManager {
     return this.interactableCache;
   }
 
+  /** Placed NPC entities (cached, zero per-frame allocs — used for grass parting). */
+  public getNpcEntities(): readonly PlacedEntity[] {
+    return this.npcEntitiesCache;
+  }
+
+  /** Push dynamic actor positions (player, NPCs, enemies, bosses, clones) into GrassLayer. */
+  public setGrassActors(packed: Float32Array, count: number): void {
+    this.grass?.setActors(packed, count);
+  }
+
   private refreshInteractableCache(): void {
     this.interactableCache.length = 0;
+    this.npcEntitiesCache.length = 0;
     for (let i = 0; i < this.data.entities.length; i++) {
       const e = this.data.entities[i];
       if (e.kind === 'npc' || e.kind === 'node' || e.kind === 'shrine') {
         this.interactableCache.push(e);
+      }
+      if (e.kind === 'npc') {
+        this.npcEntitiesCache.push(e);
       }
     }
   }
@@ -414,6 +540,9 @@ export class LevelManager {
       }
     }
 
+    if (this.terrain) {
+      this.terrain.dispose();
+    }
     this.terrain = TerrainGrid.fromBase64(data.terrainBase64, data.gridResolution, data.worldSize);
     if (
       data.heightMapBase64 !== undefined &&
@@ -466,6 +595,7 @@ export class LevelManager {
 
     this.rebuildWorldModels();
     this.rebuildWater();
+    this.rebuildBrazier();
     this.rebuildGroundAndGrass();
     this.rebuildForest();
     this.rebuildBuilding();
@@ -510,9 +640,19 @@ export class LevelManager {
     this.grass?.setFoliageColors(base, tip);
   }
 
+  /** Live-update wildflower primary & accent colours (Palette Studio). */
+  public setFlowerColors(primary: THREE.Color, accent: THREE.Color): void {
+    this.grass?.setFlowerColors(primary, accent);
+  }
+
   /** Live-update the earth/path hue from the palette Ground channel. */
   public setGroundColor(color: THREE.Color): void {
     this.ground?.setGroundColor(color);
+  }
+
+  /** Live-update the road/path dirt tint from the palette Path channel. */
+  public setPathColor(color: THREE.Color): void {
+    this.ground?.setPathColor(color);
   }
 
   /** Live-update directional & ambient light tints across ground, foliage & fog. */
@@ -522,20 +662,41 @@ export class LevelManager {
     this.weather?.setLightingColors(overall, ambient);
   }
 
+  /** Live-update atmospheric fog & drifting weather particle tints. */
+  public setFogAndWeatherColors(fog: THREE.Color, weatherTint: THREE.Color): void {
+    this.weather?.setFogColor(fog);
+    this.weather?.setWeatherTint(weatherTint);
+  }
+
+  /** Live-update tree foliage/canopy and trunk/bark colours. */
+  public setTreeColors(foliageHex: string, barkHex: string): void {
+    this.forest?.setTreeColors(foliageHex, barkHex);
+  }
+
   /** Keep ground & typographic spire contour lighting aligned with the key light. */
   public setKeyLightDir(dir: THREE.Vector3): void {
     this.ground?.setKeyLightDir(dir);
     this.forest?.setKeyLightDir(dir);
   }
 
-  /** Live-update the water base tint from the palette Water channel. */
-  public setWaterColor(hex: string): void {
-    this.water?.setWaterColor(hex);
+  /** Live-update water surface/shallow and deep/edge tints. */
+  public setWaterColors(shallowHex: string, deepHex: string): void {
+    this.water?.setWaterColors(shallowHex, deepHex);
   }
 
   /** Live-update the structural albedo tint from the palette Structure channel. */
   public setStructureColor(hex: string): void {
     this.worldModels?.setStructureTint(hex);
+  }
+
+  /** Live-update sculpted rock/boulder/cliff tint. */
+  public setRockColor(hex: string): void {
+    this.worldModels?.setRockTint(hex);
+  }
+
+  /** Live-update dungeon & archway torch light + flame core colour. */
+  public setDungeonTorchColor(hex: string): void {
+    this.worldModels?.setDungeonTorchColor(hex);
   }
 
   /** Push live V2.2 lookdev config into ground, foliage, forest spires, fog, and water layers. */
@@ -702,6 +863,26 @@ export class LevelManager {
     this.engine.addLayer(this.portal);
   }
 
+  private rebuildBrazier(): void {
+    if (this.brazier) {
+      this.engine.removeLayer(this.brazier);
+      this.brazier.dispose();
+      this.brazier = null;
+    }
+    const arena = this.getBossArena();
+    if (!arena) return;
+    // Place off-center right outside the south threshold of the boss arena along the run-up.
+    // (In 2D gameplay coords, south is negative Z; flip to +4.2 if the left offset lands in water.)
+    let bx = arena.x - 4.2;
+    const bz = arena.z - arena.radius - 4.0;
+    if (this.terrain.isInRiver(bx, bz)) {
+      bx = arena.x + 4.2;
+    }
+    const groundY = this.terrain.hasElevation ? this.terrain.getHeightAt(bx, bz) : 0;
+    this.brazier = new EmberBrazier(bx, bz, groundY);
+    this.engine.addLayer(this.brazier);
+  }
+
   private rebuildGroundAndGrass(): void {
     if (this.ground) {
       this.engine.removeLayer(this.ground);
@@ -714,7 +895,7 @@ export class LevelManager {
 
     const palette = this.theme.palette;
     const sunColor = hexToColor(palette.sunColor);
-    const skyFillColor = hexToColor(palette.skyFillColor);
+    const ambientColor = hexToColor(palette.ambientColor);
     const def = this.activeDef;
     const isWheatfield = def?.generatorKind === 'wheatfield' || this.theme.id === 'act3_wheatfield';
     const grassHeightScale = def?.flora.grassHeightScale ?? (isWheatfield ? 1.55 : 1.0);
@@ -729,7 +910,8 @@ export class LevelManager {
       new THREE.Color(this.theme.groundTint.r, this.theme.groundTint.g, this.theme.groundTint.b),
     );
     this.ground.setGroundColor(hexToColor(palette.groundColor));
-    this.ground.setLightingColors(sunColor, skyFillColor);
+    this.ground.setPathColor(hexToColor(palette.pathColor));
+    this.ground.setLightingColors(sunColor, ambientColor);
     this.ground.setKeyLightDir(
       new THREE.Vector3(this.theme.sunPosition.x, this.theme.sunPosition.y, this.theme.sunPosition.z),
     );
@@ -738,9 +920,9 @@ export class LevelManager {
       foliageBase: hexToColor(palette.foliageBase),
       foliageTip: hexToColor(palette.foliageTip),
       overallLightColor: sunColor,
-      ambientTintColor: skyFillColor,
-      flowerColor: warmWildflowers ? undefined : hexToColor(cfg.flowerColor),
-      flowerAccentColor: warmWildflowers ? undefined : hexToColor(cfg.flowerAccentColor),
+      ambientTintColor: ambientColor,
+      flowerColor: hexToColor(palette.flowerColor),
+      flowerAccentColor: hexToColor(palette.flowerAccentColor),
       flowerTint,
       flowerScale,
       heightScale: this.theme.foliageHeightScale,
@@ -854,6 +1036,9 @@ export class LevelManager {
           break;
       }
     }
+    if (this.brazier) {
+      spots.push({ x: this.brazier.worldX, y: this.brazier.worldZ, radius: 1.45, strength: 0.34 });
+    }
     return spots;
   }
 
@@ -864,6 +1049,9 @@ export class LevelManager {
       for (const ex of this.worldModels.getProceduralGrassExclusions()) {
         exclusions.push(ex);
       }
+    }
+    if (this.brazier) {
+      exclusions.push({ x: this.brazier.worldX, y: this.brazier.worldZ, radius: 1.15 });
     }
     for (const e of this.data.entities) {
       if (e.kind !== 'building') continue;
@@ -956,6 +1144,9 @@ export class LevelManager {
     if (this.worldModels) this.engine.collision.addMany(this.worldModels.getColliders());
     if (this.valleyWorld && this.valleyWorld.boundaryColliders.length > 0) {
       this.engine.collision.addMany(this.valleyWorld.boundaryColliders);
+    }
+    if (this.brazier) {
+      this.engine.collision.add({ x: this.brazier.worldX, y: this.brazier.worldZ, radius: 0.68 });
     }
     for (const e of this.data.entities) {
       if (e.kind !== 'boulder') continue;

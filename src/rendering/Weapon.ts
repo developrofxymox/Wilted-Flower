@@ -49,6 +49,7 @@ export class Weapon {
   private parryT = 0;
   private parrySuccessFlashTimer = 0;
   private swordMatRefs: SwordMatRef[] = [];
+  private emissiveDirty = false;
 
   constructor(handPivot: THREE.Group) {
     this.handPivot = handPivot;
@@ -75,21 +76,32 @@ export class Weapon {
 
   private cacheSwordMaterials(): void {
     this.swordMatRefs = [];
+    this.emissiveDirty = false;
+    const seen = new Map<THREE.MeshStandardMaterial, SwordMatRef>();
     this.swordModel.traverse((node) => {
       if (!(node instanceof THREE.Mesh)) return;
       const mat = node.material;
       if (mat instanceof THREE.MeshStandardMaterial) {
-        this.swordMatRefs.push({
-          mat,
-          baseEmissive: mat.emissive.clone(),
-          baseIntensity: mat.emissiveIntensity,
-          isBlade: node.userData.isBlade === true,
-        });
+        const existing = seen.get(mat);
+        if (existing) {
+          if (node.userData.isBlade === true) existing.isBlade = true;
+        } else {
+          const ref: SwordMatRef = {
+            mat,
+            baseEmissive: mat.emissive.clone(),
+            baseIntensity: mat.emissiveIntensity,
+            isBlade: node.userData.isBlade === true,
+          };
+          seen.set(mat, ref);
+          this.swordMatRefs.push(ref);
+        }
       }
     });
   }
 
   private restoreBladeEmissive(): void {
+    if (!this.emissiveDirty) return;
+    this.emissiveDirty = false;
     for (let i = 0; i < this.swordMatRefs.length; i++) {
       const ref = this.swordMatRefs[i];
       ref.mat.emissive.copy(ref.baseEmissive);
@@ -134,11 +146,16 @@ export class Weapon {
         this.parrySuccessFlashTimer > 0
           ? (this.parrySuccessFlashTimer / PARRY_SUCCESS_FLASH_DURATION) * 1.15
           : 0;
-      const intensity = Math.min(1.5, glint * 1.15 + successBoost);
+      const intensity = Math.min(1.05, glint * 0.92 + successBoost);
       for (let i = 0; i < this.swordMatRefs.length; i++) {
         const ref = this.swordMatRefs[i];
-        ref.mat.emissive.setRGB(1.0, 0.94, 0.78);
-        ref.mat.emissiveIntensity = ref.baseIntensity + intensity;
+        // Electric Cyan -> bright white (#7ef2ff / #d6fbff) parry guard & clash flash.
+        ref.mat.emissive.setRGB(
+          successBoost > 0.05 ? 0.84 : 0.494,
+          successBoost > 0.05 ? 0.985 : 0.949,
+          1.0,
+        );
+        ref.mat.emissiveIntensity = Math.min(1.08, ref.baseIntensity + intensity);
       }
       if (p >= 1) {
         this.parrying = false;
@@ -173,13 +190,13 @@ export class Weapon {
       }
       this.handPivot.rotation.y = wrist;
 
-      // Subtle silver blade edge flash during the active sweep (clamped to avoid bloom fireflies).
+      // Electric Cyan -> bright white blade flash on successful parry (clamped <= 1.08 luma).
       if (this.parrySuccessFlashTimer > 0) {
         const f = this.parrySuccessFlashTimer / PARRY_SUCCESS_FLASH_DURATION;
         for (let i = 0; i < this.swordMatRefs.length; i++) {
           const ref = this.swordMatRefs[i];
-          ref.mat.emissive.setRGB(1.0, 0.94, 0.78);
-          ref.mat.emissiveIntensity = ref.baseIntensity + f * 1.15;
+          ref.mat.emissive.setRGB(0.494 + 0.346 * f, 0.949 + 0.036 * f, 1.0);
+          ref.mat.emissiveIntensity = Math.min(1.08, ref.baseIntensity + f * 0.98);
         }
       } else if (p >= windFrac && p <= activeEndFrac) {
         const streak = Math.sin(((p - windFrac) / (activeEndFrac - windFrac)) * Math.PI);
@@ -189,6 +206,7 @@ export class Weapon {
           if (ref.isBlade) {
             ref.mat.emissive.setHex(PLAYER_BLADE_COLOR);
             ref.mat.emissiveIntensity = Math.min(1.02, ref.baseIntensity + streak * boost);
+            this.emissiveDirty = true;
           } else {
             ref.mat.emissive.copy(ref.baseEmissive);
             ref.mat.emissiveIntensity = ref.baseIntensity;
@@ -209,10 +227,11 @@ export class Weapon {
       this.handPivot.rotation.y = 0;
       if (this.parrySuccessFlashTimer > 0) {
         const f = this.parrySuccessFlashTimer / PARRY_SUCCESS_FLASH_DURATION;
+        this.emissiveDirty = true;
         for (let i = 0; i < this.swordMatRefs.length; i++) {
           const ref = this.swordMatRefs[i];
-          ref.mat.emissive.setRGB(1.0, 0.94, 0.78);
-          ref.mat.emissiveIntensity = ref.baseIntensity + f * 1.15;
+          ref.mat.emissive.setRGB(0.494 + 0.346 * f, 0.949 + 0.036 * f, 1.0);
+          ref.mat.emissiveIntensity = Math.min(1.08, ref.baseIntensity + f * 0.98);
         }
       } else {
         this.restoreBladeEmissive();

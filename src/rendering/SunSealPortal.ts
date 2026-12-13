@@ -15,6 +15,7 @@ export class SunSealPortal implements IRenderLayer {
   private readonly z: number;
   private readonly triggerRadius: number;
 
+  private readonly visualGroup = new THREE.Group();
   private readonly outerRing: THREE.Mesh;
   private readonly innerRing: THREE.Mesh;
   private readonly sigilGroup: THREE.Group;
@@ -28,6 +29,7 @@ export class SunSealPortal implements IRenderLayer {
 
   private readonly geometries: THREE.BufferGeometry[] = [];
   private active = false;
+  private visualEnabled = true;
   private reveal = 0;
 
   constructor(x: number, z: number, groundY: number, triggerRadius = 2.2) {
@@ -37,7 +39,13 @@ export class SunSealPortal implements IRenderLayer {
 
     this.object3D.name = 'sun_seal_portal';
     this.object3D.position.set(x, groundY + 0.08, -z);
-    this.object3D.visible = false;
+    // Keep object3D and PointLight permanently visible (intensity 0 while dormant) so activating
+    // the portal on boss defeat NEVER alters scene NUM_POINT_LIGHTS or triggers WebGL shader recompilation!
+    this.object3D.visible = true;
+
+    this.visualGroup.name = 'sun_seal_portal_visuals';
+    this.visualGroup.visible = false;
+    this.object3D.add(this.visualGroup);
 
     const outerGeo = new THREE.RingGeometry(1.55, 1.92, 32);
     const innerGeo = new THREE.RingGeometry(0.82, 1.04, 24);
@@ -80,13 +88,13 @@ export class SunSealPortal implements IRenderLayer {
     this.outerRing = new THREE.Mesh(outerGeo, this.outerMat);
     this.outerRing.rotation.x = -Math.PI / 2;
     this.outerRing.userData.isEmissive = true;
-    this.object3D.add(this.outerRing);
+    this.visualGroup.add(this.outerRing);
 
     this.innerRing = new THREE.Mesh(innerGeo, this.innerMat);
     this.innerRing.rotation.x = -Math.PI / 2;
     this.innerRing.position.y = 0.02;
     this.innerRing.userData.isEmissive = true;
-    this.object3D.add(this.innerRing);
+    this.visualGroup.add(this.innerRing);
 
     // 8 radiating sun-seal spokes rotating gently inside the outer ring.
     this.sigilGroup = new THREE.Group();
@@ -99,16 +107,17 @@ export class SunSealPortal implements IRenderLayer {
       spoke.userData.isEmissive = true;
       this.sigilGroup.add(spoke);
     }
-    this.object3D.add(this.sigilGroup);
+    this.visualGroup.add(this.sigilGroup);
 
     // Subtle vertical light shaft flagged skipDepthPrepass so it never hides characters.
     this.beamMesh = new THREE.Mesh(beamGeo, this.beamMat);
     this.beamMesh.position.y = 2.6;
     this.beamMesh.userData.skipDepthPrepass = true;
     this.beamMesh.userData.isEmissive = true;
-    this.object3D.add(this.beamMesh);
+    this.visualGroup.add(this.beamMesh);
 
     this.light = new THREE.PointLight(0xffe4a0, 0, 10, 2);
+    this.light.visible = true;
     this.light.castShadow = false;
     this.light.position.set(0, 1.4, 0);
     this.object3D.add(this.light);
@@ -122,7 +131,16 @@ export class SunSealPortal implements IRenderLayer {
     if (this.active) return;
     this.active = true;
     this.reveal = 0.01;
-    this.object3D.visible = true;
+    this.visualGroup.visible = this.visualEnabled;
+  }
+
+  /** Hide or show portal visuals (e.g. underground dungeon toggle) while keeping PointLight active at intensity 0. */
+  public setVisualVisible(visible: boolean): void {
+    this.visualEnabled = visible;
+    this.visualGroup.visible = visible && this.active;
+    if (!visible) {
+      this.light.intensity = 0;
+    }
   }
 
   public isPlayerInside(px: number, py: number): boolean {
@@ -152,7 +170,7 @@ export class SunSealPortal implements IRenderLayer {
     this.innerMat.opacity = 0.94 * eased;
     this.sigilMat.opacity = 0.80 * eased * pulse;
     this.beamMat.opacity = 0.16 * eased * pulse;
-    this.light.intensity = 2.4 * eased * pulse;
+    this.light.intensity = this.visualEnabled ? 2.4 * eased * pulse : 0;
   }
 
   public dispose(): void {

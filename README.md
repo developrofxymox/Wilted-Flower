@@ -1,242 +1,233 @@
-# ascii-engine
+# Wilted Flower — `ascii-engine`
 
-A lightweight browser ASCII-game engine built on **Three.js** and **Vite** (TypeScript).
-The 3D world is rendered with a tilted camera and then re-quantized by a screen-space ASCII
-pass into a grid of glyphs from a single character atlas, with a moody, moonlit "wilted
-forest" aesthetic: the whole viewport stays crisp and readable (no flashlight circle). The
-river reads as a smooth high-res mirror — a reflected cratered moon, drifting clouds and
-player wading ripples — that the ASCII pass sculpts into crisp glyphs, while razor-sharp,
-depth-tested 3D grass is composited on top.
+A browser 3D-to-ASCII action RPG and boss-rush engine built on **Three.js**, **TypeScript**, and **Vite**.
 
-The current scene is a **Riverside Village** in a top-down clearing: a dense swaying forest
-framing a village clearing, cottages with glowing windows, a winding river that carries an
-upstream **Blight** (a toxic zone to the north), a hooded traveler who fights **blighted
-enemies** with a sword, and a dual **Corruption / Virtue** alignment that drives the Act 1
-quest, *The Tainted Catch*.
+The game renders a real 3D scene through a tilted 3/4 orthographic camera and composites it via the **Engine V2.2 Multi-Tier ASCII Pipeline** — combining smooth dark shadowed floors, coarse world-locked directional ASCII rivers with real-time reflections and dynamic wakes, depth-tested typographic grass and wildflowers, split-locked 2× high-detail articulated characters, quarter-res black silhouette halos, and Karis-weighted optical white bloom.
+
+Players traverse a **5-Act Midnight-to-Noon Campaign**, progressing from moonlit ruins through blighted orchards, a golden wheatfield, and sunlit aqueducts to the Sunlit Citadel, fighting five multi-phase bosses with Souls/Sekiro parry-posture combat and Touhou-inspired bullet-hell danmaku.
 
 ---
 
-## Running
+## Running & Building
 
 ```bash
 npm install        # install dependencies
-npm run dev        # start the Vite dev server (no type-checking)
-npm run build      # tsc --noEmit + vite build  (type-checks, then bundles)
-npm run preview    # serve the production build
+npm run dev        # start the Vite dev server (fast HMR, no type-checking)
+npm run build      # tsc && vite build (strict type-check + production bundle)
+npm run preview    # serve the production bundle locally
 ```
 
-The build step runs `tsc`, so `npm run build` is the quickest way to catch type errors.
+`npm run build` runs full strict TypeScript verification (`tsc`) before bundling with Vite.
 
 ---
 
 ## Controls
 
-| Input                 | Action                                                            |
-| --------------------- | ----------------------------------------------------------------- |
-| WASD / arrows         | Move                                                              |
-| Shift                 | Sprint (drains stamina)                                           |
-| Mouse                 | Aim — the character and sword face the cursor                     |
-| Left-click            | Swing the sword                                                   |
-| Space                 | Dash (becomes **Blight Dash** once Corruption ≥ 25)               |
-| Q                     | **Radiant Burst** — heal + stun/damage nearby (Virtue ≥ 25)        |
-| E                     | Interact — talk to NPCs, absorb Poison Nodes, purify Light Shrines |
-| I / Tab               | Open/close the **Gear & Quests** screen                           |
-| Esc                   | Close the dialogue or Gear & Quests screen                        |
-| Scroll wheel          | Zoom camera in / out                                              |
-
-Walking into the river slows you down and drains health (cold water); solid ground
-regenerates it. Sprinting drains stamina; standing still or walking regenerates it.
-
----
-
-## Gear, Quests & Alignment
-
-### Inventory (`I` / `Tab`)
-
-The **Gear & Bag** tab shows the equipped weapon/armor, a live stat summary, and any bag
-items (click to equip/swap). Equipping pauses the world (same as dialogue) and rewires the
-stats immediately.
-
-| Item             | Kind   | Stats                                                                 |
-| ---------------- | ------ | --------------------------------------------------------------------- |
-| Iron Sword       | weapon | 20 DMG, standard reach (equipped by default)                          |
-| Lantern Blade    | weapon | 24 DMG, wider swing arc, warm-gold blade tint                         |
-| Traveler Cloak   | armor  | no bonuses (equipped by default)                                      |
-| River Leather    | armor  | +20% damage reduction, +20 max HP                                     |
-| Blight Weave     | armor  | +12% move speed, +25 max stamina, −10% defense                        |
-
-The extra starter items (Lantern Blade, River Leather, Blight Weave) begin in the bag so
-swapping is testable immediately. Definitions live in `src/data/items.ts`; live combat
-numbers are computed by `src/core/InventorySystem.ts` (`getCombatStats()`) and wired into
-`PlayerStats`, `Engine` and `EnemyManager` each gameplay frame.
-
-### Quests & alignment
-
-The **Quests** tab tracks *The Tainted Catch* (its current step + an alignment note). Quest
-updates surface only as brief fading toasts, plus the sidebar `[I]` button flashes when a
-step changes. Corruption comes from absorbing **Poison Nodes**, Virtue from purifying **Light
-Shrines** — each feeds the dual meter and unlocks Blight Dash / Radiant Burst respectively.
+| Input | Action |
+| --- | --- |
+| `W A S D` / Arrow Keys | Move |
+| `Mouse` | Aim traveler facing and sword sweep |
+| `Left-Click` (`LMB`) | 3-hit sword combo (with 140 ms input buffering) |
+| `Right-Click` (`RMB`) | Deflect / Parry (reflects cyan danmaku orbs & builds boss posture) |
+| `Space` | **Double Dash** (2 charges with i-frames; upgrades to **Blight Dash** at Corruption ≥ 25) |
+| `Shift` | Sprint (drains stamina) |
+| `Q` | **Radiant Burst** — heal + radial stun/damage (unlocks at Virtue ≥ 25) |
+| `R` | Drink **Healing Flask** (restores 45% max HP) |
+| `E` | Interact (NPCs, Boss standoff dialogue, Mini-Dungeon archways, Shrines, Poison Nodes, Sun Seal Portal) |
+| `I` / `Tab` / `Esc` | Open / close the right-docked **Tuning Drawer** (live paused preview) |
+| `Scroll Wheel` | Zoom orthographic camera in / out (isolated from drawer scrolling) |
+| `F2` (dev only) | Toggle the in-world Level Editor overlay |
 
 ---
 
-## The ASCII rendering pipeline
+## 5-Act Campaign, Procedural Worlds & Mini-Dungeons
 
-This is the core idea, and worth understanding before touching any layer.
+Defined canonically in [`src/world/LevelDefinitions.ts`](src/world/LevelDefinitions.ts) and built by [`src/core/LevelManager.ts`](src/core/LevelManager.ts) + [`src/world/ProceduralWorldGen.ts`](src/world/ProceduralWorldGen.ts):
 
-1. **`GlyphAtlas`** bakes a charset (ordered roughly by visual density) into a
-   `CanvasTexture` — white glyphs on transparent, tinted later in shaders.
-2. **The 3D world** is a real `THREE.Scene`: 3D models (player, NPCs, enemies, buildings,
-   shrines, nodes, trees, boulders) as `MeshStandardMaterial` meshes, plus shader-driven
-   `GroundLayer` / `WaterLayer` planes. A tilted 3/4 orthographic camera renders the whole
-   scene into an offscreen target (`sceneRT`) each frame.
-3. **`AsciiPostProcess`** re-quantizes `sceneRT` into a uniform 7×10-pixel glyph grid. It
-   first applies an exposure + soft tone map + **Linear→sRGB** curve, then maps perceptual
-   luminance onto the glyph ramp and tints each glyph with a hue-preserving chroma. It then
-   composites the post-ASCII passes on top of that result:
-   - a **depth-only prepass** writes the opaque world's hardware Z-buffer, so
-     **`GrassLayer`** renders as razor-sharp, depth-tested 3D blades that hide behind trees,
-     buildings and the player;
-   - **`WeatherLayer`** (rain / fireflies / blight spores) and the editor's collider overlay
-     are drawn last, cleanly above the composite.
+| Act | Level | Biome & Run-Up | Boss | Optional Side Content / Boon |
+| --- | --- | --- | --- | --- |
+| **I** | **I. The Hollow Crossing** (`act1_hollow`) | Moonlit valley, cross-river ford, sunken causeway | **The Hollow Sentinel** (2 phases) | *The Drowned Cellar* → **Sunken Vessel** (+1 Flask charge) |
+| **II** | **II. The Ashen Orchard** (`act2_orchard`) | Wilted deadwood valley, blighted grove | **The Blind Gardener** (2 phases, persistent flanking clones) | *The Rooted Reliquary* → **Briar Reflex** (wider parry window) |
+| **III** | **III. The Burning Field** (`act3_wheatfield`) | Golden sunset wheatfield, Lantern Walk | **The Ronin** (2 phases, flowing iaido + Touhou spell-cards) | *The Buried Shrine* (secret roadside lore unlocking unique Ronin dialogue) |
+| **IV** | **IV. The High Colonnade** (`act4_colonnade`) | Dawn viaducts, terraced limestone promenade | **The Spire Vanguard** (2 phases, Sky-Joust & Sun-Banner Clock) | Guided colonnade skirmishes |
+| **V** | **V. The Sunlit Citadel** (`act5_citadel`) | Noon sanctuary, twin-colonnade ascent | **The Pale Sovereign** (3 phases, Sovereign Sky-Joust, 3/4-beam Sun-Clock & Noon Starfall) | Final showdown & End-of-Run Victory summary |
 
-There is no per-pixel "text" — everything is glyph quads drawn with custom shaders, plus the
-raw 3D grass blades and weather sprites composited on top.
+- **Terrain Single Source of Truth (`TerrainGrid`)**: Encodes water SDF, blight intensity, dirt footpaths, and grass overrides into an RGBA `DataTexture` plus a normalized elevation `DataTexture` (`heightTex`) shared by CPU queries and all ground/grass/water shaders.
+- **Off-Map Mini-Dungeons**: Acts I & II feature recessed gothic archway entrances that fade-teleport (`0.30s` curtain) into seeded procedural multi-room off-map crypts (`DUNGEON_CHAMBER`) lit by golden wall torches, containing lore echoes, puzzles, guardians, and persistent run boons.
+- **Sun Seal Portal (`SunSealPortal`)**: Awakens upon boss defeat to transition smoothly to the next Act.
 
 ---
 
-## Directory map
+## Combat, Boss AI & Danmaku Systems
 
-```
+### Player Combat (`Engine`, `PlayerStats`, `Weapon`, `InventorySystem`)
+- **2-Charge Double Dash**: Two discrete stamina-gated dash charges with i-frames and dirty-checked HUD pips.
+- **Deflect / Parry & 2-Parry Stagger**: Timed right-click parries deflect melee strikes and electric-cyan danmaku projectiles back at the shooter (`1.8×` speed, heavy HP + posture damage). Breaking a boss's posture triggers a **1.6s Stagger** punish window.
+- **140 ms Combat Input Buffer**: Single-slot action buffer prevents dropped slash, dash, or parry inputs during recovery or hitstop.
+- **Gear, Alignment & Progression (`InventorySystem`, `ProgressionSystem`)**: Live weapon/armor swapping (`Iron Sword`, `Lantern Blade`, `Traveler Cloak`, `River Leather`, `Blight Weave`) and dual **Corruption / Virtue** meters driven by Poison Nodes and Light Shrines.
+
+### Boss AI & Roster (`BossController`, `BossRoster`, `EnemyManager`)
+All 5 bosses run on a unified, zero-allocation state machine (`BossController`) driven by declarative tables in `BossRoster.ts`:
+- **Pre-Fight Standoff & Dishonorable Strike**: Bosses greet the player with non-blocking standoff dialogue; striking The Ronin during his standoff triggers his signature dishonorable-strike counter.
+- **Boss 2 (`blind_gardener`)**: Spawns up to 3 persistent (`11s`) actively flanking clones (`stalk | windup | lunge | recover`) that circle the player, execute telegraphed scissor-lunges, or fire blight bolts. Shattering a clone drops a slowing Blight Pool; hitting or parrying the real jade-sheared Gardener instantly shatters all clones cleanly.
+- **Boss 3 (`ronin`)**: Enforces melee spacing (`preventPassThrough: true`) with directional knockback swordplay, seamless chained `ronin_flow` articulated animations (hip/torso lead + alternating `swingDir` + dedicated crimson crescent slash-arc mesh), razor-thin overlapping `blade_flurry` iaido lines, and a Phase 2 (*Stance of Stillness*) escalation with a `1.48×` extended odachi and Touhou spell-card curtains (*Crimson Lotus Tempest*, *Dawn Ribbon Vortex*, *Frozen Amber Bloom*).
+- **Boss 4 (`spire_vanguard`) & Boss 5 (`pale_sovereign`)**: Multi-pass aerial **Sky-Joust** dive-bombing (with anti-air cyan parry instant stagger), destructible center **Sun-Banner / Crown-Banner**, rotating 3-beam and Phase 3 4-beam **Overcharged Sun-Clock** lasers, 16-meteor **Noon Starfall**, and constricting outer sanctum rings.
+
+### Touhou Danmaku & Hazard Pool (`HazardPool`)
+Pre-allocated, instanced hazard engine handling dense bullet-hell and arena mechanics in minimal draw calls with zero per-frame allocations:
+- **256-Orb Danmaku Pool** (1 `InstancedMesh` draw call) with Touhou-fair core hitboxes (`0.68×` visual radius), per-bullet curvature (`angularVel`), acceleration (`accel`), and suspended delayed blooms (`spawnLotusRing`, `spawnCurvingStream`, `spawnDelayedBloom`).
+- **32 Beam Lanes & 4 Rotating Sun-Clock Beams** (telegraph corridor + glowing core).
+- **40 Circular Ground Zones / Blight Pools / Meteor Targets** & **32 Falling Meteor Lances**.
+- **24 Expanding Shockwave / Perimeter Rings** (damaging waves, non-damaging AOE pushbacks, and persistent arena rings).
+
+---
+
+## Engine V2.2 Multi-Tier ASCII Rendering Pipeline
+
+Orchestrated by [`src/rendering/AsciiPostProcess.ts`](src/rendering/AsciiPostProcess.ts) and configured via [`src/rendering/V2RenderConfig.ts`](src/rendering/V2RenderConfig.ts):
+
+1. **`GlyphAtlas`**: Bakes density-ordered character ramps (world row, 2× character row, directional water-glyph row) into a single `CanvasTexture`.
+2. **Multi-Pass Offscreen Separation**:
+   - `worldRT` + `worldMaskRT` — opaque world solids, batched ruins/rocks, trees, and directional PCF shadow map update (1×/frame).
+   - `groundRT` — smooth unquantized terrain floor receiving texel-snapped PCF shadows.
+   - `waterBaseRT` — mirror river shader (`WaterLayer`) with screen-space player/world reflections, rock-parting flow tensors, and a 32-node CPU-advected dynamic wake buffer.
+   - `charRT` + `charMaskRT` — depth-occluded 2×-fine articulated characters (`ArticulatedRig`, `Player3D`, `EnemyLayer`) with split grid locking (player-locked vs. world-locked) to prevent glyph swimming.
+   - `grassRT` & `canopyRT` — depth-tested typographic grass blades, wildflowers (`GrassLayer`), and overhead spire tree canopies (`ForestLayer`).
+   - `atmoRT` — half-resolution (`0.5×`) smooth drifting FBM mist (`WeatherLayer`).
+3. **Quarter-Res Black Halo & Optical White Bloom**:
+   - `blackBloomA/B` darkens ground/grass behind solid silhouettes for crisp figure-ground contrast.
+   - `whiteBloomA/B` uses a Karis-weighted 4-tap bright-pass clamped at `1.15` luma to prevent single-pixel bloom flashing during movement.
+4. **Procedural Surface Normals (`ProceduralNormals`)**: Generates cached seamless stone, rock, bark, and armor normal maps and patches `MeshStandardMaterial` / `MeshPhongMaterial` shaders with outer-edge darkening, sky-bounce shadow lift, and decoupled player proximity aura.
+
+---
+
+## Performance & Memory Optimizations
+
+The engine is engineered for locked 60 FPS with minimal GC pauses and clean VRAM management:
+- **Zero Per-Frame Heap Allocations**: Hot loops in `Engine`, `EnemyManager`, `BossController`, `HazardPool`, `EnemyLayer`, `AsciiPostProcess`, `ArticulatedRig`, and `CollisionSystem` reuse pre-allocated scratch vectors, matrices, quaternions, and fixed-size pools.
+- **Single-Pass Matrix World Freeze**: `AsciiPostProcess.render()` calls `worldScene.updateMatrixWorld()` once and temporarily disables `worldScene.matrixWorldAutoUpdate` across all multi-pass renders, eliminating 12 redundant full-scene graph traversals per frame.
+- **Static Geometry Batching (`RuinsAndRocks`)**: Merges static architecture, pillars, arches, dungeon walls, and rock meshes by material into `<= 5` batched draw calls.
+- **Multi-Cell AABB Spatial Hash (`CollisionSystem`)**: Inserts colliders into all overlapped 4-unit grid cells with stamp-based deduplication, shrinking `resolve()` and 256-projectile `overlaps()` queries to tight 1×1–2×2 cell lookups.
+- **Material & Shader Deduplication**: `WorldModelsLayer` guards tonal-compression shader injection per material (`v2TonalPatched`) to avoid WebGLProgram explosion; `EnemyLayer` and `Weapon` deduplicate shared rig materials and dirty-check emissive restores; normal-map upload flags only fire on actual property changes.
+- **GPU Pass & Shader Culling**: Skips bloom blur passes when strength is `0`, skips empty grass/weather/overlay/NPC passes, skips outdoor layers & grass shadow sync while inside mini-dungeons, short-circuits the 32-node water wake fragment loop when 0 wakes are active, and uses squared-distance early-break exclusion in grass/flower vertex shaders.
+- **Zero-Hitch Shader Warm-Up (`Engine.warmupShaders`)**: Pre-compiles active scenes and pooled hazard/character shader variants behind the black transition curtain on boot and level load.
+- **Dirty-Checked HUD & Zero-Reflow Input**: `Hud` caches every meter, pip, prompt, and boss bar state before touching the DOM; `InputManager` caches container bounding rects (refreshed only on `resize`/`scroll`) instead of calling `getBoundingClientRect()` on `mousemove`; `Player3D` throttles HUD portrait animation & readback to ~4 Hz.
+- **Complete GPU Disposal**: `TerrainGrid.dispose()`, `WeatherLayer.dispose()`, `ForestLayer.dispose()`, `RuinsAndRocks.dispose()`, `untrackV2Material()`, and `Engine.dispose()` cleanly release `DataTexture`s, `InstancedMesh` buffers, tracked materials, and Web Audio contexts across level reloads and retries.
+
+---
+
+## Tuning Drawer & Authoring Tools
+
+Press `I`, `Tab`, or `Esc` to open the **right-docked scrollable Tuning Drawer** (`src/ui/InventoryModal.ts`), keeping the live 3D ASCII world visible on the left with real-time paused preview:
+- **Colors Tab**: Live `<input type="color">` swatches paired with editable `#rrggbb` hex inputs grouped into *Atmosphere & Ground*, *Flora & Terrain*, and *Structures & Stone*.
+- **Renderer Tab**: `fogMode` / `waterMode` selectors and all **Renderer V2.2** lighting, shadow, fog, proximity decay, flora, ASCII smoothing, and bloom sliders (double-click any slider to reset to level defaults).
+- **Levels Tab**: Instant 1–5 Level Jump buttons, custom levels, Run Gear & Stats (click-to-equip bag), Quest & Alignment tracker, **PNG-to-Asset Importer** (billboard card / crossed planes persisted to `localStorage`), **Level JSON Export / Load**, and Return to Title.
+- **Controls Tab**: Camera Lean toggle, Playtest Stat Tuning sliders (`Max HP`, `Max Stamina`, `HP/Stamina Regen`), and keybind reference.
+- **Sticky Footer**: 1-click **Copy Preset** (copies formatted `{ levelId, palette, renderOverrides }` JSON for `LevelDefinitions.ts`), **Reset Level**, and **Resume**.
+
+### Dev Level Editor & CLI Tools
+- **In-World Editor (`src/editor/`)**: Dev-only (`F2`) terrain painter, entity placement, and collider visualizer (tree-shaken out of production builds).
+- **PNG-to-ASCII CLI (`src/tools/pngToAscii.ts`)**: Run `npx tsx src/tools/pngToAscii.ts <input.png> <out.json> [targetWidth]` (powered by `sharp`) to convert images into ASCII-prop JSON.
+
+---
+
+## Directory Map
+
+```text
 ascii-engine/
-├── index.html              # Vite entry; mounts #app, loads /src/main.ts
-├── package.json            # deps (three) + scripts; @types/three & @types/node are devDeps
-├── tsconfig.json           # strict flags — see "TypeScript gotchas" below
+├── index.html                    # Vite entry mounting #app -> /src/main.ts
+├── package.json                  # Dependencies (three) + scripts (dev, build, preview)
+├── tsconfig.json                 # Strict TS config (verbatimModuleSyntax, erasableSyntaxOnly)
 ├── vite.config.ts
-├── public/                 # favicon.svg, icons.svg (static assets)
+├── public/                       # Static icons/assets
 └── src/
-    ├── main.ts             # App entry: Engine + LevelManager + WeatherLayer
-    ├── style.css           # page chrome, HUD + inventory modal styles
+    ├── main.ts                   # App bootstrap: Engine + LevelManager + optional dev Editor
+    ├── style.css                 # HUD, Start/Death/Victory overlays, Right-Docked Tuning Drawer
     │
-    ├── core/               # Simulation: engine, input, combat, stats, terrain, levels
-    │   ├── Engine.ts       # Game loop, camera, player movement, sword/dash/abilities,
-    │   │                   #   dialogue + inventory routing, quest hooks
-    │   ├── InputManager.ts # Keyboard/mouse/wheel state + one-shot "consume" APIs
-    │   ├── CollisionSystem.ts  # Circle-collider resolve (push out of overlaps)
-    │   ├── PlayerStats.ts  # Health/stamina, dash, damage mitigation + equipment bonuses
-    │   ├── EnemyManager.ts # Live enemies + projectiles: AI, sword hits, player damage
-    │   ├── InventorySystem.ts # Equipped weapon/armor + bag; getCombatStats()
-    │   ├── ProgressionSystem.ts # Corruption/Virtue alignment + "The Tainted Catch" quest
-    │   ├── LevelManager.ts # Builds terrain/layers/entities from serialized LevelData
-    │   ├── TerrainGrid.ts  # CPU+GPU source of truth for river/blight/footpath terrain
-    │   ├── world.ts        # World bounds, player radius, boulders
-    │   └── types.ts        # Shared types (IRenderLayer, FrameContext, InputState, ...)
+    ├── core/                     # Simulation, loop, physics, stats, terrain & level orchestration
+    │   ├── Engine.ts             # Game loop, camera, player combat, shadows, reflections, warm-up
+    │   ├── InputManager.ts       # Cached-rect mouse NDC, keyboard, wheel, one-shot consume APIs
+    │   ├── CollisionSystem.ts    # Multi-cell AABB 2D spatial hash (zero-alloc resolve & overlaps)
+    │   ├── PlayerStats.ts        # HP, stamina, 2-charge double dash, flasks, blight slow
+    │   ├── EnemyManager.ts       # Enemy & clone AI, melee/parry/stagger combat, VFX pools
+    │   ├── InventorySystem.ts    # Equipped weapon/armor + bag; cached getCombatStats()
+    │   ├── ProgressionSystem.ts  # Corruption/Virtue alignment, dialogue buckets & quest state
+    │   ├── LevelManager.ts       # Builds/rebuilds terrain, layers, portals, colliders & enemies
+    │   ├── LevelTheme.ts         # Per-act palettes, lighting directions & weather themes
+    │   ├── TerrainGrid.ts        # Single CPU+GPU terrain & elevation DataTexture source
+    │   ├── world.ts              # Shared world bounds & player collision radius
+    │   └── types.ts              # Shared interfaces (IRenderLayer, FrameContext, InputState)
     │
-    ├── data/               # Static data + asset registry
-    │   ├── AssetRegistry.ts # Enemy archetypes + unified 3D model factories/radius/colliders
-    │   ├── items.ts         # Weapon/armor item definitions (InventorySystem reads these)
-    │   ├── levelTypes.ts    # Serialization types (LevelData, PlacedEntity, EntityKind)
-    │   └── dialogue.json    # NPC dialogue buckets (quest/alignment-driven)
+    ├── combat/
+    │   └── HazardPool.ts         # Pooled Touhou danmaku (256 orbs), beams, Sun-Clock, meteors, rings
     │
-    ├── rendering/          # All visual layers + shaders
-    │   ├── GlyphAtlas.ts   # Character atlas texture + getIndex()
-    │   ├── AsciiPostProcess.ts # Screen-space quantizer (sRGB curve) + depth/grass/weather compositing
-    │   ├── GroundLayer.ts  # Forest-floor shader (warm earth path, slate contours, moss)
-    │   ├── WaterLayer.ts   # High-res mirror water: reflected moon/clouds, wading ripples, blight
-    │   ├── GrassLayer.ts   # Razor-sharp depth-tested 3D blades + wildflower specks
-    │   ├── ForestLayer.ts  # Procedural 3D trees + wind sway + trunk colliders
-    │   ├── BuildingLayer.ts # Legacy ASCII building sprites with emissive windows
-    │   ├── WorldModelsLayer.ts # Unified 3D models (buildings/NPCs/shrines/nodes/props) + lights
-    │   ├── WeatherLayer.ts # Rain, fireflies/spores, drifting petals (post-composite overlay)
-    │   ├── Player3D.ts     # 3D traveler model + offscreen HUD portrait
-    │   ├── EnemyLayer.ts   # 3D enemies + glowing projectile spheres
-    │   ├── Weapon.ts       # 3D sword attached to the player's hand pivot
-    │   ├── Characters.ts   # 3D character model factories (player + NPCs)
-    │   ├── Enemies.ts      # 3D enemy model factories (stalker / spitter / sentinel)
-    │   ├── Weapons.ts      # 3D weapon model factories (iron sword / lantern blade)
-    │   ├── Buildings.ts    # 3D building model factories
-    │   ├── Nature.ts       # 3D nature-prop model factories (trees/boulders/clutter)
-    │   ├── Progression.ts  # 3D progression model factories (poison node / light shrine)
-    │   └── modelUtils.ts   # Dispose / shadow-flag helpers for model subtrees
+    ├── enemies/
+    │   ├── BossController.ts     # Unified multi-phase boss AI, stance/combo branching & posture
+    │   └── BossRoster.ts         # Declarative movesets & phases for all 5 campaign bosses
+    │
+    ├── world/
+    │   ├── LevelDefinitions.ts   # Canonical Acts I–V configs, palettes, V2 overrides, bosses & boons
+    │   └── ProceduralWorldGen.ts # Seeded guided-valley terrain, rivers, pads, groves & mini-dungeons
+    │
+    ├── data/
+    │   ├── AssetRegistry.ts      # Enemy archetypes, 3D model factories, colliders & custom PNGs
+    │   ├── items.ts              # Weapon & armor item definitions
+    │   ├── levelTypes.ts         # Serialized LevelData, PlacedEntity & CustomPngAsset schemas
+    │   ├── dialogue.json         # NPC, shrine & boss dialogue tables
+    │   └── deathQuotes.json      # Contextual death-screen quotes
+    │
+    ├── rendering/                # V2.2 multi-tier ASCII pipeline, shaders & 3D procedural models
+    │   ├── AsciiPostProcess.ts   # Multi-pass RT pipeline, split grid-lock compositor, dual bloom
+    │   ├── GlyphAtlas.ts         # Density-ordered multi-row character atlas CanvasTexture
+    │   ├── V2RenderConfig.ts     # V2.2 lookdev config schema & per-level defaults
+    │   ├── ProceduralNormals.ts  # Seamless procedural normal maps + V2 surface shader patching
+    │   ├── GroundLayer.ts        # Shadow-receiving smooth ground terrain shader
+    │   ├── WaterLayer.ts         # Mirror water shader, reflections, rock eddies & 32-node wakes
+    │   ├── GrassLayer.ts         # Depth-tested typographic grass blades & wildflowers
+    │   ├── ForestLayer.ts        # Procedural pine/oak/blight trees & typographic spire canopies
+    │   ├── WeatherLayer.ts       # Instanced rain/spores/petals + half-res drifting FBM mist
+    │   ├── RuinsAndRocks.ts      # Batched static architecture, rocks & off-map mini-dungeon kits
+    │   ├── WorldModelsLayer.ts   # Unified 3D buildings, NPCs, shrines, nodes, props & torches
+    │   ├── SunSealPortal.ts      # Boss-victory progression portal VFX
+    │   ├── ArticulatedRig.ts     # Hierarchical procedural humanoid rig & Ronin flow kinematics
+    │   ├── Player3D.ts           # Traveler rig, slash arc VFX & throttled 64×64 HUD portrait
+    │   ├── Weapon.ts             # Hand-mounted player odachi/lantern blade & parry flash
+    │   ├── EnemyLayer.ts         # Enemy/boss rigs, Blight Clones, Sun-Banner, sparks & shockwaves
+    │   ├── Characters.ts         # Traveler & NPC procedural models
+    │   ├── Enemies.ts            # Regular enemy & boss model factories
+    │   ├── Weapons.ts            # Procedural sword/weapon model factories
+    │   ├── Buildings.ts          # Cottage, dock, ruin & village prop builders
+    │   ├── BuildingLayer.ts      # Legacy ASCII building sprite layer
+    │   ├── Nature.ts             # Tree/boulder/deadwood geometry builders
+    │   ├── Progression.ts        # Poison Node & Light Shrine 3D builders
+    │   ├── Lvl1.ts / Lvl2.ts     # Legacy level geometry helpers
+    │   └── modelUtils.ts         # Subtree disposal & shadow-flag utilities
     │
     ├── ui/
-    │   ├── Hud.ts          # Sidebar: portrait, vitals, abilities, [I] button, toasts
-    │   ├── DialogueBox.ts  # Bottom-center dialogue overlay
-    │   └── InventoryModal.ts # Gear & Bag + Quests overlay (toggled with I / Tab)
+    │   ├── Hud.ts                # Dirty-checked sidebar HUD, portrait, dash pips, boss & posture bars
+    │   ├── InventoryModal.ts     # Right-docked 4-tab Tuning Drawer, preset exporter & PNG/JSON tools
+    │   ├── DialogueBox.ts        # Bottom-center interactive dialogue box
+    │   ├── StartScreen.ts        # Title screen & Act selector
+    │   ├── DeathScreen.ts        # Contextual death overlay with retry / main menu
+    │   └── VictoryScreen.ts      # End-of-run completion timer & claimed boons summary
     │
-    ├── editor/             # Dev-only level editor (tree-shaken out of prod by Vite)
+    ├── editor/                   # Dev-only level editor (tree-shaken in prod)
     │   ├── EditorController.ts
     │   ├── EditorPanel.ts
     │   └── editorTypes.ts
     │
     └── tools/
-        └── pngToAscii.ts   # CLI: PNG → ASCII-prop JSON (uses sharp)
+        └── pngToAscii.ts         # CLI PNG -> ASCII-prop JSON converter
 ```
 
 ---
 
-## Key concepts & gotchas (for future sessions)
+## Key Engineering Conventions & Gotchas
 
-### Coordinate system & layering
-- Tilted 3/4 **orthographic** camera, high above and to the south, looking down-north
-  (`CAMERA_HEIGHT` / `CAMERA_BACK` in `Engine.ts`). `Engine.viewHeight` (default 26) is the
-  world-space height; scroll-zoom clamps it to `[18, 36]`.
-- The ground is a ±30-unit square; the playable clearing is clamped to a ~19-unit radius
-  (`WORLD_BOUNDS` in `world.ts`). The player's collision radius is `PLAYER_RADIUS = 0.42`.
-- **Depth is real hardware Z**, not a hand-sorted band. Gameplay `(x, y)` maps to 3D
-  `(x, 0, -y)`, and the tilted camera + depth buffer make trees, buildings and the player
-  occlude each other and the grass correctly. The composite order each frame is:
-  ASCII-quantized world → depth-tested grass → weather → editor overlay.
-
-### Terrain is a single source of truth
-The river, blight and footpath/clearing fields live in **`TerrainGrid`** (the single CPU + GPU
-source of truth). `LevelManager` serializes it as base64 in `LevelData` and rebuilds the
-ground/grass/water layers and colliders from it, so reshaping terrain no longer requires
-hand-syncing multiple copies.
-
-### Entities & colliders
-`LevelManager.buildWorldModelPlacements()` turns every non-enemy `PlacedEntity` that is a 3D
-model asset into a `WorldModelPlacement` (a `THREE.Group` + colliders from `AssetRegistry`),
-and `rebuildColliders()` wires tree/building/model/boulder colliders into `CollisionSystem`.
-Enemies are owned separately by `EnemyManager` (spawned from placed `enemy` entities).
-
-### Combat & enemies
-`EnemyManager` owns every live enemy and projectile and reads the player position from the
-engine. Enemy archetypes (`blight_stalker` melee, `spore_spitter` ranged, `blight_sentinel`
-mini-boss) are defined in `AssetRegistry`; their 3D models come from `Enemies.ts` and are
-rendered directly by `EnemyLayer` (with emissive hit-flash/telegraph pulses and glowing
-projectile spheres). Sword damage, reach and arc come from the equipped weapon
-(`InventorySystem.getCombatStats()`), and `EnemyLayer` scales the Blight Stalker up.
-
-### The character is two separate things
-- **Body/aim** — `Player3D` places the 3D traveler model at `(x, 0, -y)` and rotates it to
-  face the cursor (`atan2(aimX, -aimY)`).
-- **Sword** — `Weapon` attaches a 3D sword model to the player's raised `handPivot`; it lays
-  flat (`rotation.x = -PI/2`) and sweeps around Y on a swing. The sword's combat aim angle
-  uses the `atan2(aimX, aimY)` convention, so it and the body use different negations.
-
-### HUD portrait read-back
-`Player3D.renderPortrait()` renders a second traveler rig into a 64×64 offscreen target and
-reads it back with `readRenderTargetPixels`. `gl.readPixels` is **bottom-up** while
-`putImageData` is **top-down**, so `Hud.drawPortrait` flips the rows. There is an intentional
-1-frame lag (the portrait shows the previous frame's render).
-
-### Multi-pass rendering (don't regress the clear order)
-`AsciiPostProcess.render` draws several passes into one frame with `renderer.autoClear`
-disabled and every clear explicit. Two things are easy to get wrong:
-- **Clear order matters.** `sceneRT` and the screen are cleared with `clear(true, true, true)`
-  before the ASCII pass; the depth prepass clears depth **only** (`clearDepth()`), and the
-  grass/weather/overlay passes clear nothing.
-- **`scene.background` as a `Color` forces a clear.** three.js sets `forceClear` for a Color
-  background, so re-rendering `worldScene` (whose background is black) would wipe the colour
-  buffer even with `autoClear = false`. The depth prepass temporarily nulls
-  `worldScene.background` so the ASCII result survives underneath the grass/weather overlays.
-
-### TypeScript gotchas (this repo is strict)
-- `noUnusedLocals` / `noUnusedParameters` — dead code fails `tsc`.
-- `verbatimModuleSyntax` — type-only imports **must** use `import type { ... }`.
-- `erasableSyntaxOnly` — **no** enums, namespaces, or constructor parameter properties.
-  Declare class fields, then assign them in the constructor (as the existing code does).
-
-### The `pngToAscii` tool
-`npx tsx src/tools/pngToAscii.ts <input.png> <out.json> [targetWidth]` converts an image to
-an ASCII-prop JSON. It needs `sharp` (already a devDependency).
+- **Strict TypeScript (`tsconfig.json`)**:
+  - `verbatimModuleSyntax: true` — type-only imports **must** use `import type { ... }`.
+  - `erasableSyntaxOnly: true` — **no** `enum`, `namespace`, or constructor parameter properties (`private x` in constructor signatures). Declare class fields explicitly.
+  - `noUnusedLocals` & `noUnusedParameters` — unused variables/parameters fail `tsc`.
+- **Coordinate System**: Gameplay 2D `(x, y)` maps to Three.js 3D `(x, groundY, -y)` with north along `-Z`.
+- **Multi-Pass Clear Order (`AsciiPostProcess`)**: `renderer.autoClear` is disabled and every clear is explicit. `worldScene.background` is temporarily set to `null` during offscreen passes so Three.js's `forceClear` does not wipe color buffers during depth prepasses.
+- **Luminance Clamping**: Combat VFX, blades, and emissives stay clamped at `<= 1.1` linear luminance so Karis-weighted white bloom remains crisp without blowing out ASCII glyphs.

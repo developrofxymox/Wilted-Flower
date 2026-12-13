@@ -53,8 +53,18 @@ export interface Enemy {
   strikeRange: number;
   /** Combo step tracker for multi-hit regular archetypes (e.g. colonnade_lancer 2-hit cadence). */
   comboStep?: number;
+  /** Alternating swing direction (+1 forehand / -1 backhand) for smooth melee combos. */
+  swingDir?: 1 | -1;
+  /** True when winding up straight out of a chained strike follow-through. */
+  isChainedSwing?: boolean;
+  /** Last melee/cast animation kind (drives smooth follow-through during recovery). */
+  lastAttackAnim?: 'slash' | 'thrust' | 'spiral_cast';
+  /** Duration of the active recovery window (drives smooth follow-through progress). */
+  recoverDuration?: number;
   /** Cast counter for ash_caster (alternates occasional crimson bolts on Level 4). */
   castCount?: number;
+  /** True when the current queued ranged cast (ash_caster) is parryable Electric Cyan vs unparryable Deep Crimson. */
+  nextCastParryable?: boolean;
   /** Per-mage blink-teleport cooldown (max 1 blink every 5.0s for ash_caster). */
   teleportCooldown?: number;
   /** Duration of the active telegraph windup (drives smooth ArticulatedRig windup progress). */
@@ -111,10 +121,15 @@ export interface EnemyProjectile {
   vx: number;
   vy: number;
   life: number;
+  maxLife: number;
   damage: number;
   radius: number;
   /** True for the Ronin's golden crescent wave (rendered as a slash). */
   golden?: boolean;
+  /** Smooth dissipation fade on impact/expiry instead of popping away. */
+  fading?: boolean;
+  fadeTimer?: number;
+  fadeDuration?: number;
 }
 
 export interface FriendlyProjectile {
@@ -123,8 +138,12 @@ export interface FriendlyProjectile {
   vx: number;
   vy: number;
   life: number;
+  maxLife: number;
   damage: number;
   radius: number;
+  fading?: boolean;
+  fadeTimer?: number;
+  fadeDuration?: number;
 }
 
 /** A transient bright parry clash ring centered on the blade clash point. */
@@ -470,26 +489,28 @@ export class EnemyManager implements HazardEnemyBridge {
     enemy.kbx += hitDirX * ENEMY_KNOCKBACK;
     enemy.kby += hitDirZ * ENEMY_KNOCKBACK;
 
-    if (enemy.bossController) {
-      this.bossCtxScratch.playerX = this.engine.playerPos.x;
-      this.bossCtxScratch.playerZ = this.engine.playerPos.y;
-      enemy.bossController.addPostureDamage(
-        postureDamage,
-        enemy,
-        enemy.x - hitDirX,
-        enemy.y - hitDirZ,
-        this.bossCtxScratch,
-      );
-    } else if (enemy.assetId === 'the_ronin') {
-      enemy.staggerTimer = Math.max(enemy.staggerTimer, 0.45);
-      enemy.vx = 0;
-      enemy.vy = 0;
-    } else {
-      // Deflected bolts cleanly stagger regular mobs & interrupt casts.
-      enemy.staggerTimer = Math.max(enemy.staggerTimer, 1.2);
-      enemy.state = 'idle';
-      enemy.vx = 0;
-      enemy.vy = 0;
+    if (enemy.hp > 0) {
+      if (enemy.bossController) {
+        this.bossCtxScratch.playerX = this.engine.playerPos.x;
+        this.bossCtxScratch.playerZ = this.engine.playerPos.y;
+        enemy.bossController.addPostureDamage(
+          postureDamage,
+          enemy,
+          enemy.x - hitDirX,
+          enemy.y - hitDirZ,
+          this.bossCtxScratch,
+        );
+      } else if (enemy.assetId === 'the_ronin') {
+        enemy.staggerTimer = Math.max(enemy.staggerTimer, 0.45);
+        enemy.vx = 0;
+        enemy.vy = 0;
+      } else {
+        // Deflected bolts cleanly stagger regular mobs & interrupt casts.
+        enemy.staggerTimer = Math.max(enemy.staggerTimer, 1.2);
+        enemy.state = 'idle';
+        enemy.vx = 0;
+        enemy.vy = 0;
+      }
     }
 
     this.spawnClashSpark(enemy.x, enemy.y, enemy.x - hitDirX * 0.4, enemy.y - hitDirZ * 0.4);
@@ -551,10 +572,68 @@ export class EnemyManager implements HazardEnemyBridge {
     this.engine.hazardPool.clearRotatingBeams();
   }
 
+  /** True when the current level's boss is alive and engaged/aggroed in combat (used for per-boss death tracking). */
+  public isBossAggroed(): boolean {
+    const boss = this.getBoss();
+    if (!boss || boss.hp <= 0) return false;
+    if (boss.bossController) {
+      const st = boss.bossController.currentState;
+      return st !== 'standoff' && st !== 'idle';
+    }
+    if (boss.assetId === 'the_ronin') {
+      return (boss.roninPhase ?? 0) > 0;
+    }
+    return boss.state !== 'idle';
+  }
+
+  /**
+   * Cleanly reset the active level's boss back to its center-arena `'standoff'` state at full HP
+   * for instant Ember Brazier boss-door respawns (zero level rebuild, keeps claimed boons intact).
+   */
+  public resetBossToStandoff(arenaX: number, arenaZ: number): void {
+    this.clearBossSummons();
+    this.projectiles.length = 0;
+    this.friendly.length = 0;
+    for (let i = 0; i < this.shockwaves.length; i++) {
+      this.shockwaves[i].active = false;
+    }
+    const boss = this.getBoss();
+    if (!boss) return;
+    boss.x = arenaX;
+    boss.y = arenaZ;
+    boss.vx = 0;
+    boss.vy = 0;
+    boss.kbx = 0;
+    boss.kby = 0;
+    boss.hp = boss.maxHp;
+    boss.state = 'idle';
+    boss.stateTimer = 0;
+    boss.staggerTimer = 0;
+    boss.stunTimer = 0;
+    boss.hitFlashTimer = 0;
+    boss.hitFlinchTimer = 0;
+    boss.attackHitRadius = 0;
+    boss.lastHitSwingId = -1;
+    boss.comboStep = 0;
+    boss.roninHits = 0;
+    boss.roninHitsTimer = 0;
+    boss.roninInvuln = 0;
+    boss.roninBarrage = 0;
+    boss.roninPunish = 0;
+    if (boss.bossController) {
+      boss.bossController.reset();
+    } else if (boss.assetId === 'the_ronin') {
+      boss.roninPhase = 0;
+      boss.roninMove = undefined;
+      boss.roninGlow = 0;
+    }
+  }
+
   /** The living Castle Warden / Ronin boss, or undefined when dead / absent. */
   getBoss(): Enemy | undefined {
     for (let i = 0; i < this.enemies.length; i++) {
-      if (this.enemies[i].group === 'boss') return this.enemies[i];
+      const e = this.enemies[i];
+      if (e.group === 'boss' && e.hp > 0) return e;
     }
     return undefined;
   }
@@ -588,7 +667,8 @@ export class EnemyManager implements HazardEnemyBridge {
   /** True while any enemy in the given quest group is still alive. */
   hasAliveGroup(group: string): boolean {
     for (let i = 0; i < this.enemies.length; i++) {
-      if (this.enemies[i].group === group) return true;
+      const e = this.enemies[i];
+      if (e.group === group && e.hp > 0) return true;
     }
     return false;
   }
@@ -683,7 +763,11 @@ export class EnemyManager implements HazardEnemyBridge {
     this.updateFriendlyProjectiles(dt);
     this.updateEffectsOnly(dt);
 
-    // Compact dead enemies in-place (zero per-frame array allocation).
+    this.compactDeadEnemies();
+  }
+
+  /** Compact any enemies whose HP reached <= 0 in-place (zero heap allocations). */
+  public compactDeadEnemies(): void {
     let write = 0;
     for (let i = 0; i < this.enemies.length; i++) {
       if (this.enemies[i].hp > 0) {
@@ -809,6 +893,7 @@ export class EnemyManager implements HazardEnemyBridge {
       vx: (dx / d) * PROJECTILE_SPEED,
       vy: (dy / d) * PROJECTILE_SPEED,
       life: PROJECTILE_LIFE,
+      maxLife: PROJECTILE_LIFE,
       damage,
       radius: PROJECTILE_RADIUS,
     });
@@ -817,6 +902,8 @@ export class EnemyManager implements HazardEnemyBridge {
   // --- AI --------------------------------------------------------------------
 
   private updateEnemies(dt: number, px: number, py: number): void {
+    const friction = Math.exp(-5 * dt);
+    const kbDecay = Math.exp(-KNOCKBACK_FRICTION * dt);
     for (const enemy of this.enemies) {
       const archetype = AssetRegistry.getEnemyArchetype(enemy.assetId);
       if (enemy.hitFlashTimer > 0) enemy.hitFlashTimer = Math.max(0, enemy.hitFlashTimer - dt);
@@ -929,12 +1016,10 @@ export class EnemyManager implements HazardEnemyBridge {
         this.engine.collision.resolve(enemy, archetype.radius);
 
         // Friction so lunge / chase velocities ease out instead of sliding forever.
-        const friction = Math.exp(-5 * dt);
         enemy.vx *= friction;
         enemy.vy *= friction;
 
         // High-friction exponential knockback decay: crisp directional shove, clean stop.
-        const kbDecay = Math.exp(-KNOCKBACK_FRICTION * dt);
         enemy.kbx *= kbDecay;
         enemy.kby *= kbDecay;
         if (Math.abs(enemy.kbx) < 0.01 && Math.abs(enemy.kby) < 0.01) {
@@ -1012,7 +1097,7 @@ export class EnemyManager implements HazardEnemyBridge {
             if (shove > 0 && (moveDmg ?? 0) <= 0) {
               // Non-damaging close-range shove (e.g. Ronin Pommel Shove -> Riposte).
               enemy.bossController?.consumeActiveMeleeHit();
-              if (!this.engine.stats.isDashing) {
+              if (!this.engine.stats.isDodgeInvulnerable) {
                 const sdx = px - enemy.x;
                 const sdy = py - enemy.y;
                 const sd = Math.hypot(sdx, sdy);
@@ -1144,10 +1229,11 @@ export class EnemyManager implements HazardEnemyBridge {
    *   or fires a slow crimson blight bolt via HazardPool.
    */
   private updateBlightClones(dt: number, px: number, py: number): void {
-    const friction = Math.exp(-5 * dt);
+    let friction = -1;
     for (let i = 0; i < MAX_BLIGHT_CLONES; i++) {
       const c = this.blightClones[i];
       if (!c.active) continue;
+      if (friction < 0) friction = Math.exp(-5 * dt);
 
       c.lifeTimer -= dt;
       if (c.lifeTimer <= 0) {
@@ -1451,6 +1537,10 @@ export class EnemyManager implements HazardEnemyBridge {
           enemy.stateTimer = windup;
           enemy.telegraphDuration = windup;
           enemy.comboStep = 0;
+          // Alternate forehand/backhand swingDir between consecutive attacks for lively fluid swordplay.
+          enemy.swingDir = enemy.swingDir === 1 ? -1 : 1;
+          enemy.isChainedSwing = false;
+          enemy.lastAttackAnim = id === 'colonnade_lancer' ? 'thrust' : 'slash';
           enemy.vx = 0;
           enemy.vy = 0;
           enemy.kbx = -nx * COIL_PULLBACK_IMPULSE;
@@ -1482,8 +1572,11 @@ export class EnemyManager implements HazardEnemyBridge {
             enemy.vx = -nx * 14.5;
             enemy.vy = -ny * 14.5;
           } else if (id === 'colonnade_lancer' && (enemy.comboStep ?? 0) === 0) {
-            // Colonnade Lancer 2-hit thrust cadence: stab -> 0.22s beat -> deep lunge!
+            // Colonnade Lancer 2-hit thrust cadence: stab -> 0.22s beat -> deep chained lunge!
             enemy.comboStep = 1;
+            enemy.swingDir = enemy.swingDir === 1 ? -1 : 1;
+            enemy.isChainedSwing = true;
+            enemy.lastAttackAnim = 'thrust';
             enemy.state = 'telegraph';
             enemy.stateTimer = 0.22;
             enemy.telegraphDuration = 0.22;
@@ -1491,13 +1584,16 @@ export class EnemyManager implements HazardEnemyBridge {
             enemy.vy = 0;
           } else {
             enemy.comboStep = 0;
+            enemy.isChainedSwing = false;
             enemy.state = 'recover';
-            enemy.stateTimer =
+            const recDur =
               id === 'hollow_husk'
                 ? 0.78
                 : id === 'colonnade_lancer'
                   ? 0.72
                   : RECOVERY_DURATION;
+            enemy.stateTimer = recDur;
+            enemy.recoverDuration = recDur;
             enemy.vx = 0;
             enemy.vy = 0;
           }
@@ -1509,6 +1605,7 @@ export class EnemyManager implements HazardEnemyBridge {
         if (enemy.stateTimer <= 0) {
           enemy.state = 'recover';
           enemy.stateTimer = 0.48;
+          enemy.recoverDuration = 0.48;
           enemy.vx = 0;
           enemy.vy = 0;
         }
@@ -1628,7 +1725,7 @@ export class EnemyManager implements HazardEnemyBridge {
       enemy.telegraphDuration = 0.22;
       enemy.vx = 0;
       enemy.vy = 0;
-      this.spawnShockwave(enemy.x, enemy.y, 0.37, 0.95, 0.90);
+      this.spawnShockwave(enemy.x, enemy.y, 0.494, 0.949, 1.0);
       return;
     }
 
@@ -1660,9 +1757,13 @@ export class EnemyManager implements HazardEnemyBridge {
           enemy.vy = ny * moveSpeed;
         } else {
           // Hold ground (no backward kiting) and begin casting an oblong ghostfire bolt.
+          const nextCastIdx = (enemy.castCount ?? 0) + 1;
+          const isLevel4 = this.engine.getActiveLevelId() === 'act4_colonnade';
+          enemy.nextCastParryable = !(isLevel4 && nextCastIdx % 3 === 0);
           enemy.state = 'telegraph';
           enemy.stateTimer = archetype.telegraphTime;
           enemy.telegraphDuration = archetype.telegraphTime;
+          enemy.lastAttackAnim = 'spiral_cast';
           enemy.vx = 0;
           enemy.vy = 0;
         }
@@ -1702,6 +1803,8 @@ export class EnemyManager implements HazardEnemyBridge {
           );
           enemy.state = 'recover';
           enemy.stateTimer = archetype.attackCooldown;
+          enemy.recoverDuration = archetype.attackCooldown;
+          enemy.lastAttackAnim = 'spiral_cast';
         }
         break;
 
@@ -1769,13 +1872,17 @@ export class EnemyManager implements HazardEnemyBridge {
     enemy.kby = 0;
     this.engine.collision.resolve(enemy, archetype.radius);
 
-    // Arrival spectral burst + 5.0s blink cooldown -> immediately begin casting.
-    this.spawnShockwave(enemy.x, enemy.y, 0.37, 0.95, 0.90);
+    // Arrival Electric Cyan spectral burst + 5.0s blink cooldown -> immediately begin casting.
+    this.spawnShockwave(enemy.x, enemy.y, 0.494, 0.949, 1.0);
     this.spawnClashSpark(enemy.x, enemy.y, enemy.x, enemy.y);
     enemy.teleportCooldown = 5.0;
+    const nextCastIdx = (enemy.castCount ?? 0) + 1;
+    const isLevel4 = this.engine.getActiveLevelId() === 'act4_colonnade';
+    enemy.nextCastParryable = !(isLevel4 && nextCastIdx % 3 === 0);
     enemy.state = 'telegraph';
     enemy.stateTimer = archetype.telegraphTime;
     enemy.telegraphDuration = archetype.telegraphTime;
+    enemy.lastAttackAnim = 'spiral_cast';
   }
 
   private updateRangedEnemy(
@@ -1822,6 +1929,8 @@ export class EnemyManager implements HazardEnemyBridge {
           this.spawnProjectile(enemy.x, enemy.y, px, py, archetype.damage);
           enemy.state = 'recover';
           enemy.stateTimer = archetype.attackCooldown;
+          enemy.recoverDuration = archetype.attackCooldown;
+          enemy.lastAttackAnim = 'spiral_cast';
         }
         break;
 
@@ -1882,7 +1991,7 @@ export class EnemyManager implements HazardEnemyBridge {
       if (!this.roninPhase2Pending) {
         this.roninPhase2Pending = true;
         enemy.hp = enemy.maxHp * 0.5; // clamp for the transition beat
-        this.projectiles = []; // clear active hostile projectiles
+        this.projectiles.length = 0; // clear active hostile projectiles
         enemy.vx = 0;
         enemy.vy = 0;
         enemy.state = 'phase_transition';
@@ -2130,10 +2239,12 @@ export class EnemyManager implements HazardEnemyBridge {
     }
   }
 
+  private static readonly RONIN_P1_MOVES = ['draw', 'crescent', 'twin'] as const;
+
   /** Choose the next phase-1 move and begin its telegraph (resets anti-spam). */
   private beginRoninAttack(enemy: Enemy): void {
     this.resetRoninHits(enemy);
-    const moves = ['draw', 'crescent', 'twin'];
+    const moves = EnemyManager.RONIN_P1_MOVES;
     enemy.attackVariant = ((enemy.attackVariant ?? 0) + 1) % moves.length;
     const move = moves[enemy.attackVariant];
 
@@ -2254,6 +2365,7 @@ export class EnemyManager implements HazardEnemyBridge {
       vx: dirX * RONIN_WAVE_SPEED,
       vy: dirY * RONIN_WAVE_SPEED,
       life: RONIN_WAVE_LIFE,
+      maxLife: RONIN_WAVE_LIFE,
       damage: RONIN_WAVE_DAMAGE,
       radius: RONIN_WAVE_RADIUS,
       golden: true,
@@ -2537,25 +2649,52 @@ export class EnemyManager implements HazardEnemyBridge {
   }
 
   private updateProjectiles(dt: number, px: number, py: number): void {
+    const fadeDrag = Math.exp(-9.0 * dt);
     let write = 0;
     for (let i = 0; i < this.projectiles.length; i++) {
       const p = this.projectiles[i];
-      p.x += p.vx * dt;
-      p.y += p.vy * dt;
-      p.life -= dt;
+      let consumed = false;
 
-      let consumed = p.life <= 0;
-      if (!consumed) {
-        const d = Math.hypot(px - p.x, py - p.y);
-        if (this.engine.isParryActive() && d < DEFLECT_RANGE) {
-          this.deflectProjectile(p);
+      if (p.fading) {
+        p.vx *= fadeDrag;
+        p.vy *= fadeDrag;
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.fadeTimer = (p.fadeTimer ?? 0) - dt;
+        if (p.fadeTimer <= 0) consumed = true;
+      } else {
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.life -= dt;
+
+        if (p.life <= 0) {
           consumed = true;
-        } else if (d < PLAYER_RADIUS + p.radius) {
-          consumed = true;
-          if (this.engine.stats.takeDamage(p.damage)) {
-            const kd = d || 1;
-            this.engine.applyPlayerKnockback(((px - p.x) / kd) * PLAYER_KNOCKBACK, ((py - p.y) / kd) * PLAYER_KNOCKBACK);
-            this.engine.triggerShake(0.22);
+        } else if (this.engine.collision.overlaps(p.x, p.y, p.radius * 0.5)) {
+          p.fading = true;
+          p.fadeDuration = 0.24;
+          p.fadeTimer = 0.24;
+          p.vx *= 0.22;
+          p.vy *= 0.22;
+        } else {
+          const fadeWindow = Math.min(0.45, p.maxLife * 0.35);
+          const lifeFade = fadeWindow > 0.001 && p.life < fadeWindow ? p.life / fadeWindow : 1.0;
+          if (lifeFade > 0.22) {
+            const d = Math.hypot(px - p.x, py - p.y);
+            if (this.engine.isParryActive() && d < DEFLECT_RANGE) {
+              this.deflectProjectile(p);
+              consumed = true;
+            } else if (!this.engine.stats.isDodgeInvulnerable && d < PLAYER_RADIUS + p.radius) {
+              p.fading = true;
+              p.fadeDuration = 0.22;
+              p.fadeTimer = 0.22;
+              p.vx *= 0.18;
+              p.vy *= 0.18;
+              if (this.engine.stats.takeDamage(p.damage)) {
+                const kd = d || 1;
+                this.engine.applyPlayerKnockback(((px - p.x) / kd) * PLAYER_KNOCKBACK, ((py - p.y) / kd) * PLAYER_KNOCKBACK);
+                this.engine.triggerShake(0.22);
+              }
+            }
           }
         }
       }
@@ -2587,6 +2726,7 @@ export class EnemyManager implements HazardEnemyBridge {
       vx: dx * FRIENDLY_PROJECTILE_SPEED,
       vy: dy * FRIENDLY_PROJECTILE_SPEED,
       life: FRIENDLY_PROJECTILE_LIFE,
+      maxLife: FRIENDLY_PROJECTILE_LIFE,
       damage: DEFLECT_DAMAGE,
       radius: FRIENDLY_PROJECTILE_RADIUS,
     });
@@ -2597,31 +2737,54 @@ export class EnemyManager implements HazardEnemyBridge {
   }
 
   private updateFriendlyProjectiles(dt: number): void {
+    const fadeDrag = Math.exp(-9.0 * dt);
     let write = 0;
     for (let i = 0; i < this.friendly.length; i++) {
       const f = this.friendly[i];
-      f.x += f.vx * dt;
-      f.y += f.vy * dt;
-      f.life -= dt;
+      let consumed = false;
 
-      let consumed = f.life <= 0;
-      if (!consumed) {
-        for (let eIdx = 0; eIdx < this.enemies.length; eIdx++) {
-          const enemy = this.enemies[eIdx];
-          if (enemy.roninInvuln !== undefined && enemy.roninInvuln > 0) continue;
-          const archetype = AssetRegistry.getEnemyArchetype(enemy.assetId);
-          const d = Math.hypot(enemy.x - f.x, enemy.y - f.y);
-          if (d < archetype.radius + f.radius) {
-            enemy.hp -= f.damage;
-            enemy.hitFlashTimer = ENEMY_HIT_FLASH_DURATION;
-            // A deflected crescent briefly interrupts the Ronin's rhythm.
-            if (enemy.assetId === 'the_ronin') {
-              enemy.staggerTimer = Math.max(enemy.staggerTimer, 0.35);
-              enemy.vx = 0;
-              enemy.vy = 0;
+      if (f.fading) {
+        f.vx *= fadeDrag;
+        f.vy *= fadeDrag;
+        f.x += f.vx * dt;
+        f.y += f.vy * dt;
+        f.fadeTimer = (f.fadeTimer ?? 0) - dt;
+        if (f.fadeTimer <= 0) consumed = true;
+      } else {
+        f.x += f.vx * dt;
+        f.y += f.vy * dt;
+        f.life -= dt;
+
+        if (f.life <= 0) {
+          consumed = true;
+        } else if (this.engine.collision.overlaps(f.x, f.y, f.radius * 0.5)) {
+          f.fading = true;
+          f.fadeDuration = 0.22;
+          f.fadeTimer = 0.22;
+          f.vx *= 0.2;
+          f.vy *= 0.2;
+        } else {
+          for (let eIdx = 0; eIdx < this.enemies.length; eIdx++) {
+            const enemy = this.enemies[eIdx];
+            if (enemy.roninInvuln !== undefined && enemy.roninInvuln > 0) continue;
+            const archetype = AssetRegistry.getEnemyArchetype(enemy.assetId);
+            const d = Math.hypot(enemy.x - f.x, enemy.y - f.y);
+            if (d < archetype.radius + f.radius) {
+              enemy.hp -= f.damage;
+              enemy.hitFlashTimer = ENEMY_HIT_FLASH_DURATION;
+              // A deflected crescent briefly interrupts the Ronin's rhythm.
+              if (enemy.assetId === 'the_ronin') {
+                enemy.staggerTimer = Math.max(enemy.staggerTimer, 0.35);
+                enemy.vx = 0;
+                enemy.vy = 0;
+              }
+              f.fading = true;
+              f.fadeDuration = 0.22;
+              f.fadeTimer = 0.22;
+              f.vx *= 0.16;
+              f.vy *= 0.16;
+              break;
             }
-            consumed = true;
-            break;
           }
         }
       }
@@ -2762,10 +2925,11 @@ export class EnemyManager implements HazardEnemyBridge {
 
   /** Advance pre-allocated radial parry sparks with crisp air drag + gravity (zero allocations). */
   private updateParrySparks(dt: number): void {
-    const drag = Math.exp(-6.5 * dt);
+    let drag = -1;
     for (let i = 0; i < this.parrySparks.length; i++) {
       const sp = this.parrySparks[i];
       if (!sp.active) continue;
+      if (drag < 0) drag = Math.exp(-6.5 * dt);
       sp.age += dt;
       if (sp.age >= sp.life) {
         sp.active = false;

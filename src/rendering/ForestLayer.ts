@@ -3,7 +3,7 @@ import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js
 import type { FrameContext, IRenderLayer } from '../core/types';
 import type { TerrainGrid } from '../core/TerrainGrid';
 import { buildGnarledBlightTreeGeometry } from './Nature';
-import { applyV2SurfacePatch, untrackV2Materials } from './ProceduralNormals';
+import { applyV2SurfacePatch, untrackV2Material, untrackV2Materials } from './ProceduralNormals';
 import { V2_RENDER_DEFAULTS, type V2RenderConfig } from './V2RenderConfig';
 
 export type TreeKind = 'pine' | 'oak' | 'wilted';
@@ -428,6 +428,7 @@ const SPIRE_FRAGMENT_SHADER = /* glsl */ `
   uniform float uPlayerAuraRadius;
   uniform float uPlayerAuraIntensity;
   uniform float uSilverTreeContour;
+  uniform vec3 uTreeFoliageColor;
 
   varying vec2 vUv;
   varying float vHeightNorm;
@@ -444,11 +445,10 @@ const SPIRE_FRAGMENT_SHADER = /* glsl */ `
     float a = texture2D(uSpireAtlas, atlasUv).a;
     if (a < 0.36) discard;
 
-    // Deep forest-black interior (#040d08), muted moonlit pine mid-layers (#1c4430),
-    // and smooth clamped silver-green rim (#6ea88b) only along the moon-facing contour.
-    vec3 colInterior = vec3(0.0157, 0.0510, 0.0314); // #040d08
-    vec3 colMid      = vec3(0.1098, 0.2667, 0.1882); // #1c4430
-    vec3 colRim      = vec3(0.4314, 0.6588, 0.5451); // #6ea88b
+    // Deep forest interior, mid-layer canopy, and moonlit contour rim driven live by uTreeFoliageColor.
+    vec3 colMid      = uTreeFoliageColor;
+    vec3 colInterior = uTreeFoliageColor * 0.16;
+    vec3 colRim      = mix(uTreeFoliageColor * 1.95 + vec3(0.12), vec3(0.55, 0.72, 0.64), 0.25);
 
     float radialMix = smoothstep(0.12, 0.92, vRadialNorm);
     float vertShade = mix(0.68, 1.08, smoothstep(0.0, 0.85, vHeightNorm)) * mix(0.84, 1.06, vUv.y);
@@ -635,6 +635,7 @@ export class ForestLayer implements IRenderLayer {
         uPlayerAuraRadius: { value: config.playerAuraRadius },
         uPlayerAuraIntensity: { value: config.playerAuraIntensity },
         uSilverTreeContour: { value: config.silverTreeContour },
+        uTreeFoliageColor: { value: new THREE.Color('#2c5c3e') },
       },
       side: THREE.DoubleSide,
       transparent: false,
@@ -669,6 +670,15 @@ export class ForestLayer implements IRenderLayer {
     (this.canopyMaterial.uniforms.uKeyLightDir.value as THREE.Vector3).copy(dir).normalize();
   }
 
+  /** Live-update Tree Foliage / Canopy and Tree Bark / Trunk colours (Palette Studio). */
+  public setTreeColors(foliageHex: string, barkHex: string): void {
+    const foliageCol = this.canopyMaterial.uniforms.uTreeFoliageColor.value as THREE.Color;
+    foliageCol.set(foliageHex);
+    this.coreMat.color.copy(foliageCol).multiplyScalar(0.18);
+    this.trunkMat.color.set(barkHex);
+    this.blightMat.color.set(barkHex).multiplyScalar(0.75);
+  }
+
   public update(ctx: FrameContext): void {
     this.canopyMaterial.uniforms.uTime.value = ctx.elapsed;
     (this.canopyMaterial.uniforms.uPlayerPos.value as THREE.Vector3).set(
@@ -680,6 +690,8 @@ export class ForestLayer implements IRenderLayer {
 
   public dispose(): void {
     untrackV2Materials(this.object3D);
+    untrackV2Material(this.trunkMat);
+    untrackV2Material(this.blightMat);
     this.disposeDynamicResources();
     this.object3D.clear();
     this.canopyObject3D.clear();
