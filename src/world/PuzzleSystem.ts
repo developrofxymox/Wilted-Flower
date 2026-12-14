@@ -22,6 +22,8 @@ export interface PuzzleCallbacks {
   onSpawnShockwave(x: number, y: number, r: number, g: number, b: number): void;
   onSpawnHitSparks(x: number, y: number, h: number, dx: number, dy: number, count: number): void;
   onSpawnParryOrb(x: number, z: number, vx: number, vz: number): void;
+  onSpawnCrimsonFan?: (x: number, z: number, dirX: number, dirZ: number) => void;
+  onSpawnGroundHazard?: (x: number, z: number, radius: number) => void;
   onClearTrialOrbs(): void;
   onSealClaimed(seal: SealKey): void;
   onL2GloomPurged(): void;
@@ -32,6 +34,7 @@ export interface PuzzleCallbacks {
 
 type OutdoorPuzzleKind = 'none' | 'moon_lanterns' | 'blight_totems';
 type DungeonPuzzleKind = 'none' | 'frostbound_seed' | 'waking_root';
+type PillarChargeLevel = 0 | 1 | 2;
 
 interface OutdoorNodeSlot {
   active: boolean;
@@ -39,6 +42,7 @@ interface OutdoorNodeSlot {
   z: number;
   groundY: number;
   solvedState: boolean;
+  burnTimer: number;
   hitFlash: number;
   reformFlash: number;
   lastSwingId: number;
@@ -61,8 +65,9 @@ interface DungeonPillarSlot {
   active: boolean;
   x: number;
   z: number;
-  charged: boolean;
+  chargeLevel: PillarChargeLevel;
   lockedPermanent: boolean;
+  decayTimer: number;
   flashTimer: number;
   errorFlashTimer: number;
   lastSwingId: number;
@@ -73,20 +78,46 @@ interface DungeonPillarSlot {
   ringMat: THREE.MeshBasicMaterial;
 }
 
-const OUTDOOR_NODE_COUNT = 3;
-const DUNGEON_PILLAR_COUNT = 3;
+const OUTDOOR_NODE_COUNT = 5;
+const DUNGEON_PILLAR_COUNT = 5;
 
+// L1 Outdoor: The Five Moon-Lanterns (Wind-Snuff Trial).
+const L1_LANTERN_FRACTIONS: readonly number[] = [0.14, 0.32, 0.50, 0.68, 0.86];
+const L1_LANTERN_OFFSET_X = 2.45;
 const TORCH_IGNITE_RANGE = 3.2;
-const BLIGHT_WINDOW_DURATION = 7.0;
+const MOON_LANTERN_BURN_DURATION = 13.5;
+const MOON_LANTERN_WARN_DURATION = 3.5;
 
-const L1_ORB_INTERVAL = 2.2;
-const L1_ORB_SPEED = 6.2;
-const L1_MELEE_WINDOW = 5.5;
-const L1_PARRY_CHARGE_RANGE = 5.6;
+// L2 Outdoor: The Four Resonance Blight Totems (Ordered Timed Purge).
+const L2_TOTEM_FRACTIONS: readonly number[] = [0.16, 0.38, 0.62, 0.84];
+const L2_TOTEM_ORDER: readonly number[] = [0, 2, 1, 3];
+const L2_TOTEM_OFFSET_X = 2.28;
+const BLIGHT_WINDOW_DURATION = 10.5;
+const BLIGHT_BACKLASH_HAZARD_RADIUS = 2.35;
 
-const L2_SEQUENCE: readonly number[] = [0, 2, 1];
-const L2_STEP_FLASH_DURATION = 0.65;
-const L2_STEP_GAP_DURATION = 0.24;
+// L1 Wing B: Trial of the Frostbound Seed (5-Pillar Dual-Volley Conduit).
+const DUNGEON_PILLAR_RADIUS = 5.0;
+const DUNGEON_CHAMBER_ACTIVE_RANGE = 12.5;
+const L1_VOLLEY_INTERVAL = 1.55;
+const L1_ORB_SPEED = 7.4;
+const L1_HALF_CHARGE_DECAY = 9.5;
+const L1_HALF_CHARGE_WARN = 3.0;
+const L1_PARRY_CHARGE_RANGE = 6.0;
+/** Deflected cyan trial orbs have radius ~0.425 (0.36 * 1.18), while Ember Lance has radius 0.34. */
+const DEFLECTED_ORB_RADIUS_THRESHOLD = 0.38;
+
+// L2 Wing B: Trial of the Waking Root (5-Pillar 3-Round Escalating Sequence + Hazards).
+const L2_ROUNDS: readonly (readonly number[])[] = [
+  [0, 3, 1],
+  [2, 4, 0, 3],
+  [4, 1, 3, 0, 2],
+];
+const L2_ROUND_FLASH_DURATION: readonly number[] = [0.60, 0.52, 0.44];
+const L2_ROUND_GAP_DURATION: readonly number[] = [0.22, 0.19, 0.16];
+const L2_ROUND_HAZARD_INTERVAL: readonly number[] = [0, 2.6, 2.1];
+const L2_ROUND_ADVANCE_DELAY = 0.9;
+const L2_GROUND_HAZARD_RADIUS = 2.35;
+const L2_WRONG_PILLAR_HAZARD_RADIUS = 2.2;
 
 const NODE_HIT_RADIUS = 0.85;
 const PILLAR_HIT_RADIUS = 0.88;
@@ -94,11 +125,13 @@ const COLLIDER_RADIUS = 0.62;
 
 /**
  * Pre-allocated, zero-per-frame-allocation mechanical puzzle layer for:
- * - Level 1 Run-Up (*The Three Moon-Lanterns*) & Wing B (*Trial of the Frostbound Seed*)
- * - Level 2 Run-Up (*The Blight Totems*) & Wing B (*Trial of the Waking Root*)
+ * - Level 1 Run-Up (*The Five Moon-Lanterns — Wind-Snuff Trial*)
+ *   & Wing B (*Trial of the Frostbound Seed — 5-Pillar Dual-Volley Conduit*)
+ * - Level 2 Run-Up (*The Four Resonance Blight Totems — Ordered Timed Purge*)
+ *   & Wing B (*Trial of the Waking Root — 5-Pillar 3-Round Escalating Sequence*)
  *
  * Uses zero extra THREE.PointLights (reuses WorldModelsLayer's existing 6-slot outdoor light pool
- * for ignited Moon-Lanterns), so WebGL shader programs never recompile.
+ * for ignited Moon-Lanterns & active Blight Totem beacon), so WebGL shader programs never recompile.
  */
 export class PuzzleSystem implements IRenderLayer {
   public readonly object3D = new THREE.Group();
@@ -141,12 +174,14 @@ export class PuzzleSystem implements IRenderLayer {
   private readonly sealHaloMesh: THREE.Mesh;
   private readonly sealHaloMat: THREE.MeshBasicMaterial;
 
-  // Active level & puzzle state.
+  // Active level & outdoor puzzle state.
   private inDungeon = false;
   private outdoorKind: OutdoorPuzzleKind = 'none';
   private outdoorSolved = false;
   private blightWindowTimer = 0;
+  private l2TotemProgress = 0;
 
+  // Active dungeon puzzle state.
   private dungeonKind: DungeonPuzzleKind = 'none';
   private dungeonSolved = false;
   private pedestalX = 0;
@@ -155,15 +190,19 @@ export class PuzzleSystem implements IRenderLayer {
   // L1 Wing B state (Trial of the Frostbound Seed).
   private l1TrialActive = false;
   private l1OrbTimer = 0;
-  private l1MeleeWindowTimer = 0;
+  private l1VolleyCount = 0;
   private l1PedestalPulse = 0;
+  private l1LastVolleyCrimson = false;
 
-  // L2 Wing B state (Trial of the Waking Root).
+  // L2 Wing B state (Trial of the Waking Root — 3 escalating rounds).
+  private l2RoundIndex = 0;
   private l2DemoPlaying = false;
   private l2AwaitingInput = false;
+  private l2RoundAdvanceTimer = 0;
   private l2DemoStep = 0;
   private l2DemoTimer = 0;
   private l2InputIndex = 0;
+  private l2HazardTimer = 0;
 
   // Scratch player state fed by Engine each frame.
   private playerX = 0;
@@ -217,7 +256,7 @@ export class PuzzleSystem implements IRenderLayer {
       flatShading: true,
     });
 
-    // Pre-allocate 3 outdoor puzzle node slots (each holds both a Moon-Lantern & a Blight Totem kit).
+    // Pre-allocate 5 outdoor puzzle node slots (each holds both a Moon-Lantern & a Blight Totem kit).
     for (let i = 0; i < OUTDOOR_NODE_COUNT; i++) {
       const root = new THREE.Group();
       root.visible = false;
@@ -315,6 +354,7 @@ export class PuzzleSystem implements IRenderLayer {
         z: 0,
         groundY: 0,
         solvedState: false,
+        burnTimer: 0,
         hitFlash: 0,
         reformFlash: 0,
         lastSwingId: -1,
@@ -333,7 +373,7 @@ export class PuzzleSystem implements IRenderLayer {
       });
     }
 
-    // Pre-allocate 3 Wing B dungeon rune pillars.
+    // Pre-allocate 5 Wing B dungeon rune pillars (grand pentagram layout).
     for (let i = 0; i < DUNGEON_PILLAR_COUNT; i++) {
       const root = new THREE.Group();
       root.visible = false;
@@ -377,8 +417,9 @@ export class PuzzleSystem implements IRenderLayer {
         active: false,
         x: 0,
         z: 0,
-        charged: false,
+        chargeLevel: 0,
         lockedPermanent: false,
+        decayTimer: 0,
         flashTimer: 0,
         errorFlashTimer: 0,
         lastSwingId: -1,
@@ -430,15 +471,23 @@ export class PuzzleSystem implements IRenderLayer {
     this.inDungeon = false;
     this.outdoorSolved = false;
     this.blightWindowTimer = 0;
+    this.l2TotemProgress = 0;
+
     this.l1TrialActive = false;
     this.l1OrbTimer = 0;
-    this.l1MeleeWindowTimer = 0;
+    this.l1VolleyCount = 0;
     this.l1PedestalPulse = 0;
+    this.l1LastVolleyCrimson = false;
+
+    this.l2RoundIndex = 0;
     this.l2DemoPlaying = false;
     this.l2AwaitingInput = false;
+    this.l2RoundAdvanceTimer = 0;
     this.l2DemoStep = 0;
     this.l2DemoTimer = 0;
     this.l2InputIndex = 0;
+    this.l2HazardTimer = 0;
+
     this.collidersCache.length = 0;
 
     if (levelId === 'act1_hollow') {
@@ -455,24 +504,26 @@ export class PuzzleSystem implements IRenderLayer {
       this.dungeonSolved = false;
     }
 
-    // 1. Place outdoor run-up nodes (L1 Moon-Lanterns or L2 Blight Totems).
+    // 1. Place outdoor run-up nodes (L1: 5 Moon-Lanterns, L2: 4 Resonance Blight Totems).
     const spanLen = runUp ? Math.max(12, runUp.endZ - runUp.startZ) : 40;
     const cx = runUp ? runUp.startX : 0;
-    const fractions = [0.22, 0.50, 0.78];
+    const isLanterns = this.outdoorKind === 'moon_lanterns';
+    const fractions = isLanterns ? L1_LANTERN_FRACTIONS : L2_TOTEM_FRACTIONS;
+    const activeCount = this.outdoorKind === 'none' || !runUp ? 0 : fractions.length;
 
     for (let i = 0; i < OUTDOOR_NODE_COUNT; i++) {
       const slot = this.outdoorSlots[i];
       slot.solvedState = false;
+      slot.burnTimer = 0;
       slot.hitFlash = 0;
       slot.reformFlash = 0;
       slot.lastSwingId = -1;
       slot.lightSource.intensity = 0;
+      slot.lightSource.color.setHex(isLanterns ? 0xffb454 : 0x7eff7a);
 
-      if (this.outdoorKind !== 'none' && runUp) {
-        const side = this.outdoorKind === 'moon_lanterns'
-          ? (i % 2 === 0 ? -1 : 1)
-          : (i % 2 === 0 ? 1 : -1);
-        const offsetX = this.outdoorKind === 'moon_lanterns' ? 2.38 : 2.24;
+      if (i < activeCount && runUp) {
+        const side = isLanterns ? (i % 2 === 0 ? -1 : 1) : (i % 2 === 0 ? 1 : -1);
+        const offsetX = isLanterns ? L1_LANTERN_OFFSET_X : L2_TOTEM_OFFSET_X;
         const wx = cx + side * offsetX;
         const wz = runUp.startZ + spanLen * fractions[i];
         const gy = terrain ? terrain.getHeightAt(wx, wz) : 0;
@@ -483,13 +534,13 @@ export class PuzzleSystem implements IRenderLayer {
         slot.groundY = gy;
         slot.root.position.set(wx, gy, -wz);
         slot.root.visible = true;
-        slot.lanternBody.visible = this.outdoorKind === 'moon_lanterns';
-        slot.totemBody.visible = this.outdoorKind === 'blight_totems';
+        slot.lanternBody.visible = isLanterns;
+        slot.totemBody.visible = !isLanterns;
         slot.totemCrystal.visible = true;
 
         slot.lightSource.x = wx;
         slot.lightSource.y = wz;
-        slot.lightSource.h = gy + 1.45;
+        slot.lightSource.h = gy + (isLanterns ? 1.45 : 1.9);
         slot.lightSource.intensity = 0;
 
         this.collidersCache.push({ x: wx, y: wz, radius: COLLIDER_RADIUS });
@@ -499,25 +550,25 @@ export class PuzzleSystem implements IRenderLayer {
       }
     }
 
-    // 2. Place Wing B 3-Pillar Rune Trial around puzzlePedestalPos.
+    // 2. Place Wing B 5-Pillar Pentagram Rune Trial (radius = 5.0) around puzzlePedestalPos.
     if (this.dungeonKind !== 'none' && dungeonLayout) {
       this.pedestalX = dungeonLayout.puzzlePedestalPos.x;
       this.pedestalZ = dungeonLayout.puzzlePedestalPos.z;
       this.sealCrownGroup.position.set(this.pedestalX, 0, -this.pedestalZ);
       this.sealCrownGroup.visible = true;
 
-      const pillarRadius = 3.25;
       for (let i = 0; i < DUNGEON_PILLAR_COUNT; i++) {
         const p = this.dungeonPillars[i];
-        const angle = Math.PI * 0.5 + (i * Math.PI * 2) / 3;
-        const px = this.pedestalX + Math.cos(angle) * pillarRadius;
-        const pz = this.pedestalZ + Math.sin(angle) * pillarRadius;
+        const angle = Math.PI * 0.5 + (i * Math.PI * 2) / DUNGEON_PILLAR_COUNT;
+        const px = this.pedestalX + Math.cos(angle) * DUNGEON_PILLAR_RADIUS;
+        const pz = this.pedestalZ + Math.sin(angle) * DUNGEON_PILLAR_RADIUS;
 
         p.active = true;
         p.x = px;
         p.z = pz;
-        p.charged = this.dungeonSolved;
+        p.chargeLevel = this.dungeonSolved ? 2 : 0;
         p.lockedPermanent = this.dungeonSolved;
+        p.decayTimer = 0;
         p.flashTimer = 0;
         p.errorFlashTimer = 0;
         p.lastSwingId = -1;
@@ -543,7 +594,9 @@ export class PuzzleSystem implements IRenderLayer {
     this.inDungeon = inDungeon;
     this.outdoorGroup.visible = !inDungeon;
     this.dungeonGroup.visible = inDungeon && this.dungeonKind !== 'none';
-    if (!inDungeon && this.l1TrialActive) {
+    if (!inDungeon && (this.l1TrialActive || this.l2DemoPlaying || this.l2AwaitingInput)) {
+      this.l2DemoPlaying = false;
+      this.l2RoundAdvanceTimer = 0;
       this.callbacks.onClearTrialOrbs();
     }
   }
@@ -574,13 +627,17 @@ export class PuzzleSystem implements IRenderLayer {
   public getDungeonPedestalPrompt(interactKey: string): string {
     if (this.dungeonKind === 'frostbound_seed') {
       if (this.dungeonSolved) return `[${interactKey}] Inspect — Seal I Claimed`;
-      if (this.l1TrialActive) return `[${interactKey}] Trial Active — Charge All 3 Pillars`;
+      if (this.l1TrialActive) return `[${interactKey}] Trial Active — Lock All 5 Pillars`;
       return `[${interactKey}] Awaken — Trial of the Frostbound Seed`;
     }
     if (this.dungeonKind === 'waking_root') {
       if (this.dungeonSolved) return `[${interactKey}] Inspect — Seal II Claimed`;
-      if (this.l2DemoPlaying) return `[${interactKey}] Replay Sequence`;
-      return `[${interactKey}] ${this.l2AwaitingInput ? 'Replay' : 'Awaken'} — Trial of the Waking Root`;
+      const roundNum = this.l2RoundIndex + 1;
+      if (this.l2DemoPlaying) return `[${interactKey}] Replay Round ${roundNum}/3 Sequence`;
+      if (this.l2AwaitingInput || this.l2RoundIndex > 0) {
+        return `[${interactKey}] Replay Round ${roundNum}/3 — Trial of the Waking Root`;
+      }
+      return `[${interactKey}] Awaken — Trial of the Waking Root`;
     }
     return `[${interactKey}] Inspect`;
   }
@@ -601,16 +658,20 @@ export class PuzzleSystem implements IRenderLayer {
       if (!this.l1TrialActive) {
         this.l1TrialActive = true;
         this.l1OrbTimer = 0.85;
+        this.l1VolleyCount = 0;
         this.l1PedestalPulse = 0.45;
+        this.l1LastVolleyCrimson = false;
         this.callbacks.onSpawnShockwave(this.pedestalX, this.pedestalZ, 0.49, 0.95, 1.0);
         this.callbacks.onChime(660, 990);
         this.callbacks.onToast(
-          'Trial of the Frostbound Seed — Charge all 3 rune pillars (Parry orbs, Ember Lance, or strike all 3 swiftly)',
+          'Trial of the Frostbound Seed — Lock all 5 pillars (Parry cyan orbs to full-lock, or strike twice within 9.5s; dodge crimson fans!)',
         );
       } else {
         this.l1PedestalPulse = 0.35;
         this.callbacks.onSpawnShockwave(this.pedestalX, this.pedestalZ, 0.49, 0.95, 1.0);
-        this.callbacks.onToast('Parry the cyan orbs near pillars, shoot with Ember Lance [Q], or strike all 3 within 5.5s.');
+        this.callbacks.onToast(
+          'Parry cyan orbs within 6u or deflect into a pillar to lock instantly; Melee / Ember Lance adds +1 charge (decays in 9.5s).',
+        );
       }
       return;
     }
@@ -626,11 +687,12 @@ export class PuzzleSystem implements IRenderLayer {
         );
         return;
       }
-      this.startL2SequenceDemo();
+      this.l2RoundAdvanceTimer = 0;
+      this.startL2RoundDemo(this.l2RoundIndex, true);
     }
   }
 
-  /** Called when the player lands a successful Parry (charges nearest uncharged L1 Wing B pillar). */
+  /** Called when the player lands a successful Parry (instantly full-charges & locks nearest L1 pillar within 6.0u). */
   public onPlayerParry(px: number, py: number): void {
     if (!this.inDungeon || this.dungeonKind !== 'frostbound_seed' || this.dungeonSolved) return;
     if (!this.l1TrialActive) return;
@@ -639,7 +701,7 @@ export class PuzzleSystem implements IRenderLayer {
     let bestDistSq = L1_PARRY_CHARGE_RANGE * L1_PARRY_CHARGE_RANGE;
     for (let i = 0; i < DUNGEON_PILLAR_COUNT; i++) {
       const p = this.dungeonPillars[i];
-      if (!p.active || p.charged) continue;
+      if (!p.active || p.chargeLevel >= 2) continue;
       const dx = p.x - px;
       const dy = p.z - py;
       const dSq = dx * dx + dy * dy;
@@ -650,7 +712,7 @@ export class PuzzleSystem implements IRenderLayer {
     }
 
     if (bestIdx >= 0) {
-      this.chargeL1Pillar(bestIdx, true);
+      this.applyL1PillarCharge(bestIdx, true);
     }
   }
 
@@ -673,7 +735,8 @@ export class PuzzleSystem implements IRenderLayer {
       for (let i = 0; i < OUTDOOR_NODE_COUNT; i++) {
         const slot = this.outdoorSlots[i];
         if (!slot.active || slot.lastSwingId === swingId) continue;
-        if (slot.solvedState) continue;
+        // Blight totems skip already-shattered slots; Moon-Lanterns allow re-hitting lit lanterns to refresh burnTimer.
+        if (this.outdoorKind === 'blight_totems' && slot.solvedState) continue;
         const dx = slot.x - px;
         const dy = slot.z - py;
         const dist = Math.hypot(dx, dy);
@@ -693,11 +756,12 @@ export class PuzzleSystem implements IRenderLayer {
       return hitAny;
     }
 
-    // Inside Wing B dungeon chamber.
+    // Inside Wing B Grand Octagonal Seal Chamber.
     if (this.dungeonKind === 'none' || this.dungeonSolved) return false;
     for (let i = 0; i < DUNGEON_PILLAR_COUNT; i++) {
       const p = this.dungeonPillars[i];
       if (!p.active || p.lastSwingId === swingId) continue;
+      if (this.dungeonKind === 'frostbound_seed' && p.chargeLevel >= 2) continue;
       const dx = p.x - px;
       const dy = p.z - py;
       const dist = Math.hypot(dx, dy);
@@ -734,7 +798,9 @@ export class PuzzleSystem implements IRenderLayer {
       const hitRSq = hitR * hitR;
       for (let i = 0; i < OUTDOOR_NODE_COUNT; i++) {
         const slot = this.outdoorSlots[i];
-        if (!slot.active || slot.solvedState) continue;
+        if (!slot.active) continue;
+        // Moon-Lanterns allow Ember Lance to refresh burning lanterns; Blight Totems skip already-shattered slots.
+        if (this.outdoorKind === 'blight_totems' && slot.solvedState) continue;
         const dx = slot.x - px;
         const dz = slot.z - pz;
         if (dx * dx + dz * dz <= hitRSq) {
@@ -748,13 +814,16 @@ export class PuzzleSystem implements IRenderLayer {
     if (this.dungeonKind === 'none' || this.dungeonSolved) return false;
     const hitR = PILLAR_HIT_RADIUS + radius + 0.18;
     const hitRSq = hitR * hitR;
+    const isDeflectedOrb = radius > DEFLECTED_ORB_RADIUS_THRESHOLD;
+
     for (let i = 0; i < DUNGEON_PILLAR_COUNT; i++) {
       const p = this.dungeonPillars[i];
       if (!p.active) continue;
+      if (this.dungeonKind === 'frostbound_seed' && p.chargeLevel >= 2) continue;
       const dx = p.x - px;
       const dz = p.z - pz;
       if (dx * dx + dz * dz <= hitRSq) {
-        this.triggerDungeonPillarHit(i, hitDirX, hitDirZ, true);
+        this.triggerDungeonPillarHit(i, hitDirX, hitDirZ, isDeflectedOrb);
         return true;
       }
     }
@@ -767,44 +836,80 @@ export class PuzzleSystem implements IRenderLayer {
 
     // --- 1. Outdoor Run-Up Puzzles ---
     if (!this.inDungeon && this.outdoorKind !== 'none') {
-      // L1: Ignite Moon-Lanterns by approaching within 3.2u with Handheld Torch active.
-      if (this.outdoorKind === 'moon_lanterns' && !this.outdoorSolved && this.torchActive) {
+      // L1: The Five Moon-Lanterns — torch ignite/refresh + 13.5s wind-snuff countdown.
+      if (this.outdoorKind === 'moon_lanterns' && !this.outdoorSolved) {
         const rangeSq = TORCH_IGNITE_RANGE * TORCH_IGNITE_RANGE;
         for (let i = 0; i < OUTDOOR_NODE_COUNT; i++) {
           const slot = this.outdoorSlots[i];
-          if (!slot.active || slot.solvedState) continue;
-          const dx = slot.x - this.playerX;
-          const dz = slot.z - this.playerY;
-          if (dx * dx + dz * dz <= rangeSq) {
-            this.triggerOutdoorNodeHit(i, 0, 1);
+          if (!slot.active) continue;
+
+          let refreshedByTorch = false;
+          if (this.torchActive) {
+            const dx = slot.x - this.playerX;
+            const dz = slot.z - this.playerY;
+            if (dx * dx + dz * dz <= rangeSq) {
+              if (!slot.solvedState) {
+                this.triggerOutdoorNodeHit(i, 0, 1);
+                refreshedByTorch = true;
+              } else {
+                // Re-approaching with handheld torch silently keeps the flame stoked; chime if rescued from low burn.
+                const wasLow = slot.burnTimer < MOON_LANTERN_BURN_DURATION - 3.0;
+                slot.burnTimer = MOON_LANTERN_BURN_DURATION;
+                refreshedByTorch = true;
+                if (wasLow) {
+                  slot.hitFlash = 0.28;
+                  this.callbacks.onSpawnShockwave(slot.x, slot.z, 1.0, 0.78, 0.36);
+                  this.callbacks.onChime(580);
+                }
+              }
+            }
+          }
+
+          if (!this.outdoorSolved && slot.solvedState && !refreshedByTorch) {
+            slot.burnTimer -= dt;
+            if (slot.burnTimer <= 0) {
+              slot.burnTimer = 0;
+              slot.solvedState = false;
+              slot.lightSource.intensity = 0;
+              this.callbacks.onSpawnShockwave(slot.x, slot.z, 0.38, 0.58, 0.80);
+              this.callbacks.onErrorBuzz();
+              this.callbacks.onToast('The midnight gale snuffs a Moon-Lantern!');
+            }
           }
         }
       }
 
-      // L2: 7.0s shatter window countdown for The Blight Totems.
+      // L2: The Four Resonance Blight Totems — 10.5s ordered purge window.
       if (this.outdoorKind === 'blight_totems' && !this.outdoorSolved && this.blightWindowTimer > 0) {
         this.blightWindowTimer -= dt;
         if (this.blightWindowTimer <= 0) {
           this.blightWindowTimer = 0;
-          let reformedAny = false;
-          for (let i = 0; i < OUTDOOR_NODE_COUNT; i++) {
-            const slot = this.outdoorSlots[i];
-            if (!slot.active) continue;
-            if (slot.solvedState) {
-              slot.solvedState = false;
-              slot.totemCrystal.visible = true;
-              slot.reformFlash = 0.55;
-              reformedAny = true;
-            }
+          const nextIdx =
+            this.l2TotemProgress < L2_TOTEM_ORDER.length ? L2_TOTEM_ORDER[this.l2TotemProgress] : 0;
+          const anchorSlot = this.outdoorSlots[nextIdx];
+          if (anchorSlot && anchorSlot.active) {
+            this.callbacks.onSpawnShockwave(anchorSlot.x, anchorSlot.z, 1.0, 0.22, 0.24);
+            this.callbacks.onSpawnGroundHazard?.(
+              anchorSlot.x,
+              anchorSlot.z,
+              BLIGHT_BACKLASH_HAZARD_RADIUS,
+            );
           }
-          if (reformedAny) {
-            this.callbacks.onErrorBuzz();
-            this.callbacks.onToast('Too slow — the Blight Totems reform!');
-          }
+          this.reformBlightTotems('Too slow — crimson backlash reforms the Blight Totems!');
         }
       }
 
       // Animate outdoor visuals (zero allocations).
+      const nextRequiredTotemIdx =
+        this.outdoorKind === 'blight_totems' &&
+        !this.outdoorSolved &&
+        this.l2TotemProgress < L2_TOTEM_ORDER.length
+          ? L2_TOTEM_ORDER[this.l2TotemProgress]
+          : -1;
+      // Traveling harmonic preview phase cycling smoothly in [0, 2, 1, 3] order.
+      const harmonicOrderPos = Math.floor(t * 1.45) % L2_TOTEM_ORDER.length;
+      const harmonicSweepIdx = L2_TOTEM_ORDER[harmonicOrderPos];
+
       for (let i = 0; i < OUTDOOR_NODE_COUNT; i++) {
         const slot = this.outdoorSlots[i];
         if (!slot.active) continue;
@@ -813,17 +918,38 @@ export class PuzzleSystem implements IRenderLayer {
 
         if (this.outdoorKind === 'moon_lanterns') {
           if (slot.solvedState) {
-            const flick = Math.sin(t * 8.4 + i * 2.1) * 0.10 + Math.sin(t * 17.3 + i) * 0.05;
-            const s = 1.08 + flick * 0.55;
-            slot.lanternCore.scale.set(s, s * 1.18, s);
-            slot.lanternCore.rotation.y = t * 1.4 + i;
-            // Warm amber clamped <= 1.05 luma.
-            slot.lanternCoreMat.color.setRGB(1.04, 0.74 + flick * 0.18, 0.34);
-            slot.lanternRingMat.color.setRGB(1.0, 0.72, 0.32);
-            slot.lanternRingMat.opacity = this.outdoorSolved ? 0.68 + flick * 0.3 : 0.48 + flick * 0.25;
-            const ringScale = this.outdoorSolved ? 1.24 + flick * 0.14 : 1.05 + flick * 0.10;
-            slot.lanternRing.scale.set(ringScale, ringScale, 1);
-            slot.lightSource.intensity = (this.outdoorSolved ? 19.0 : 14.0) * (1.0 + flick);
+            const isWarning = !this.outdoorSolved && slot.burnTimer <= MOON_LANTERN_WARN_DURATION;
+            if (isWarning) {
+              const warnRatio = 1.0 - Math.max(0, slot.burnTimer) / MOON_LANTERN_WARN_DURATION;
+              const rapidFlick =
+                Math.sin(t * (22.0 + warnRatio * 18.0) + i * 2.1) * (0.24 + warnRatio * 0.20);
+              const shrink = 1.0 - warnRatio * 0.46;
+              const s = Math.max(0.45, (1.06 * shrink) + rapidFlick * 0.35);
+              slot.lanternCore.scale.set(s, s * 1.16, s);
+              slot.lanternCore.rotation.y = t * 3.2 + i;
+              slot.lanternCoreMat.color.setRGB(
+                1.04 - warnRatio * 0.34,
+                Math.max(0.32, 0.72 - warnRatio * 0.24 + rapidFlick * 0.16),
+                0.34 + warnRatio * 0.28,
+              );
+              slot.lanternRingMat.color.setRGB(1.0 - warnRatio * 0.3, 0.66 - warnRatio * 0.18, 0.32 + warnRatio * 0.24);
+              slot.lanternRingMat.opacity = Math.max(0.16, 0.44 * shrink + rapidFlick * 0.24);
+              const ringScale = Math.max(0.70, 1.02 * shrink + rapidFlick * 0.12);
+              slot.lanternRing.scale.set(ringScale, ringScale, 1);
+              slot.lightSource.intensity = Math.max(2.5, 13.5 * shrink * (1.0 + rapidFlick));
+            } else {
+              const flick = Math.sin(t * 8.4 + i * 2.1) * 0.10 + Math.sin(t * 17.3 + i) * 0.05;
+              const s = 1.08 + flick * 0.55;
+              slot.lanternCore.scale.set(s, s * 1.18, s);
+              slot.lanternCore.rotation.y = t * 1.4 + i;
+              // Warm amber clamped <= 1.05 luma.
+              slot.lanternCoreMat.color.setRGB(1.04, 0.74 + flick * 0.18, 0.34);
+              slot.lanternRingMat.color.setRGB(1.0, 0.72, 0.32);
+              slot.lanternRingMat.opacity = this.outdoorSolved ? 0.68 + flick * 0.3 : 0.48 + flick * 0.25;
+              const ringScale = this.outdoorSolved ? 1.24 + flick * 0.14 : 1.05 + flick * 0.10;
+              slot.lanternRing.scale.set(ringScale, ringScale, 1);
+              slot.lightSource.intensity = (this.outdoorSolved ? 19.0 : 14.0) * (1.0 + flick);
+            }
           } else {
             const pulse = 0.5 + 0.5 * Math.sin(t * 2.2 + i * 1.7);
             slot.lanternCore.scale.setScalar(0.76);
@@ -835,105 +961,178 @@ export class PuzzleSystem implements IRenderLayer {
             slot.lightSource.intensity = 0;
           }
         } else if (this.outdoorKind === 'blight_totems') {
-          slot.lightSource.intensity = 0;
           if (slot.solvedState) {
             slot.totemCrystal.visible = false;
+            slot.lightSource.intensity = 0;
             const pulse = 0.5 + 0.5 * Math.sin(t * 2.4 + i);
             slot.totemRingMat.color.setRGB(0.56, 0.88, 0.62);
             slot.totemRingMat.opacity = this.outdoorSolved ? 0.44 + pulse * 0.14 : 0.24;
             slot.totemRing.scale.set(0.86, 0.86, 1);
           } else {
             slot.totemCrystal.visible = true;
+            const isNextTarget = i === nextRequiredTotemIdx;
+            const isSweepNode = i === harmonicSweepIdx;
             const urgent = this.blightWindowTimer > 0;
-            const speed = urgent ? 7.5 : 2.8;
-            const wave = 0.5 + 0.5 * Math.sin(t * speed + i * 2.094);
-            // Staggered crimson <-> corrupted jade rhythm pulse.
-            const r = slot.reformFlash > 0 ? 1.04 : 0.34 + wave * 0.68;
-            const g = slot.reformFlash > 0 ? 0.26 : 0.78 - wave * 0.48;
-            const b = slot.reformFlash > 0 ? 0.28 : 0.46 - wave * 0.12;
-            slot.totemCrystalMat.color.setRGB(r, g, b);
-            const s = (urgent ? 1.12 : 0.96) + wave * 0.18;
-            slot.totemCrystal.scale.setScalar(s);
-            slot.totemCrystal.position.y = 1.88 + Math.sin(t * 3.1 + i * 2.0) * 0.08;
-            slot.totemCrystal.rotation.y = t * (urgent ? 2.4 : 1.1) + i;
-            slot.totemRingMat.color.setRGB(r, g, b);
-            slot.totemRingMat.opacity = (urgent ? 0.68 : 0.42) + wave * 0.20;
-            const rs = 1.0 + wave * 0.16;
-            slot.totemRing.scale.set(rs, rs, 1);
+
+            if (slot.reformFlash > 0) {
+              // Crimson backlash reform flash.
+              slot.totemCrystalMat.color.setRGB(1.04, 0.20, 0.24);
+              slot.totemRingMat.color.setRGB(1.04, 0.20, 0.24);
+              slot.totemCrystal.scale.setScalar(1.26);
+              slot.totemCrystal.position.y = 1.90;
+              slot.totemCrystal.rotation.y = t * 3.8 + i;
+              slot.totemRingMat.opacity = 0.84;
+              slot.totemRing.scale.set(1.24, 1.24, 1);
+              slot.lightSource.intensity = 0;
+            } else if (isNextTarget) {
+              // Unmistakable bright pulsing emerald-gold harmonic beacon for the NEXT required totem.
+              const wave = 0.5 + 0.5 * Math.sin(t * (urgent ? 8.2 : 5.4));
+              const r = 0.56 + wave * 0.44;
+              const g = 1.04;
+              const b = 0.34 + wave * 0.26;
+              slot.totemCrystalMat.color.setRGB(r, g, b);
+              slot.totemRingMat.color.setRGB(r, g, b);
+              const s = 1.22 + wave * 0.24;
+              slot.totemCrystal.scale.setScalar(s);
+              slot.totemCrystal.position.y = 1.94 + Math.sin(t * 4.4) * 0.11;
+              slot.totemCrystal.rotation.y = t * 2.6 + i;
+              slot.totemRingMat.opacity = 0.74 + wave * 0.20;
+              const rs = 1.24 + wave * 0.20;
+              slot.totemRing.scale.set(rs, rs, 1);
+              slot.lightSource.intensity = 10.5 + wave * 4.5;
+            } else {
+              // Out-of-order totem pulses menacing crimson (with subtle gold-jade traveling preview glint).
+              const speed = urgent ? 7.0 : 3.4;
+              const wave = 0.5 + 0.5 * Math.sin(t * speed + i * 1.57);
+              const sweepLift = isSweepNode ? 0.26 : 0;
+              const r = 0.96 + wave * 0.08 - sweepLift * 0.35;
+              const g = 0.18 + wave * 0.12 + sweepLift * 0.55;
+              const b = 0.24 + wave * 0.08 + sweepLift * 0.14;
+              slot.totemCrystalMat.color.setRGB(r, g, b);
+              slot.totemRingMat.color.setRGB(r, g, b);
+              const s = (urgent ? 1.04 : 0.92) + wave * 0.14 + sweepLift * 0.18;
+              slot.totemCrystal.scale.setScalar(s);
+              slot.totemCrystal.position.y = 1.84 + Math.sin(t * 3.0 + i * 1.9) * 0.07;
+              slot.totemCrystal.rotation.y = t * (urgent ? 2.0 : 1.0) + i;
+              slot.totemRingMat.opacity = (urgent ? 0.58 : 0.42) + wave * 0.18;
+              const rs = 0.96 + wave * 0.14 + sweepLift * 0.14;
+              slot.totemRing.scale.set(rs, rs, 1);
+              slot.lightSource.intensity = 0;
+            }
           }
         }
       }
     }
 
-    // --- 2. Wing B Dungeon Rune Trials ---
+    // --- 2. Wing B Grand Octagonal Seal Chamber Rune Trials ---
     if (this.inDungeon && this.dungeonKind !== 'none') {
       if (this.l1PedestalPulse > 0) this.l1PedestalPulse = Math.max(0, this.l1PedestalPulse - dt);
 
-      // L1: Trial of the Frostbound Seed orb emitter & rapid melee timer.
-      if (this.dungeonKind === 'frostbound_seed' && this.l1TrialActive && !this.dungeonSolved) {
-        const dxP = this.playerX - this.pedestalX;
-        const dzP = this.playerY - this.pedestalZ;
-        const playerInChamber = dxP * dxP + dzP * dzP <= 9.5 * 9.5;
+      const dxP = this.playerX - this.pedestalX;
+      const dzP = this.playerY - this.pedestalZ;
+      const playerInChamber =
+        dxP * dxP + dzP * dzP <= DUNGEON_CHAMBER_ACTIVE_RANGE * DUNGEON_CHAMBER_ACTIVE_RANGE;
 
+      // L1: Trial of the Frostbound Seed — alternating cyan orb / 3-orb crimson fan + half-charge 9.5s decay.
+      if (this.dungeonKind === 'frostbound_seed' && this.l1TrialActive && !this.dungeonSolved) {
         if (playerInChamber) {
           this.l1OrbTimer -= dt;
           if (this.l1OrbTimer <= 0) {
-            this.l1OrbTimer = L1_ORB_INTERVAL;
-            this.l1PedestalPulse = 0.42;
+            this.l1OrbTimer = L1_VOLLEY_INTERVAL;
+            this.l1PedestalPulse = 0.44;
+            this.l1VolleyCount++;
             const dist = Math.hypot(dxP, dzP) || 1;
             const nx = dxP / dist;
             const nz = dzP / dist;
-            this.callbacks.onSpawnParryOrb(
-              this.pedestalX + nx * 1.15,
-              this.pedestalZ + nz * 1.15,
-              nx * L1_ORB_SPEED,
-              nz * L1_ORB_SPEED,
-            );
-            this.callbacks.onChime(740);
+            const spawnX = this.pedestalX + nx * 1.25;
+            const spawnZ = this.pedestalZ + nz * 1.25;
+
+            if (this.l1VolleyCount % 2 === 1) {
+              // Odd volleys: fast Electric Cyan parryable orb.
+              this.l1LastVolleyCrimson = false;
+              this.callbacks.onSpawnParryOrb(
+                spawnX,
+                spawnZ,
+                nx * L1_ORB_SPEED,
+                nz * L1_ORB_SPEED,
+              );
+              this.callbacks.onChime(760);
+            } else {
+              // Even volleys: 3-orb Unparryable Crimson sweep fan.
+              this.l1LastVolleyCrimson = true;
+              this.callbacks.onSpawnCrimsonFan?.(spawnX, spawnZ, nx, nz);
+              this.callbacks.onSpawnShockwave(this.pedestalX, this.pedestalZ, 1.0, 0.28, 0.24);
+              this.callbacks.onChime(390, 520);
+            }
           }
         }
 
-        if (this.l1MeleeWindowTimer > 0) {
-          this.l1MeleeWindowTimer -= dt;
-          if (this.l1MeleeWindowTimer <= 0) {
-            this.l1MeleeWindowTimer = 0;
-            let dimmed = false;
-            for (let i = 0; i < DUNGEON_PILLAR_COUNT; i++) {
-              const p = this.dungeonPillars[i];
-              if (p.charged && !p.lockedPermanent) {
-                p.charged = false;
-                dimmed = true;
+        // Half-charged (chargeLevel === 1) pillars decay back to 0 after 9.5s unless finished.
+        for (let i = 0; i < DUNGEON_PILLAR_COUNT; i++) {
+          const p = this.dungeonPillars[i];
+          if (!p.active || p.chargeLevel !== 1 || p.lockedPermanent) continue;
+          p.decayTimer -= dt;
+          if (p.decayTimer <= 0) {
+            p.decayTimer = 0;
+            p.chargeLevel = 0;
+            p.errorFlashTimer = 0.40;
+            this.callbacks.onSpawnShockwave(p.x, p.z, 0.36, 0.56, 0.78);
+            this.callbacks.onErrorBuzz();
+            this.callbacks.onToast('A half-charged rune pillar cools back to ice!');
+          }
+        }
+      }
+
+      // L2: Trial of the Waking Root — 3 escalating rounds with auto-advance & ground hazards.
+      if (this.dungeonKind === 'waking_root' && !this.dungeonSolved) {
+        if (this.l2RoundAdvanceTimer > 0) {
+          this.l2RoundAdvanceTimer -= dt;
+          if (this.l2RoundAdvanceTimer <= 0) {
+            this.l2RoundAdvanceTimer = 0;
+            this.startL2RoundDemo(this.l2RoundIndex, false);
+          }
+        } else if (this.l2DemoPlaying) {
+          const seq = L2_ROUNDS[this.l2RoundIndex];
+          const flashDur = L2_ROUND_FLASH_DURATION[this.l2RoundIndex];
+          const gapDur = L2_ROUND_GAP_DURATION[this.l2RoundIndex];
+          this.l2DemoTimer -= dt;
+          if (this.l2DemoTimer <= 0) {
+            if (this.l2DemoStep < seq.length) {
+              const targetIdx = seq[this.l2DemoStep];
+              const pillar = this.dungeonPillars[targetIdx];
+              if (pillar) {
+                pillar.flashTimer = flashDur;
+                this.callbacks.onSpawnShockwave(pillar.x, pillar.z, 0.65, 1.0, 0.62);
+                this.callbacks.onChime(500 + this.l2DemoStep * 115 + this.l2RoundIndex * 45);
               }
+              this.l2DemoStep++;
+              this.l2DemoTimer = flashDur + gapDur;
+            } else {
+              this.l2DemoPlaying = false;
+              this.l2AwaitingInput = true;
+              const hazardInterval = L2_ROUND_HAZARD_INTERVAL[this.l2RoundIndex];
+              this.l2HazardTimer = hazardInterval > 0 ? hazardInterval * 0.65 : 0;
             }
-            if (dimmed) {
-              this.callbacks.onErrorBuzz();
+          }
+        } else if (this.l2AwaitingInput && playerInChamber) {
+          const hazardInterval = L2_ROUND_HAZARD_INTERVAL[this.l2RoundIndex];
+          if (hazardInterval > 0) {
+            this.l2HazardTimer -= dt;
+            if (this.l2HazardTimer <= 0) {
+              this.l2HazardTimer = hazardInterval;
+              this.callbacks.onSpawnGroundHazard?.(
+                this.playerX,
+                this.playerY,
+                L2_GROUND_HAZARD_RADIUS,
+              );
+              this.callbacks.onSpawnShockwave(this.playerX, this.playerY, 1.0, 0.24, 0.28);
+              this.callbacks.onChime(320);
             }
           }
         }
       }
 
-      // L2: Trial of the Waking Root 3-step visual demo playback.
-      if (this.dungeonKind === 'waking_root' && this.l2DemoPlaying && !this.dungeonSolved) {
-        this.l2DemoTimer -= dt;
-        if (this.l2DemoTimer <= 0) {
-          if (this.l2DemoStep < L2_SEQUENCE.length) {
-            const targetIdx = L2_SEQUENCE[this.l2DemoStep];
-            const pillar = this.dungeonPillars[targetIdx];
-            if (pillar) {
-              pillar.flashTimer = L2_STEP_FLASH_DURATION;
-              this.callbacks.onSpawnShockwave(pillar.x, pillar.z, 0.65, 1.0, 0.62);
-              this.callbacks.onChime(520 + this.l2DemoStep * 150);
-            }
-            this.l2DemoStep++;
-            this.l2DemoTimer = L2_STEP_FLASH_DURATION + L2_STEP_GAP_DURATION;
-          } else {
-            this.l2DemoPlaying = false;
-            this.l2AwaitingInput = true;
-          }
-        }
-      }
-
-      // Animate central seal crystal crown & all 3 rune pillars (zero allocations).
+      // Animate central seal crystal crown & all 5 rune pillars (zero allocations).
       this.sealCrystalMesh.position.y = 2.42 + Math.sin(t * 2.2) * 0.11;
       this.sealCrystalMesh.rotation.y = t * 0.95;
       this.sealHaloMesh.rotation.z = t * 0.35;
@@ -951,11 +1150,17 @@ export class PuzzleSystem implements IRenderLayer {
         }
         this.sealCrystalMesh.scale.setScalar(1.22);
         this.sealHaloMat.opacity = 0.72;
-      } else if (this.l1TrialActive || this.l2DemoPlaying || this.l2AwaitingInput) {
+      } else if (this.l1TrialActive || this.l2DemoPlaying || this.l2AwaitingInput || this.l2RoundAdvanceTimer > 0) {
         const pulse = this.l1PedestalPulse > 0 ? 1.0 : 0.6 + 0.4 * Math.sin(t * 4.2);
         if (this.dungeonKind === 'frostbound_seed') {
-          this.sealCrystalMat.color.setRGB(0.49 * pulse + 0.3, 0.94 * pulse + 0.08, 1.0);
-          this.sealHaloMat.color.setRGB(0.49, 0.95, 1.0);
+          if (this.l1LastVolleyCrimson && this.l1PedestalPulse > 0) {
+            // Brief crimson flash on even 3-orb crimson fan volleys.
+            this.sealCrystalMat.color.setRGB(1.04, 0.28, 0.24);
+            this.sealHaloMat.color.setRGB(1.0, 0.26, 0.24);
+          } else {
+            this.sealCrystalMat.color.setRGB(0.49 * pulse + 0.3, 0.94 * pulse + 0.08, 1.0);
+            this.sealHaloMat.color.setRGB(0.49, 0.95, 1.0);
+          }
         } else {
           this.sealCrystalMat.color.setRGB(0.78, 0.94 * pulse + 0.1, 0.56);
           this.sealHaloMat.color.setRGB(0.76, 0.96, 0.56);
@@ -976,8 +1181,10 @@ export class PuzzleSystem implements IRenderLayer {
         if (p.flashTimer > 0) p.flashTimer = Math.max(0, p.flashTimer - dt);
         if (p.errorFlashTimer > 0) p.errorFlashTimer = Math.max(0, p.errorFlashTimer - dt);
 
-        p.crystal.position.y = 2.38 + Math.sin(t * 2.4 + i * 2.094) * 0.09;
-        p.crystal.rotation.y = t * (p.charged || p.flashTimer > 0 ? 2.1 : 0.65) + i;
+        p.crystal.position.y = 2.38 + Math.sin(t * 2.4 + i * 1.256) * 0.09;
+        const rotSpeed =
+          p.chargeLevel === 2 || p.flashTimer > 0 ? 2.3 : p.chargeLevel === 1 ? 1.45 : 0.65;
+        p.crystal.rotation.y = t * rotSpeed + i;
 
         if (p.errorFlashTimer > 0) {
           p.crystalMat.color.setRGB(1.04, 0.24, 0.28);
@@ -997,25 +1204,47 @@ export class PuzzleSystem implements IRenderLayer {
           p.ringMat.opacity = 0.9;
           p.crystal.scale.setScalar(1.38);
           p.ring.scale.set(1.32, 1.32, 1);
-        } else if (this.dungeonSolved || p.charged) {
+        } else if (this.dungeonSolved || p.chargeLevel === 2) {
           const glow = 0.92 + 0.08 * Math.sin(t * 3.6 + i);
           if (this.dungeonKind === 'frostbound_seed') {
             if (this.dungeonSolved) {
               p.crystalMat.color.setRGB(1.0 * glow, 0.94 * glow, 0.78 * glow);
               p.ringMat.color.setRGB(0.96, 0.90, 0.74);
             } else {
-              p.crystalMat.color.setRGB(0.56 * glow, 0.96 * glow, 1.04 * glow);
-              p.ringMat.color.setRGB(0.49, 0.95, 1.0);
+              // Full-charged locked pillar: radiant electric cyan-white.
+              p.crystalMat.color.setRGB(0.68 * glow, 0.98 * glow, 1.04 * glow);
+              p.ringMat.color.setRGB(0.56, 0.96, 1.0);
             }
           } else {
             p.crystalMat.color.setRGB(0.74 * glow, 1.02 * glow, 0.64 * glow);
             p.ringMat.color.setRGB(0.66, 0.98, 0.58);
           }
-          p.ringMat.opacity = 0.72;
-          p.crystal.scale.setScalar(1.16);
-          p.ring.scale.set(1.14, 1.14, 1);
+          p.ringMat.opacity = 0.78;
+          p.crystal.scale.setScalar(1.22);
+          p.ring.scale.set(1.18, 1.18, 1);
+        } else if (p.chargeLevel === 1) {
+          // Half-charged pale cyan (flickers & shrinks rapidly in final 3.0s before decaying).
+          const isWarn = p.decayTimer <= L1_HALF_CHARGE_WARN;
+          if (isWarn) {
+            const warnRatio = 1.0 - Math.max(0, p.decayTimer) / L1_HALF_CHARGE_WARN;
+            const flick = Math.sin(t * (20.0 + warnRatio * 16.0) + i * 1.9) * 0.22;
+            const shrink = 1.0 - warnRatio * 0.30;
+            p.crystalMat.color.setRGB(0.36 + flick * 0.25, 0.74 * shrink + flick * 0.2, 0.86 * shrink + flick * 0.2);
+            p.ringMat.color.setRGB(0.42, 0.76, 0.88);
+            p.ringMat.opacity = Math.max(0.24, 0.54 * shrink + flick * 0.2);
+            p.crystal.scale.setScalar(Math.max(0.76, 1.04 * shrink + flick * 0.14));
+            const rs = Math.max(0.86, 1.06 * shrink);
+            p.ring.scale.set(rs, rs, 1);
+          } else {
+            const pulse = 0.5 + 0.5 * Math.sin(t * 5.0 + i);
+            p.crystalMat.color.setRGB(0.40 + pulse * 0.12, 0.78 + pulse * 0.10, 0.90 + pulse * 0.08);
+            p.ringMat.color.setRGB(0.44, 0.80, 0.92);
+            p.ringMat.opacity = 0.54 + pulse * 0.12;
+            p.crystal.scale.setScalar(1.04);
+            p.ring.scale.set(1.06, 1.06, 1);
+          }
         } else {
-          const idle = 0.5 + 0.5 * Math.sin(t * 2.1 + i * 2.094);
+          const idle = 0.5 + 0.5 * Math.sin(t * 2.1 + i * 1.256);
           if (this.l1TrialActive) {
             p.crystalMat.color.setRGB(0.28 + idle * 0.16, 0.56 + idle * 0.24, 0.68 + idle * 0.26);
             p.ringMat.color.setRGB(0.38, 0.74, 0.88);
@@ -1070,61 +1299,82 @@ export class PuzzleSystem implements IRenderLayer {
 
   private triggerOutdoorNodeHit(idx: number, dirX: number, dirZ: number): void {
     const slot = this.outdoorSlots[idx];
-    if (!slot || !slot.active || slot.solvedState) return;
+    if (!slot || !slot.active) return;
 
     if (this.outdoorKind === 'moon_lanterns') {
+      if (this.outdoorSolved) return;
+
+      const wasAlreadyLit = slot.solvedState;
       slot.solvedState = true;
+      slot.burnTimer = MOON_LANTERN_BURN_DURATION;
       slot.hitFlash = 0.35;
       slot.lightSource.intensity = 15.0;
       this.callbacks.onSpawnShockwave(slot.x, slot.z, 1.0, 0.76, 0.34);
       this.callbacks.onSpawnHitSparks(slot.x, slot.z, 1.35, dirX, dirZ, 6);
       this.callbacks.onCameraPulse(dirX, dirZ, 0.10);
 
+      if (wasAlreadyLit) {
+        this.callbacks.onChime(600);
+        this.callbacks.onToast('Moon-Lantern stoked — burn timer refreshed (13.5s)!');
+        return;
+      }
+
       let litCount = 0;
-      for (let i = 0; i < OUTDOOR_NODE_COUNT; i++) {
+      for (let i = 0; i < L1_LANTERN_FRACTIONS.length; i++) {
         if (this.outdoorSlots[i].solvedState) litCount++;
       }
 
-      if (litCount >= OUTDOOR_NODE_COUNT) {
+      if (litCount >= L1_LANTERN_FRACTIONS.length) {
         this.outdoorSolved = true;
         const restored = this.callbacks.onRestoreFlask();
         this.callbacks.onChime(660, 1046);
         this.callbacks.onToast(
           restored
-            ? 'The Three Moon-Lanterns lit (+1 Flask) — "The frostbound seal stirs beneath the keep."'
-            : 'The Three Moon-Lanterns lit — "The frostbound seal stirs beneath the keep."',
+            ? 'The Five Moon-Lanterns burn as one (+1 Flask) — "The frostbound seal stirs beneath the keep."'
+            : 'The Five Moon-Lanterns burn as one — "The frostbound seal stirs beneath the keep."',
         );
         this.callbacks.onLoreHint(
-          'THE THREE MOON-LANTERNS',
-          'Warm amber fills the sunken causeway. "The frostbound seal stirs beneath the keep."',
+          'THE FIVE MOON-LANTERNS',
+          'Steady amber defies the midnight gale. "The frostbound seal stirs beneath the keep."',
           slot.x,
           slot.z,
           false,
         );
       } else {
-        this.callbacks.onChime(540 + litCount * 110);
-        this.callbacks.onToast(`Moon-Lantern lit (${litCount}/3)`);
+        this.callbacks.onChime(500 + litCount * 95);
+        this.callbacks.onToast(`Moon-Lantern lit (${litCount}/5) — light all 5 before the wind snuffs them!`);
       }
       return;
     }
 
     if (this.outdoorKind === 'blight_totems') {
+      if (this.outdoorSolved || slot.solvedState) return;
+
+      const expectedIdx = L2_TOTEM_ORDER[this.l2TotemProgress];
+      if (idx !== expectedIdx) {
+        // Out-of-order strike: crimson backlash shockwave + ground hazard + reform all 4 totems.
+        this.callbacks.onSpawnShockwave(slot.x, slot.z, 1.0, 0.20, 0.22);
+        this.callbacks.onSpawnHitSparks(slot.x, slot.z, 1.75, dirX, dirZ, 7);
+        this.callbacks.onSpawnGroundHazard?.(slot.x, slot.z, BLIGHT_BACKLASH_HAZARD_RADIUS);
+        this.callbacks.onCameraPulse(dirX, dirZ, 0.18);
+        this.reformBlightTotems('Wrong resonance order — crimson backlash reforms the Blight Totems!');
+        return;
+      }
+
       slot.solvedState = true;
       slot.totemCrystal.visible = false;
+      slot.lightSource.intensity = 0;
       slot.hitFlash = 0.35;
-      if (this.blightWindowTimer <= 0) {
+      if (this.l2TotemProgress === 0) {
         this.blightWindowTimer = BLIGHT_WINDOW_DURATION;
       }
-      this.callbacks.onSpawnShockwave(slot.x, slot.z, 0.45, 0.92, 0.65);
+      this.l2TotemProgress++;
+
+      this.callbacks.onSpawnShockwave(slot.x, slot.z, 0.48, 0.98, 0.56);
       this.callbacks.onSpawnHitSparks(slot.x, slot.z, 1.75, dirX, dirZ, 7);
       this.callbacks.onCameraPulse(dirX, dirZ, 0.14);
 
-      let shatteredCount = 0;
-      for (let i = 0; i < OUTDOOR_NODE_COUNT; i++) {
-        if (this.outdoorSlots[i].solvedState) shatteredCount++;
-      }
-
-      if (shatteredCount >= OUTDOOR_NODE_COUNT) {
+      if (this.l2TotemProgress >= L2_TOTEM_ORDER.length) {
         this.outdoorSolved = true;
         this.blightWindowTimer = 0;
         this.callbacks.onL2GloomPurged();
@@ -1132,46 +1382,65 @@ export class PuzzleSystem implements IRenderLayer {
         this.callbacks.onChime(700, 1120);
         this.callbacks.onToast(
           restored
-            ? 'Blight Totems purged (+1 Flask) — "The waking root answers beneath the orchard."'
-            : 'Blight Totems purged — "The waking root answers beneath the orchard."',
+            ? 'Resonance Blight Totems purged (+1 Flask) — "The waking root answers beneath the orchard."'
+            : 'Resonance Blight Totems purged — "The waking root answers beneath the orchard."',
         );
         this.callbacks.onLoreHint(
-          'THE BLIGHT TOTEMS',
+          'THE FOUR RESONANCE TOTEMS',
           'The deadwood gloom recedes. "The waking root answers beneath the orchard."',
           slot.x,
           slot.z,
           false,
         );
       } else {
-        this.callbacks.onChime(580 + shatteredCount * 120);
+        this.callbacks.onChime(560 + this.l2TotemProgress * 125);
         this.callbacks.onToast(
-          `Blight Totem shattered (${shatteredCount}/3) — ${this.blightWindowTimer.toFixed(1)}s left!`,
+          `Resonance Totem purged (${this.l2TotemProgress}/4) — ${this.blightWindowTimer.toFixed(1)}s left! Strike the emerald beacon!`,
         );
       }
     }
+  }
+
+  private reformBlightTotems(toastMessage: string): void {
+    this.blightWindowTimer = 0;
+    this.l2TotemProgress = 0;
+    for (let i = 0; i < L2_TOTEM_FRACTIONS.length; i++) {
+      const s = this.outdoorSlots[i];
+      if (!s.active) continue;
+      s.solvedState = false;
+      s.totemCrystal.visible = true;
+      s.reformFlash = 0.65;
+      s.lightSource.intensity = 0;
+    }
+    this.callbacks.onErrorBuzz();
+    this.callbacks.onToast(toastMessage);
   }
 
   private triggerDungeonPillarHit(
     idx: number,
     dirX: number,
     dirZ: number,
-    fromRangedOrParry: boolean,
+    isDeflectedOrb: boolean,
   ): void {
     const pillar = this.dungeonPillars[idx];
     if (!pillar || !pillar.active || this.dungeonSolved) return;
 
     if (this.dungeonKind === 'frostbound_seed') {
+      if (pillar.chargeLevel >= 2) return;
       if (!this.l1TrialActive) {
         this.l1TrialActive = true;
-        this.l1OrbTimer = L1_ORB_INTERVAL;
+        this.l1OrbTimer = 0.85;
+        this.l1VolleyCount = 0;
       }
       this.callbacks.onSpawnHitSparks(pillar.x, pillar.z, 1.8, dirX, dirZ, 6);
       this.callbacks.onCameraPulse(dirX, dirZ, 0.10);
-      this.chargeL1Pillar(idx, fromRangedOrParry);
+      this.applyL1PillarCharge(idx, isDeflectedOrb);
       return;
     }
 
     if (this.dungeonKind === 'waking_root') {
+      if (this.l2RoundAdvanceTimer > 0) return;
+
       if (!this.l2AwaitingInput && !this.l2DemoPlaying) {
         this.callbacks.onToast('Interact [E] with the central pedestal to awaken the rune sequence.');
         this.callbacks.onChime(440);
@@ -1180,96 +1449,142 @@ export class PuzzleSystem implements IRenderLayer {
       if (this.l2DemoPlaying) {
         this.l2DemoPlaying = false;
         this.l2AwaitingInput = true;
+        const hazardInterval = L2_ROUND_HAZARD_INTERVAL[this.l2RoundIndex];
+        if (hazardInterval > 0 && this.l2HazardTimer <= 0) {
+          this.l2HazardTimer = hazardInterval * 0.65;
+        }
       }
 
       this.callbacks.onSpawnHitSparks(pillar.x, pillar.z, 1.8, dirX, dirZ, 6);
       this.callbacks.onCameraPulse(dirX, dirZ, 0.10);
 
-      const expectedIdx = L2_SEQUENCE[this.l2InputIndex];
+      const seq = L2_ROUNDS[this.l2RoundIndex];
+      const expectedIdx = seq[this.l2InputIndex];
       if (idx === expectedIdx) {
-        pillar.charged = true;
+        pillar.chargeLevel = 2;
         pillar.lockedPermanent = true;
         pillar.flashTimer = 0.55;
         this.callbacks.onSpawnShockwave(pillar.x, pillar.z, 0.72, 1.0, 0.62);
         this.l2InputIndex++;
 
-        if (this.l2InputIndex >= L2_SEQUENCE.length) {
-          this.solveDungeonChamber('l2');
+        if (this.l2InputIndex >= seq.length) {
+          if (this.l2RoundIndex < L2_ROUNDS.length - 1) {
+            const completedRound = this.l2RoundIndex + 1;
+            this.l2RoundIndex++;
+            this.l2AwaitingInput = false;
+            this.l2InputIndex = 0;
+            this.l2HazardTimer = 0;
+            this.l2RoundAdvanceTimer = L2_ROUND_ADVANCE_DELAY;
+            this.callbacks.onClearTrialOrbs();
+
+            for (let i = 0; i < DUNGEON_PILLAR_COUNT; i++) {
+              this.dungeonPillars[i].flashTimer = 0.55;
+            }
+            this.callbacks.onSpawnShockwave(this.pedestalX, this.pedestalZ, 0.72, 1.0, 0.64);
+            this.callbacks.onChime(680, 1046);
+            this.callbacks.onToast(`Round ${completedRound}/3 complete — watch the next sequence!`);
+          } else {
+            this.solveDungeonChamber('l2');
+          }
         } else {
-          this.callbacks.onChime(580 + this.l2InputIndex * 140);
-          this.callbacks.onToast(`Waking Root Rune ${this.l2InputIndex}/3 attuned`);
+          this.callbacks.onChime(560 + this.l2InputIndex * 115);
+          this.callbacks.onToast(
+            `Waking Root (Round ${this.l2RoundIndex + 1}/3) — Rune ${this.l2InputIndex}/${seq.length} attuned`,
+          );
         }
       } else {
-        // Wrong pillar: flash crimson and reset cleanly.
+        // Wrong pillar: flash all 5 crimson, spawn warning hazard at wrong pillar, reset ONLY current round's input.
         for (let i = 0; i < DUNGEON_PILLAR_COUNT; i++) {
           const p = this.dungeonPillars[i];
-          p.charged = false;
+          p.chargeLevel = 0;
           p.lockedPermanent = false;
-          p.errorFlashTimer = 0.58;
+          p.errorFlashTimer = 0.60;
         }
         this.l2InputIndex = 0;
         this.callbacks.onErrorBuzz();
-        this.callbacks.onSpawnShockwave(pillar.x, pillar.z, 1.0, 0.25, 0.28);
-        this.callbacks.onToast('Wrong rune — press [E] at the pedestal to watch the sequence again.');
+        this.callbacks.onSpawnShockwave(pillar.x, pillar.z, 1.0, 0.24, 0.26);
+        this.callbacks.onSpawnGroundHazard?.(pillar.x, pillar.z, L2_WRONG_PILLAR_HAZARD_RADIUS);
+        this.callbacks.onToast(
+          `Wrong rune (Round ${this.l2RoundIndex + 1}/3) — press [E] at the pedestal to replay this round's sequence.`,
+        );
       }
     }
   }
 
-  private chargeL1Pillar(idx: number, lockPermanent: boolean): void {
+  private applyL1PillarCharge(idx: number, instantFullLock: boolean): void {
     const pillar = this.dungeonPillars[idx];
-    if (!pillar || !pillar.active || this.dungeonSolved) return;
+    if (!pillar || !pillar.active || this.dungeonSolved || pillar.chargeLevel >= 2) return;
 
-    pillar.charged = true;
-    if (lockPermanent) {
+    if (instantFullLock || pillar.chargeLevel === 1) {
+      pillar.chargeLevel = 2;
       pillar.lockedPermanent = true;
-    } else if (!pillar.lockedPermanent && this.l1MeleeWindowTimer <= 0) {
-      this.l1MeleeWindowTimer = L1_MELEE_WINDOW;
+      pillar.decayTimer = 0;
+      pillar.flashTimer = 0.58;
+      this.callbacks.onSpawnShockwave(pillar.x, pillar.z, 0.60, 0.98, 1.0);
+    } else {
+      pillar.chargeLevel = 1;
+      pillar.lockedPermanent = false;
+      pillar.decayTimer = L1_HALF_CHARGE_DECAY;
+      pillar.flashTimer = 0.36;
+      this.callbacks.onSpawnShockwave(pillar.x, pillar.z, 0.42, 0.80, 0.92);
+      this.callbacks.onChime(520);
+      this.callbacks.onToast('Frostbound Pillar half-charged (1/2) — strike again within 9.5s or Parry to lock!');
+      return;
     }
-    pillar.flashTimer = 0.52;
-    this.callbacks.onSpawnShockwave(pillar.x, pillar.z, 0.56, 0.96, 1.0);
 
-    let chargedCount = 0;
+    let lockedCount = 0;
     for (let i = 0; i < DUNGEON_PILLAR_COUNT; i++) {
-      if (this.dungeonPillars[i].charged) chargedCount++;
+      if (this.dungeonPillars[i].chargeLevel >= 2) lockedCount++;
     }
 
-    if (chargedCount >= DUNGEON_PILLAR_COUNT) {
+    if (lockedCount >= DUNGEON_PILLAR_COUNT) {
       this.solveDungeonChamber('l1');
     } else {
-      this.callbacks.onChime(600 + chargedCount * 130);
-      this.callbacks.onToast(`Frostbound Rune charged (${chargedCount}/3)`);
+      this.callbacks.onChime(600 + lockedCount * 105);
+      this.callbacks.onToast(`Frostbound Rune locked (${lockedCount}/5)`);
     }
   }
 
-  private startL2SequenceDemo(): void {
+  private startL2RoundDemo(roundIdx: number, showIntroToast: boolean): void {
     for (let i = 0; i < DUNGEON_PILLAR_COUNT; i++) {
       const p = this.dungeonPillars[i];
-      p.charged = false;
+      p.chargeLevel = 0;
       p.lockedPermanent = false;
+      p.decayTimer = 0;
       p.flashTimer = 0;
       p.errorFlashTimer = 0;
     }
+    this.l2RoundIndex = roundIdx;
     this.l2DemoPlaying = true;
     this.l2AwaitingInput = false;
     this.l2DemoStep = 0;
     this.l2DemoTimer = 0.28;
     this.l2InputIndex = 0;
+    this.l2HazardTimer = 0;
     this.callbacks.onSpawnShockwave(this.pedestalX, this.pedestalZ, 0.74, 0.98, 0.58);
-    this.callbacks.onToast('Trial of the Waking Root — Watch the 3-pillar pulse sequence...');
+    if (showIntroToast) {
+      const seqLen = L2_ROUNDS[roundIdx].length;
+      const hazardNote = roundIdx > 0 ? ' Dodge blight eruptions while attuning!' : '';
+      this.callbacks.onToast(
+        `Trial of the Waking Root — Round ${roundIdx + 1}/3: Watch the ${seqLen}-pillar sequence...${hazardNote}`,
+      );
+    }
   }
 
   private solveDungeonChamber(seal: SealKey): void {
     this.dungeonSolved = true;
     this.l1TrialActive = false;
-    this.l1MeleeWindowTimer = 0;
     this.l2DemoPlaying = false;
     this.l2AwaitingInput = false;
+    this.l2RoundAdvanceTimer = 0;
+    this.l2HazardTimer = 0;
     this.callbacks.onClearTrialOrbs();
 
     for (let i = 0; i < DUNGEON_PILLAR_COUNT; i++) {
       const p = this.dungeonPillars[i];
-      p.charged = true;
+      p.chargeLevel = 2;
       p.lockedPermanent = true;
+      p.decayTimer = 0;
       p.flashTimer = 0.65;
     }
 

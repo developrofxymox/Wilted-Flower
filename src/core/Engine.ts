@@ -44,6 +44,8 @@ import type { TerrainGrid } from './TerrainGrid';
 import { LevelManager } from './LevelManager';
 import { DUNGEON_CHAMBER } from '../rendering/RuinsAndRocks';
 import type { PuzzleCallbacks, SealKey } from '../world/PuzzleSystem';
+import { SoundtrackSystem, type SoundtrackUpdateState } from '../audio/SoundtrackSystem';
+import { WeatherAudioSystem, type WeatherAudioState } from '../audio/WeatherAudioSystem';
 import {
   getLevelDefinition,
   getNextLevelDefinition,
@@ -377,11 +379,34 @@ export class Engine {
   public aimX = 0;
   public aimY = 1;
 
-  // Damped directional camera punch (decays cleanly in ~0.10s) + lazily-created clang synth.
+  // Damped directional camera punch (decays cleanly in ~0.10s) + lazily-created clang synth + adaptive soundtrack & storm audio.
   private camPunchX = 0;
   private camPunchZ = 0;
   private audioContext: AudioContext | null = null;
   private clangNoiseBuffer: AudioBuffer | null = null;
+  private readonly soundtrack = new SoundtrackSystem();
+  private readonly weatherAudio = new WeatherAudioSystem();
+  private audioUnlocked = false;
+  private lastVictoryEndingId: EndingId = 'noon_restored';
+  private readonly soundtrackStateScratch: SoundtrackUpdateState = {
+    levelId: 'act1_hollow',
+    inDungeon: false,
+    bossAggroed: false,
+    bossPhaseIndex: 0,
+    isTitleScreen: true,
+    isVictoryScreen: false,
+    victoryEndingId: 'noon_restored',
+    isPaused: false,
+  };
+  private readonly weatherAudioStateScratch: WeatherAudioState = {
+    rainIntensity: 0,
+    windIntensity: 0,
+    inDungeon: false,
+    isPaused: false,
+  };
+  private readonly handleAudioUnlockGesture = (): void => {
+    this.unlockGameAudio();
+  };
 
   constructor(container: HTMLElement) {
     this.container = container;
@@ -547,6 +572,22 @@ export class Engine {
       getSealsClaimed: () => this.sealsClaimed,
       getBossDeathCounts: () => this.bossDeaths,
       previewEnding: (endingId) => this.previewEnding(endingId),
+      getMusicVolume: () => this.soundtrack.getVolume(),
+      setMusicVolume: (v) => {
+        this.unlockGameAudio();
+        this.soundtrack.setVolume(v);
+      },
+      getAmbienceVolume: () => this.weatherAudio.getVolume(),
+      setAmbienceVolume: (v) => {
+        this.unlockGameAudio();
+        this.weatherAudio.setVolume(v);
+      },
+      isAudioMuted: () => this.soundtrack.isMuted(),
+      setAudioMuted: (muted) => {
+        this.unlockGameAudio();
+        this.soundtrack.setMuted(muted);
+        this.weatherAudio.setMuted(muted);
+      },
       getCustomAssets: () => AssetRegistry.getCustomPngAssets(),
       registerPng: (asset) => this.registerCustomPng(asset),
       deletePng: (id) => this.deleteCustomPng(id),
@@ -686,6 +727,8 @@ export class Engine {
     this.postProcess.setSize(this.renderer);
     this.camera.updateMatrixWorld(true);
     window.addEventListener('resize', this.onResize);
+    window.addEventListener('pointerdown', this.handleAudioUnlockGesture, { passive: true });
+    window.addEventListener('keydown', this.handleAudioUnlockGesture, { passive: true });
   }
 
   public addLayer(layer: IRenderLayer & { canopyObject3D?: THREE.Object3D }): void {
@@ -854,6 +897,31 @@ export class Engine {
           this.enemies.spawnHitSparks(x, y, h, dx, dy, count),
         onSpawnParryOrb: (x, z, vx, vz) => {
           this.hazardPool.spawnProjectile(x, z, vx, vz, true, 8, 0.36, 4.2, null, 0, 'orb', false);
+        },
+        onSpawnCrimsonFan: (x, z, dirX, dirZ) => {
+          const baseAng = Math.atan2(dirZ, dirX);
+          for (let k = -1; k <= 1; k++) {
+            const a = baseAng + k * 0.34;
+            const ca = Math.cos(a);
+            const sa = Math.sin(a);
+            this.hazardPool.spawnProjectile(
+              x + ca * 1.1,
+              z + sa * 1.1,
+              ca * 8.2,
+              sa * 8.2,
+              false,
+              12,
+              0.34,
+              3.6,
+              null,
+              0,
+              'orb',
+              false,
+            );
+          }
+        },
+        onSpawnGroundHazard: (x, z, radius) => {
+          this.hazardPool.spawnGroundCircle(x, z, radius, 1.05, 0.38, 16, 0xff3b2f);
         },
         onClearTrialOrbs: () => {
           this.hazardPool.clear();
@@ -1409,11 +1477,28 @@ export class Engine {
   }
 
   /**
+   * Unlock and share a single Web Audio context across the adaptive soundtrack,
+   * storm/thunder ambience, and combat SFX on the first pointer/key gesture.
+   */
+  private unlockGameAudio(): void {
+    const ctx = this.soundtrack.unlock(this.audioContext ?? undefined);
+    if (!ctx) return;
+    this.audioContext = ctx;
+    this.weatherAudio.unlock(ctx);
+    if (!this.audioUnlocked && ctx.state === 'running') {
+      this.audioUnlocked = true;
+      window.removeEventListener('pointerdown', this.handleAudioUnlockGesture);
+      window.removeEventListener('keydown', this.handleAudioUnlockGesture);
+    }
+  }
+
+  /**
    * Synthesized metallic sword clang (Web Audio). Created lazily on the first
    * parry so the AudioContext initialises inside a real user gesture; no
    * external audio assets are required.
    */
   private playParryClang(): void {
+    if (this.soundtrack.isMuted()) return;
     try {
       if (!this.audioContext) {
         const Ctor =
@@ -1982,6 +2067,36 @@ export class Engine {
       this.layers[i].update(ctx);
     }
 
+    // Sync outdoor lightning flashes -> AsciiPostProcess, delayed speed-of-sound thunder,
+    // storm ambience (muffled underground), and adaptive procedural soundtrack (zero allocs).
+    const weather = this.levelManager?.getWeatherLayer() ?? null;
+    this.postProcess.setLightningFlash(!this.inDungeon && weather ? weather.getLightningFlash() : 0);
+    if (weather) {
+      const thunderDist = weather.consumePendingThunder();
+      if (thunderDist >= 0) {
+        this.weatherAudio.triggerThunder(thunderDist);
+      }
+    }
+    const audioPaused = this.inventoryOpen || this.dialogueOpen;
+    const ws = this.weatherAudioStateScratch;
+    ws.rainIntensity = weather ? weather.getRainIntensity() : 0;
+    ws.windIntensity = weather ? weather.getWindIntensity() : 0;
+    ws.inDungeon = this.inDungeon;
+    ws.isPaused = audioPaused;
+    this.weatherAudio.update(dt, ws);
+
+    const bossForAudio = this.enemies.getBoss();
+    const ss = this.soundtrackStateScratch;
+    ss.levelId = this.activeTheme.id;
+    ss.inDungeon = this.inDungeon;
+    ss.bossAggroed = !this.inDungeon && this.enemies.isBossAggroed();
+    ss.bossPhaseIndex = bossForAudio?.bossController?.currentPhaseIndex ?? 0;
+    ss.isTitleScreen = this.startScreenActive;
+    ss.isVictoryScreen = this.victoryScreenActive;
+    ss.victoryEndingId = this.lastVictoryEndingId;
+    ss.isPaused = audioPaused;
+    this.soundtrack.update(dt, ss);
+
     // Flask use adds a brief emerald-gold bloom pulse.
     const potionPulse = this.potionPulseTimer > 0 ? this.potionPulseTimer / POTION_PULSE_DURATION : 0;
     this.postProcess.setBurstGlow(potionPulse);
@@ -2437,6 +2552,7 @@ export class Engine {
     ) {
       this.bossDefeatHandled = true;
       this.bossDefeated = true;
+      this.soundtrack.triggerBossDefeatCadence();
       // Immediately clear every projectile, shockwave ring, bramble, clone, banner, and arena ring post-victory.
       this.hazardPool.clear();
       this.enemies.clearBossSummons();
@@ -3023,6 +3139,7 @@ export class Engine {
 
   /** Crisp solar-cyan snap chime when launching an Ember Lance (Web Audio, best-effort). */
   private playEmberLanceSnap(): void {
+    if (this.soundtrack.isMuted()) return;
     try {
       if (!this.audioContext) {
         const Ctor =
@@ -3857,9 +3974,11 @@ export class Engine {
     this.hud.hideBossDialogue();
     this.hud.setVisible(false);
     this.drainGameplayInput();
+    const resolvedEnding = this.resolveEnding();
+    this.lastVictoryEndingId = resolvedEnding;
     const { boonNames, totalBoons } = this.collectVictoryBoonStats();
     this.victoryScreen.show({
-      endingId: this.resolveEnding(),
+      endingId: resolvedEnding,
       elapsedSeconds: this.runElapsedSeconds,
       boonNames,
       totalBoons,
@@ -3874,6 +3993,7 @@ export class Engine {
     this.closeInventory();
     this.victoryPreviewActive = true;
     this.victoryScreenActive = true;
+    this.lastVictoryEndingId = endingId;
     this.hud.hideBossDialogue();
     this.hud.setVisible(false);
     this.drainGameplayInput();
@@ -3970,6 +4090,7 @@ export class Engine {
 
   /** Soft two-tone chime for flask use (Web Audio, best-effort). */
   private playPotionChime(): void {
+    if (this.soundtrack.isMuted()) return;
     try {
       if (!this.audioContext) {
         const Ctor =
@@ -4150,6 +4271,8 @@ export class Engine {
     if (this.rafId !== null) cancelAnimationFrame(this.rafId);
     if (this.levelTransitionRafId !== null) cancelAnimationFrame(this.levelTransitionRafId);
     window.removeEventListener('resize', this.onResize);
+    window.removeEventListener('pointerdown', this.handleAudioUnlockGesture);
+    window.removeEventListener('keydown', this.handleAudioUnlockGesture);
     this.input.dispose();
     this.player3D.dispose();
     this.weapon.dispose();
@@ -4170,8 +4293,12 @@ export class Engine {
     this.atlas.dispose();
     disposeProceduralNormals();
     this.playerReflectionRT.dispose();
+    this.weatherAudio.dispose();
+    this.soundtrack.dispose();
     if (this.audioContext) {
-      void this.audioContext.close();
+      if (this.audioContext.state !== 'closed') {
+        void this.audioContext.close().catch(() => {});
+      }
       this.audioContext = null;
       this.clangNoiseBuffer = null;
     }

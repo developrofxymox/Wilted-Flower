@@ -80,6 +80,7 @@ export function createHollowHuskModel(): THREE.Group {
     hunchPitch: 0.28,
     clothColor: 0x1a1e24,
     armorColor: 0x8b96a3,
+    eyeGlintColor: 0x7cb8e0,
     headStyle: 'hood',
     leftPauldronScale: 1.15,
     rightPauldronScale: 1.05,
@@ -107,6 +108,7 @@ export function createBlightStalkerModel(): THREE.Group {
     hunchPitch: 0.14,
     clothColor: 0x141c18,
     armorColor: 0xd0dad2,
+    eyeGlintColor: 0x5cf29c,
     headStyle: 'hood_visor',
     leftPauldronScale: 0.55,
     rightPauldronScale: 0.55,
@@ -123,7 +125,7 @@ export function createBlightStalkerModel(): THREE.Group {
 
 /**
  * ash_caster (L1-L4 backline)
- * Hooded robed articulated silhouette (#1b1620 robes, glowing amber staff)
+ * Hooded robed articulated silhouette (#1b1620 robes, glowing amber staff & halo)
  * sharing ArticulatedRig's geometry cache (zero extra geometry buffers per instance).
  */
 export function createAshCasterModel(): THREE.Group {
@@ -133,10 +135,14 @@ export function createAshCasterModel(): THREE.Group {
     torsoWidth: 0.92,
     hunchPitch: 0.06,
     clothColor: 0x1b1620,
-    armorColor: 0x827890,
+    armorColor: 0x8d829e,
+    accentColor: 0xc28a46,
+    eyeGlintColor: 0xffb84d,
+    staffHaloColor: 0xffb84d,
     headStyle: 'hood',
-    leftPauldronScale: 0.40,
-    rightPauldronScale: 0.40,
+    shoulderStyle: 'ragged_shawl',
+    leftPauldronScale: 0.42,
+    rightPauldronScale: 0.42,
     cloakLength: 1.24,
     cloakWidth: 1.16,
     hasHipLantern: false,
@@ -150,7 +156,7 @@ export function createAshCasterModel(): THREE.Group {
 
 /**
  * colonnade_lancer (L4, Dungeon Elites)
- * Tall upright articulated silhouette (#22262e armor cloth, bright silver helm & longspear)
+ * Tall upright articulated silhouette (#22262e armor cloth, crested silver helm, royal tabard & longspear)
  * sharing ArticulatedRig's geometry cache (zero extra geometry buffers per instance).
  */
 export function createColonnadeLancerModel(): THREE.Group {
@@ -160,8 +166,11 @@ export function createColonnadeLancerModel(): THREE.Group {
     torsoWidth: 1.02,
     hunchPitch: 0.0,
     clothColor: 0x22262e,
-    armorColor: 0xd6e2f0,
+    armorColor: 0xdbe6f4,
+    accentColor: 0xd4b678,
     headStyle: 'helm',
+    headAccessory: 'lancer_helm',
+    tabardTrim: true,
     leftPauldronScale: 1.18,
     rightPauldronScale: 1.12,
     cloakLength: 1.12,
@@ -358,6 +367,7 @@ export function createHollowSentinelModel(): THREE.Group {
     clothColor: 0x14181f,
     armorColor: 0x9aa8ba,
     bladeColor: 0x66c2ff, // Cold glacial frost-blue notched greatsword (#66c2ff)
+    eyeGlintColor: 0x66c2ff,
     headStyle: 'helm',
     headAccessory: 'horned_greathelm',
     shoulderStyle: 'jagged_slab',
@@ -377,7 +387,7 @@ export function createHollowSentinelModel(): THREE.Group {
 
 /**
  * blind_gardener (Level 2 Boss — The Blind Gardener)
- * Tall gaunt forward-leaning frame, deep blindfolded/pointed cowl, trailing ragged shawl strips,
+ * Tall gaunt forward-leaning frame, deep blindfolded/pointed cowl with thorny antlers, trailing ragged shawl strips,
  * and oversized curved jade-emerald twin crescent shears (#5cf29c) that split in Phase 2.
  */
 export function createBlindGardenerModel(): THREE.Group {
@@ -389,6 +399,7 @@ export function createBlindGardenerModel(): THREE.Group {
     hunchPitch: 0.20,
     clothColor: 0x161b18,
     armorColor: 0xb8c7b0,
+    accentColor: 0x4b7054,
     bladeColor: 0x5cf29c, // Eerie jade-emerald twin crescent shears (#5cf29c)
     headStyle: 'hood',
     headAccessory: 'blind_cowl',
@@ -409,7 +420,7 @@ export function createBlindGardenerModel(): THREE.Group {
 
 /**
  * the_ronin (Level 3 Boss — The Ronin)
- * Iconic wide woven kasa hat (bright rim + dark under-shadow), layered haori collar,
+ * Iconic wide woven kasa hat (bright rim + dark under-shadow), layered samurai sode & kusazuri,
  * dynamic split haori coat tails, and elongated curved crimson-amber odachi (#ff6b4a).
  */
 export function createRoninBossModel(): THREE.Group {
@@ -421,14 +432,14 @@ export function createRoninBossModel(): THREE.Group {
     hunchPitch: 0.04,
     clothColor: 0x12141a,
     armorColor: 0xd8c2a8,
-    accentColor: 0x8f2428,
+    accentColor: 0xb83232,
     bladeColor: 0xff6b4a, // Elongated curved crimson-amber odachi (#ff6b4a)
     headStyle: 'kasa',
     headAccessory: 'wide_kasa',
     shoulderStyle: 'layered_collar',
     backAccessory: 'split_haori',
-    leftPauldronScale: 0.64,
-    rightPauldronScale: 0.64,
+    leftPauldronScale: 0.68,
+    rightPauldronScale: 0.68,
     cloakLength: 1.24,
     cloakWidth: 1.14,
     hasHipLantern: false,
@@ -442,27 +453,31 @@ export function createRoninBossModel(): THREE.Group {
 
 /**
  * spire_vanguard (Level 4 Boss — The Spire Vanguard)
- * Tall upright noble proportions, crested silver knight helm, streaming 3-segment banner-cape,
- * and tall morning-gold winged longspear (#ffd45c) that brightens in Phase 2.
+ * Seraphic Sun-Lancer: winged Valkyrie sun-helm, floating radiant halo & 4 orbiting prism shards,
+ * articulated gilded seraph wings, streaming heraldic banner-cape, and celestial winged sun-spear (#ffe066).
  */
 export function createSpireVanguardModel(): THREE.Group {
   const rig = createArticulatedRig({
-    heightScale: 1.08,
-    shoulderWidth: 0.29,
-    torsoWidth: 1.04,
-    waistWidth: 0.90,
+    heightScale: 1.10,
+    shoulderWidth: 0.30,
+    torsoWidth: 1.06,
+    waistWidth: 0.88,
     hunchPitch: 0.0,
-    clothColor: 0x1e232c,
-    armorColor: 0xe6d8b8,
-    bladeColor: 0xffd45c, // Morning-gold winged longspear (#ffd45c)
+    clothColor: 0x1a1f2a,
+    armorColor: 0xf0e2be,
+    accentColor: 0xffd25a,
+    bladeColor: 0xffe066,     // Morning-gold winged celestial sun-spear (#ffe066)
+    bladeCoreColor: 0xfff6c8, // Luminous solar-ivory highlight core
+    eyeGlintColor: 0xffe885,
     headStyle: 'helm',
     headAccessory: 'crested_helm',
     shoulderStyle: 'noble_plate',
     backAccessory: 'banner_cape',
-    leftPauldronScale: 1.30,
-    rightPauldronScale: 1.22,
-    cloakLength: 1.32,
-    cloakWidth: 1.10,
+    tabardTrim: true,
+    leftPauldronScale: 1.34,
+    rightPauldronScale: 1.26,
+    cloakLength: 1.34,
+    cloakWidth: 1.14,
     hasHipLantern: false,
     attachOdachi: false,
     weaponStyle: 'winged_longspear',

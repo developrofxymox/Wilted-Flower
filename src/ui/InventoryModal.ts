@@ -82,6 +82,12 @@ export interface ModalServices {
   getSealsClaimed(): { readonly l1: boolean; readonly l2: boolean };
   getBossDeathCounts(): Readonly<Record<string, number>>;
   previewEnding(endingId: EndingId): void;
+  getMusicVolume(): number;
+  setMusicVolume(v: number): void;
+  getAmbienceVolume(): number;
+  setAmbienceVolume(v: number): void;
+  isAudioMuted(): boolean;
+  setAudioMuted(muted: boolean): void;
   getCustomAssets(): CustomPngAsset[];
   registerPng(asset: CustomPngAsset): void;
   deletePng(id: string): void;
@@ -1644,6 +1650,49 @@ export class InventoryModal {
     });
     camCard.appendChild(toggleBtn);
     wrap.appendChild(camCard);
+
+    // Audio & Soundtrack (Music Volume, Weather & Thunder Volume, Mute Toggle)
+    const audioCard = document.createElement('div');
+    audioCard.className = 'drawer-card';
+    const audioTitle = document.createElement('div');
+    audioTitle.className = 'drawer-card__title';
+    audioTitle.textContent = 'Audio & Soundtrack';
+    audioCard.appendChild(audioTitle);
+
+    const muted = this.services.isAudioMuted();
+    const muteBtn = document.createElement('button');
+    muteBtn.type = 'button';
+    muteBtn.className = 'inventory-modal__toggle';
+    muteBtn.innerHTML =
+      `<span class="inventory-modal__toggle-label">Game Audio</span>` +
+      `<span class="inventory-modal__toggle-state ${muted ? 'is-off' : 'is-on'}">${muted ? 'MUTED' : 'ON'}</span>`;
+    muteBtn.addEventListener('click', () => {
+      this.services.setAudioMuted(!this.services.isAudioMuted());
+      this.render();
+    });
+    audioCard.appendChild(muteBtn);
+
+    audioCard.append(
+      this.makeStatSlider(
+        'Soundtrack Volume',
+        0,
+        100,
+        5,
+        Math.round(this.services.getMusicVolume() * 100),
+        '%',
+        (v) => this.services.setMusicVolume(v / 100),
+      ),
+      this.makeStatSlider(
+        'Storm & Thunder Ambience',
+        0,
+        100,
+        5,
+        Math.round(this.services.getAmbienceVolume() * 100),
+        '%',
+        (v) => this.services.setAmbienceVolume(v / 100),
+      ),
+    );
+    wrap.appendChild(audioCard);
 
     // Playtest Stat Tuning
     const tuningCard = document.createElement('div');

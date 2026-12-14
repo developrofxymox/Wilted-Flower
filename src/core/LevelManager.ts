@@ -376,6 +376,11 @@ export class LevelManager {
     return this.valleyWorld?.dungeonEntrance ?? this.activeDef?.dungeon?.fixedEntrance ?? null;
   }
 
+  /** Active biome WeatherLayer (exposes live lightning flash, rain/wind intensity & delayed thunder events). */
+  public getWeatherLayer(): WeatherLayer | null {
+    return this.weather;
+  }
+
   /** Active seeded procedural off-map mini-dungeon layout (archetype, bounds, sockets, torches). */
   public getDungeonLayout(): DungeonLayout | null {
     return this.dungeonLayout;
@@ -857,6 +862,7 @@ export class LevelManager {
       85,
       this.engine.renderConfig,
     );
+    this.weather.setWeatherProfile(this.theme.id);
     this.weather.setLightingColors(
       hexToColor(this.theme.palette.sunColor),
       hexToColor(this.theme.palette.skyFillColor),

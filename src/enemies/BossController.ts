@@ -104,6 +104,10 @@ export interface BossMoveDef {
   brambleActiveTime?: number;
   /** Angular offset in radians from player vector (e.g. zigzag graze dash / feint side-step). */
   dashAngleOffset?: number;
+  /** If true, picks left/right sign for `dashAngleOffset` dynamically (steering inward near the arena rim). */
+  randomDashOffsetSign?: boolean;
+  /** Optional athletic midair hop height (world units) during active movement (e.g. Flanking Vault-Strike). */
+  vaultHopHeight?: number;
   /** If true (and `phaseIndex >= beamMinPhase`), leaves a delayed golden light-beam trail along thrust vector. */
   spawnBeamTrail?: boolean;
   beamMinPhase?: number;
@@ -121,6 +125,8 @@ export interface BossMoveDef {
   beamLength?: number;
   /** Number of criss-crossing lanes for `'lane_web'` (4 to 8, plus 1 lane aimed through the player). */
   laneCount?: number;
+  /** Optional Phase 2+ lane count override for `'lane_web'` (e.g. 5 in P1 -> 7 in P2/P3). */
+  laneCountP2?: number;
   /** Number of staggered stacking meteors for `'meteor_shower'` (e.g. 10 in P2, 16 in P3). */
   meteorCount?: number;
   /** Delay in seconds between stamped meteor telegraphs during `'meteor_shower'` (default 0.14s). */
@@ -175,12 +181,18 @@ export interface BossMoveDef {
   joustPassesP1?: number;
   /** Phase 2 aerial streak pass count for `'sky_joust'` (default 3). */
   joustPassesP2?: number;
-  /** Phase 3 aerial streak pass count for `'sky_joust'` (Pale Sovereign, default 4). */
+  /** Phase 3 aerial streak pass count for `'sky_joust'` (default 4). */
   joustPassesP3?: number;
-  /** Staggered Noon Meteors dropped per aerial Sky-Joust pass in Phase 2 (Pale Sovereign). */
+  /** Staggered Sun/Noon Meteors dropped per aerial Sky-Joust pass in Phase 2. */
   joustMeteorsP2?: number;
-  /** Staggered Noon Meteors dropped per aerial Sky-Joust pass in Phase 3 (Pale Sovereign). */
+  /** Staggered Sun/Noon Meteors dropped per aerial Sky-Joust pass in Phase 3. */
   joustMeteorsP3?: number;
+  /** Optional radial prism bolt count shed at each aerial Sky-Joust pass midpoint in Phase 1. */
+  joustPassPulseCount?: number;
+  /** Optional radial prism bolt count shed at each aerial Sky-Joust pass midpoint in Phase 2/3. */
+  joustPassPulseCountP2?: number;
+  /** Optional bolt speed for radial prism pulses shed during Sky-Joust passes (default 7.6). */
+  joustPassPulseSpeed?: number;
   zoneColorHex?: number;
 }
 
@@ -369,6 +381,7 @@ const SKY_JOUST_HOVER_TIME = 0.45;
 const SKY_JOUST_HOVER_HEIGHT = 8.5;
 const SKY_JOUST_DIVE_TIME = 0.22;
 const SUN_BANNER_RESPAWN_COOLDOWN = 14.0;
+const SPIRE_SUN_BANNER_RESPAWN_COOLDOWN = 12.5;
 
 /**
  * Reusable data-driven multi-phase boss state machine (zero per-frame allocations).
@@ -425,6 +438,7 @@ export class BossController {
   private arenaZ = 0;
   private arenaRadius = 16.0;
   private arenaConstricted = false;
+  private arenaConstrictionInset = 0;
   private rngState: number;
 
   // Boss 4 (Spire Vanguard) & Boss 5 (Pale Sovereign) Sky-Joust & Sun-Clock Banner state (zero allocations).
@@ -441,6 +455,7 @@ export class BossController {
   private skyJoustEndZ = 0;
   private skyJoustMeteorsToDrop = 0;
   private skyJoustMeteorsDropped = 0;
+  private skyJoustPulseFired = false;
   private sunBannerCooldown = 0;
   private pendingSunClock = false;
   private sunBannerEscalated3 = false;
@@ -847,9 +862,12 @@ export class BossController {
     return true;
   }
 
-  /** Notify Boss 4 (Spire Vanguard) that its Sun-Banner was destroyed so its 14s respawn cooldown begins. */
+  /** Notify Boss 4 (Spire Vanguard) / Boss 5 (Pale Sovereign) that its Sun-Banner was destroyed so its respawn cooldown begins. */
   public notifySunBannerDestroyed(): void {
-    this.sunBannerCooldown = SUN_BANNER_RESPAWN_COOLDOWN;
+    this.sunBannerCooldown =
+      this.def.id === 'spire_vanguard'
+        ? SPIRE_SUN_BANNER_RESPAWN_COOLDOWN
+        : SUN_BANNER_RESPAWN_COOLDOWN;
   }
 
   /** Mark a melee strike as having landed on the player so it cannot double-hit within one active window. */
@@ -899,6 +917,7 @@ export class BossController {
     this.pendingFlaskPunish = false;
     this.punishCooldown = 0;
     this.arenaConstricted = false;
+    this.arenaConstrictionInset = 0;
     this.airHeight = 0;
     this.skyJoustStage = 0;
     this.skyJoustStageTimer = 0;
@@ -912,6 +931,7 @@ export class BossController {
     this.skyJoustEndZ = 0;
     this.skyJoustMeteorsToDrop = 0;
     this.skyJoustMeteorsDropped = 0;
+    this.skyJoustPulseFired = false;
     this.sunBannerCooldown = 0;
     this.pendingSunClock = false;
     this.sunBannerEscalated3 = false;
@@ -1079,6 +1099,9 @@ export class BossController {
       } else if (kind === 'slam_ring' || kind === 'leap_slam') {
         out.state = 'slam';
         out.progress = u * 0.38;
+      } else if (kind === 'thrust' && (this.activeMove?.vaultHopHeight ?? 0) > 0) {
+        out.state = 'dash';
+        out.progress = u * 0.25;
       } else if (kind === 'thrust') {
         out.state = 'thrust';
         out.progress = u * 0.30;
@@ -1148,6 +1171,9 @@ export class BossController {
       } else if (kind === 'slam_ring' || kind === 'leap_slam') {
         out.state = 'slam';
         out.progress = 0.38 + u * 0.32;
+      } else if (kind === 'thrust' && (this.activeMove?.vaultHopHeight ?? 0) > 0) {
+        out.state = 'dash';
+        out.progress = 0.25 + u * 0.75;
       } else if (kind === 'thrust') {
         out.state = 'thrust';
         out.progress = 0.30 + u * 0.38;
@@ -1257,17 +1283,15 @@ export class BossController {
     }
     this.hasActiveClones = ctx.hasActiveBlightClones?.() === true;
 
-    // Boss 4 (Spire Vanguard) Phase 2 Sun-Banner escalation: 2 opposing beams -> 3 beams below 25% HP.
+    // Boss 4 (Spire Vanguard) Phase 3 Sun-Banner safety invariant: ensure active banner runs 3 beams @ 0.58 rad/s.
     if (
       this.def.id === 'spire_vanguard' &&
-      this.phaseIndex >= 1 &&
+      this.phaseIndex >= 2 &&
       !this.sunBannerEscalated3 &&
-      ctx.isSunBannerActive?.() &&
-      enemy.maxHp > 0 &&
-      enemy.hp / enemy.maxHp <= 0.25
+      ctx.isSunBannerActive?.()
     ) {
       this.sunBannerEscalated3 = true;
-      ctx.onUpdateSunBannerBeams?.(3, this.arenaRadius, 0.42, 20, UNPARRYABLE_CRIMSON_HEX);
+      ctx.onUpdateSunBannerBeams?.(3, this.arenaRadius, 0.58, 22, UNPARRYABLE_CRIMSON_HEX);
     }
 
     // Guard against non-finite positions or timers so the boss state machine can never lock or poison NaN.
@@ -1571,6 +1595,9 @@ export class BossController {
         }
 
         if (move) {
+          if (move.vaultHopHeight && move.vaultHopHeight > 0) {
+            this.airHeight = Math.sin(this.activeProgress * Math.PI) * move.vaultHopHeight;
+          }
           if (move.attackKind === 'spiral_barrage') {
             this.tickSpiralBarrage(dt, move, enemy, ctx);
           } else if (move.attackKind === 'double_spiral') {
@@ -1591,6 +1618,7 @@ export class BossController {
         }
 
         if (this.stateTimer <= 0) {
+          this.airHeight = 0;
           // Immediately follow pushback_pulse or backstep_dash with a ranged volley or wide dash-attack!
           if (move?.attackKind === 'pushback_pulse') {
             const bias = this.postSpacingBias;
@@ -1733,10 +1761,20 @@ export class BossController {
 
     // Clear active clones on Blind Gardener phase shift; queue / upgrade Sun-Clock Banner on Spire Vanguard & Pale Sovereign!
     ctx.onShatterBlightClones?.(false);
-    if (this.def.id === 'spire_vanguard' && newPhaseIndex >= 1) {
+    if (this.def.id === 'spire_vanguard' && newPhaseIndex === 1) {
+      // Phase 2 (Ascension of the Sun-Dial): plant Sun-Banner with 2 faster rotating beams (0.50 rad/s).
       this.pendingSunClock = true;
       this.sunBannerCooldown = 0;
       this.sunBannerEscalated3 = false;
+    } else if (this.def.id === 'spire_vanguard' && newPhaseIndex >= 2) {
+      // Phase 3 (Zenith Eclipse): escalate active Sun-Banner live to 3 beams (0.58 rad/s), or queue planting it!
+      this.sunBannerEscalated3 = true;
+      if (ctx.isSunBannerActive?.()) {
+        ctx.onUpdateSunBannerBeams?.(3, this.arenaRadius, 0.58, 22, UNPARRYABLE_CRIMSON_HEX);
+      } else {
+        this.pendingSunClock = true;
+        this.sunBannerCooldown = 0;
+      }
     } else if (this.def.id === 'pale_sovereign' && newPhaseIndex === 1) {
       // Phase 2 (Breaking the Seal): plant Crown-Banner with 3 rotating golden Sun-Clock beams.
       this.pendingSunClock = true;
@@ -1763,10 +1801,12 @@ export class BossController {
 
     const phase = this.def.phases[newPhaseIndex];
 
-    // Optional outer Sunlit Haze Arena Ring constriction (Pale Sovereign Phase 3 — Noon Unbound).
+    // Optional outer perimeter constriction hazard ring (e.g. Spire Vanguard P3 Zenith Eclipse, Pale Sovereign P3 Noon Unbound).
     if (phase.constrictArenaInset && phase.constrictArenaInset > 0 && !this.arenaConstricted) {
       this.arenaConstricted = true;
+      this.arenaConstrictionInset = phase.constrictArenaInset;
       const safeRadius = Math.max(6.5, this.arenaRadius - phase.constrictArenaInset);
+      const ringColor = this.def.id === 'spire_vanguard' ? UNPARRYABLE_CRIMSON_HEX : 0xffe494;
       ctx.hazardPool.setArenaRingHazard(
         true,
         this.arenaX,
@@ -1774,7 +1814,7 @@ export class BossController {
         safeRadius,
         this.arenaRadius,
         15,
-        0xffe494,
+        ringColor,
       );
     }
 
@@ -1802,6 +1842,7 @@ export class BossController {
     this.multiBeamRemaining = 0;
     this.meteorRemaining = 0;
     this.danmakuWaveRemaining = 0;
+    this.airHeight = 0;
     this.state = 'windup';
     this.stateDuration = windup;
     this.stateTimer = windup;
@@ -1928,8 +1969,29 @@ export class BossController {
     // Never fire melee contact at activeProgress = 0.0; zenith window opens at 0.35..0.65.
     enemy.attackHitRadius = 0;
 
-    // Apply optional angular offset for zigzag dashes & feint steps.
-    const offset = move.dashAngleOffset ?? 0;
+    // Apply optional angular offset for zigzag dashes & flanking vault-steps.
+    let offset = move.dashAngleOffset ?? 0;
+    if (offset !== 0 && move.randomDashOffsetSign) {
+      let side = this.nextRand() < 0.5 ? 1 : -1;
+      // Near the terrace rim, steer flanking vaults inward so the boss stays inside the playable arena.
+      const fromCX = enemy.x - this.arenaX;
+      const fromCZ = enemy.y - this.arenaZ;
+      const safeLimit = this.arenaConstricted
+        ? Math.max(4.5, (this.arenaRadius - this.arenaConstrictionInset) * 0.58)
+        : Math.max(5.0, this.arenaRadius * 0.58);
+      if (fromCX * fromCX + fromCZ * fromCZ > safeLimit * safeLimit) {
+        const cPos = Math.cos(offset);
+        const sPos = Math.sin(offset);
+        const posX = nx * cPos - nz * sPos;
+        const posZ = nx * sPos + nz * cPos;
+        const negX = nx * cPos + nz * sPos;
+        const negZ = -nx * sPos + nz * cPos;
+        const toCX = -fromCX;
+        const toCZ = -fromCZ;
+        side = posX * toCX + posZ * toCZ >= negX * toCX + negZ * toCZ ? 1 : -1;
+      }
+      offset *= side;
+    }
     let moveX = nx;
     let moveZ = nz;
     if (offset !== 0) {
@@ -1989,6 +2051,7 @@ export class BossController {
       this.skyJoustPassAngle = aimAngle + (this.nextRand() - 0.5) * 0.6;
       this.skyJoustMeteorsToDrop = 0;
       this.skyJoustMeteorsDropped = 0;
+      this.skyJoustPulseFired = false;
       this.airHeight = 0;
       ctx.onSkyJoustPass?.(enemy.x, enemy.y);
       return;
@@ -2022,20 +2085,22 @@ export class BossController {
           );
           ctx.hazardPool.spawnShockwaveRing(this.arenaX, this.arenaZ, 10.5, 14.5, 0.80, 0, UTILITY_SILVER_HEX);
         } else {
-          const hpRatio = enemy.maxHp > 0 ? enemy.hp / enemy.maxHp : 1;
-          const beamCount = hpRatio <= 0.25 ? 3 : 2;
-          this.sunBannerEscalated3 = beamCount >= 3;
+          const isP3 = this.phaseIndex >= 2;
+          const beamCount = isP3 ? 3 : 2;
+          const angSpeed = isP3 ? 0.58 : 0.50;
+          const beamDmg = isP3 ? 22 : 20;
+          this.sunBannerEscalated3 = isP3;
           ctx.onPlantSunBanner?.(
             this.arenaX,
             this.arenaZ,
             beamCount,
             this.arenaRadius,
             4,
-            0.42,
-            20,
+            angSpeed,
+            beamDmg,
             UNPARRYABLE_CRIMSON_HEX,
           );
-          ctx.hazardPool.spawnShockwaveRing(this.arenaX, this.arenaZ, 9.0, 14.0, 0.75, 0, UTILITY_SILVER_HEX);
+          ctx.hazardPool.spawnShockwaveRing(this.arenaX, this.arenaZ, 9.5, 14.0, 0.75, 0, UTILITY_SILVER_HEX);
         }
       }
       return;
@@ -2067,7 +2132,9 @@ export class BossController {
       let retZ = -nz;
       const projX = enemy.x + retX * 6.5 - this.arenaX;
       const projZ = enemy.y + retZ * 6.5 - this.arenaZ;
-      const maxR = Math.max(5.5, this.arenaRadius - 2.2);
+      const maxR = this.arenaConstricted
+        ? Math.max(5.5, this.arenaRadius - this.arenaConstrictionInset - 0.8)
+        : Math.max(5.5, this.arenaRadius - 2.2);
       if (projX * projX + projZ * projZ > maxR * maxR) {
         // Blend tangentially around arena center so the boss never pins itself into the wall.
         const toCX = this.arenaX - enemy.x;
@@ -2305,7 +2372,11 @@ export class BossController {
     } else if (move.attackKind === 'lane_web') {
       // Stamp a crisp criss-cross web of Deep Crimson (#ff3b2f) unparryable AOE lanes across the arena
       // PLUS 1 lane aimed directly through the player's current spot.
-      const laneCount = Math.max(4, Math.min(8, move.laneCount ?? 5));
+      const rawLaneCount =
+        this.phaseIndex >= 1 && move.laneCountP2 !== undefined
+          ? move.laneCountP2
+          : (move.laneCount ?? 5);
+      const laneCount = Math.max(4, Math.min(8, rawLaneCount));
       const laneLen = move.beamLength ?? Math.max(21.0, this.arenaRadius * 1.9);
       const laneWidth = move.beamWidth ?? 1.55;
       const telegraph = move.beamTelegraphTime ?? 1.55;
@@ -2771,7 +2842,7 @@ export class BossController {
     const dmg = move.damage ?? enemy.damageOverride ?? 23;
     const colorHex = UNPARRYABLE_CRIMSON_HEX;
     const safeArenaR = this.arenaConstricted
-      ? Math.max(5.5, this.arenaRadius - 3.8)
+      ? Math.max(5.5, this.arenaRadius - (this.arenaConstrictionInset + 0.3))
       : Math.max(6.5, this.arenaRadius - 1.6);
     const blanketSlots = Math.max(1, Math.floor(totalCount * 0.5));
 
@@ -2863,10 +2934,35 @@ export class BossController {
       // Swoop down to y = 5.0 at pass midpoint and climb back to y = 12.5 at exit.
       this.airHeight = 12.5 - Math.sin(u * Math.PI) * 7.5;
 
-      // Pale Sovereign Sky-Joust upgrade: drop 2 (P2) / 3 (P3) staggered Noon Meteors along each flight path!
+      // Optional radial prism bolt pulse shed at aerial swoop midpoint (Spire Vanguard Sky-Joust).
+      if (!this.skyJoustPulseFired && u >= 0.48) {
+        const pulseCount =
+          this.phaseIndex >= 1
+            ? (move.joustPassPulseCountP2 ?? move.joustPassPulseCount ?? 0)
+            : (move.joustPassPulseCount ?? 0);
+        if (pulseCount > 0) {
+          this.skyJoustPulseFired = true;
+          const pulseSpeed = move.joustPassPulseSpeed ?? 7.6;
+          const pulseParryEvery = this.phaseIndex >= 1 ? 4 : 3;
+          const pulseDmg = Math.round((move.damage ?? enemy.damageOverride ?? 25) * 0.72);
+          ctx.hazardPool.spawnRadialBurst(
+            enemy.x,
+            enemy.y,
+            pulseCount,
+            pulseSpeed,
+            this.skyJoustPassAngle + this.skyJoustPassIndex * 0.55,
+            pulseParryEvery,
+            pulseDmg,
+            enemy.id,
+            move.postureOnDeflect ?? this.deflectPostureDamage,
+          );
+        }
+      }
+
+      // Phase 2/3 Sky-Joust upgrade: drop staggered Sun/Noon Meteors along each flight path!
       if (this.skyJoustMeteorsToDrop > 0 && this.skyJoustMeteorsDropped < this.skyJoustMeteorsToDrop) {
         const safeArenaR = this.arenaConstricted
-          ? Math.max(5.5, this.arenaRadius - 3.8)
+          ? Math.max(5.5, this.arenaRadius - (this.arenaConstrictionInset + 0.3))
           : Math.max(6.5, this.arenaRadius - 1.6);
         const meteorRad = move.meteorRadius ?? 2.0;
         const baseTele = move.meteorTelegraphTime ?? 1.18;
@@ -2901,13 +2997,15 @@ export class BossController {
           this.skyJoustStageTimer = SKY_JOUST_HOVER_TIME;
           this.airHeight = SKY_JOUST_HOVER_HEIGHT;
 
-          // Target the player's position clamped safely inside the terrace.
+          // Target the player's position clamped safely inside the terrace (respecting Eclipse/Noon constriction).
           let tx = ctx.playerX;
           let tz = ctx.playerZ;
           const ox = tx - this.arenaX;
           const oz = tz - this.arenaZ;
           const od = Math.hypot(ox, oz);
-          const maxR = Math.max(5.0, this.arenaRadius - 1.5);
+          const maxR = this.arenaConstricted
+            ? Math.max(5.0, this.arenaRadius - this.arenaConstrictionInset - 0.8)
+            : Math.max(5.0, this.arenaRadius - 1.5);
           if (od > maxR && od > 0.0001) {
             const s = maxR / od;
             tx = this.arenaX + ox * s;
@@ -2950,7 +3048,9 @@ export class BossController {
         const ox = tx - this.arenaX;
         const oz = tz - this.arenaZ;
         const od = Math.hypot(ox, oz);
-        const maxR = Math.max(5.0, this.arenaRadius - 1.5);
+        const maxR = this.arenaConstricted
+          ? Math.max(5.0, this.arenaRadius - this.arenaConstrictionInset - 0.8)
+          : Math.max(5.0, this.arenaRadius - 1.5);
         if (od > maxR && od > 0.0001) {
           const s = maxR / od;
           tx = this.arenaX + ox * s;
@@ -3023,7 +3123,13 @@ export class BossController {
     this.skyJoustStageDur = SKY_JOUST_PASS_TIME;
     this.skyJoustStageTimer = SKY_JOUST_PASS_TIME;
     this.skyJoustMeteorsDropped = 0;
-    if (this.def.id === 'pale_sovereign' || move.joustMeteorsP2 !== undefined || move.joustMeteorsP3 !== undefined) {
+    this.skyJoustPulseFired = false;
+    if (
+      this.phaseIndex >= 1 &&
+      (this.def.id === 'pale_sovereign' ||
+        move.joustMeteorsP2 !== undefined ||
+        move.joustMeteorsP3 !== undefined)
+    ) {
       this.skyJoustMeteorsToDrop =
         this.phaseIndex >= 2 ? (move.joustMeteorsP3 ?? 3) : (move.joustMeteorsP2 ?? 2);
     } else {
@@ -3128,6 +3234,7 @@ export class BossController {
   }
 
   private isSpacingVolleyCandidate(m: BossMoveDef, allowBulletHell: boolean): boolean {
+    if (m.weight <= 0) return false;
     if (this.phaseIndex < m.minPhase) return false;
     if (m.maxPhase !== undefined && this.phaseIndex > m.maxPhase) return false;
     if (!this.isBulletHellAllowed(m, allowBulletHell)) return false;
@@ -3228,7 +3335,6 @@ export class BossController {
       m.attackKind !== 'sweeping_wall' &&
       m.attackKind !== 'curving_ribbons' &&
       m.attackKind !== 'bloom_cage' &&
-      m.attackKind !== 'lane_web' &&
       m.attackKind !== 'meteor_shower'
     );
   }

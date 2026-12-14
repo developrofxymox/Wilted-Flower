@@ -671,8 +671,9 @@ export class EnemyLayer implements IRenderLayer {
             enemy.assetId === 'spire_vanguard' &&
             (enemy.bossController?.currentPhaseIndex ?? 0) >= 1
           ) {
-            // The Spire Vanguard's morning-gold winged spearhead brightens distinctly in Phase 2.
-            mat.emissiveIntensity = Math.min(1.04, ref.baseIntensity + 0.36);
+            // The Spire Vanguard's celestial winged spearhead escalates cleanly across Phase 2 & 3 (<= 1.05 luma).
+            const pIdx = enemy.bossController?.currentPhaseIndex ?? 0;
+            mat.emissiveIntensity = Math.min(1.05, ref.baseIntensity + (pIdx >= 2 ? 0.44 : 0.28));
           } else if (
             ref.isBlade &&
             enemy.assetId === 'pale_sovereign' &&
@@ -1212,19 +1213,30 @@ export class EnemyLayer implements IRenderLayer {
     anim.hitFlinch = flinchNorm > 0 ? Math.sin(flinchNorm * Math.PI) * (enemy.hitFlinchDir || 1) : 0;
 
     if (enemy.bossController) {
-      rig.setPhaseVisual(enemy.bossController.currentPhaseIndex);
-      enemy.bossController.fillRigAnimState(this.bossRigStateScratch);
+      const bc = enemy.bossController;
+      rig.setPhaseVisual(bc.currentPhaseIndex);
+      bc.fillRigAnimState(this.bossRigStateScratch);
       anim.state = this.bossRigStateScratch.state;
       anim.stateProgress = this.bossRigStateScratch.progress;
-      anim.swingDir = enemy.bossController.currentSwingDir;
-      anim.comboStep = enemy.bossController.currentComboChainIndex;
-      anim.isChainedSwing = enemy.bossController.isChainedComboWindup;
+      anim.swingDir = bc.currentSwingDir;
+      anim.comboStep = bc.currentComboChainIndex;
+      anim.isChainedSwing = bc.isChainedComboWindup;
+      anim.airHeight = bc.airHeightOffset;
+      anim.isAirDiving = bc.isSkyJoustDiving;
+      anim.hasMaterialOverride =
+        enemy.hitFlashTimer > 0 ||
+        bc.currentState === 'windup' ||
+        bc.currentState === 'stagger' ||
+        bc.isSkyJoustCyanGlint;
     } else if (enemy.staggerTimer > 0 || enemy.stunTimer > 0) {
       anim.state = 'stagger';
       anim.stateProgress = 0.5;
       anim.swingDir = 1;
       anim.comboStep = 0;
       anim.isChainedSwing = false;
+      anim.airHeight = 0;
+      anim.isAirDiving = false;
+      anim.hasMaterialOverride = true;
     } else if (enemy.state === 'blink_out') {
       anim.state = 'spiral_cast';
       const dur = Math.max(0.08, enemy.telegraphDuration ?? 0.22);
@@ -1232,12 +1244,18 @@ export class EnemyLayer implements IRenderLayer {
       anim.swingDir = 1;
       anim.comboStep = 0;
       anim.isChainedSwing = false;
+      anim.airHeight = 0;
+      anim.isAirDiving = false;
+      anim.hasMaterialOverride = false;
     } else if (enemy.state === 'backstep') {
       anim.state = 'dash';
       anim.stateProgress = Math.max(0, Math.min(1, 1 - enemy.stateTimer / 0.2));
       anim.swingDir = enemy.swingDir ?? 1;
       anim.comboStep = 0;
       anim.isChainedSwing = false;
+      anim.airHeight = 0;
+      anim.isAirDiving = false;
+      anim.hasMaterialOverride = false;
     } else if (enemy.state === 'telegraph') {
       const dur = Math.max(0.15, enemy.telegraphDuration ?? 0.48);
       const u = Math.max(0, Math.min(1, 1 - enemy.stateTimer / dur));
@@ -1246,6 +1264,9 @@ export class EnemyLayer implements IRenderLayer {
       anim.swingDir = enemy.swingDir ?? 1;
       anim.comboStep = enemy.comboStep ?? 0;
       anim.isChainedSwing = enemy.isChainedSwing === true;
+      anim.airHeight = 0;
+      anim.isAirDiving = false;
+      anim.hasMaterialOverride = true;
       if (isCaster) {
         // Graceful staff raise into aloft hold before firing ghostfire bolt.
         anim.state = 'spiral_cast';
@@ -1264,6 +1285,9 @@ export class EnemyLayer implements IRenderLayer {
       anim.swingDir = enemy.swingDir ?? 1;
       anim.comboStep = enemy.comboStep ?? 0;
       anim.isChainedSwing = enemy.isChainedSwing === true;
+      anim.airHeight = 0;
+      anim.isAirDiving = false;
+      anim.hasMaterialOverride = enemy.hitFlashTimer > 0;
       if (isThrust) {
         anim.state = 'thrust';
         anim.stateProgress = 0.30 + u * 0.38;
@@ -1277,6 +1301,9 @@ export class EnemyLayer implements IRenderLayer {
       anim.swingDir = enemy.swingDir ?? 1;
       anim.comboStep = 0;
       anim.isChainedSwing = false;
+      anim.airHeight = 0;
+      anim.isAirDiving = false;
+      anim.hasMaterialOverride = enemy.hitFlashTimer > 0;
       if (enemy.lastAttackAnim === 'spiral_cast') {
         anim.state = 'spiral_cast';
         anim.stateProgress = 0.64 + u * 0.36;
@@ -1293,12 +1320,18 @@ export class EnemyLayer implements IRenderLayer {
       anim.swingDir = 1;
       anim.comboStep = 0;
       anim.isChainedSwing = false;
+      anim.airHeight = 0;
+      anim.isAirDiving = false;
+      anim.hasMaterialOverride = enemy.hitFlashTimer > 0;
     } else {
       anim.state = 'idle';
       anim.stateProgress = 0;
       anim.swingDir = 1;
       anim.comboStep = 0;
       anim.isChainedSwing = false;
+      anim.airHeight = 0;
+      anim.isAirDiving = false;
+      anim.hasMaterialOverride = enemy.hitFlashTimer > 0;
     }
 
     rig.updateAnimation(anim);

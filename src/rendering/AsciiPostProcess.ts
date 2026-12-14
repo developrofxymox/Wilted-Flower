@@ -112,6 +112,7 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
   uniform float uFogOpacity;
   uniform float uBurstGlow;
   uniform float uParryFlash;
+  uniform float uLightningFlash;
   uniform int uWaterMode; // 1: true-ascii, 0: hybrid smooth
   uniform int uFogMode;   // 0/1: smooth mist + static 8px overlay, 2: smooth mist only
   uniform int uAsciiStyleMode; // 0: classic_fine, 1: edge_ink, 2: material_ramps, 3: bold_terminal, 4: alphanumeric_ink
@@ -164,8 +165,11 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
 
   vec3 tonemap(vec3 c) {
     c = max(c, vec3(0.0));
-    c = c / (c + vec3(0.45));
-    return pow(c, vec3(1.0 / 2.2));
+    vec3 perChan = c / (c + vec3(0.45));
+    float l = dot(c, LUMA);
+    vec3 lumaPres = c / (l + 0.45);
+    vec3 mapped = clamp(mix(perChan, min(lumaPres, vec3(1.0)), 0.22), vec3(0.0), vec3(1.0));
+    return pow(mapped, vec3(1.0 / 2.2));
   }
 
   vec2 clampPx(vec2 px) {
@@ -435,6 +439,10 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
           fg *= isHighDetailWater
             ? mix(0.40, 1.04, pow(wMapped, 1.08))
             : mix(0.32, 1.24, pow(wMapped, 1.02));
+          if (uLightningFlash > 0.001) {
+            float rippleCatch = isActiveWake ? (0.34 + 0.46 * wMapped) : (0.14 + 0.34 * wMapped);
+            fg += vec3(0.52, 0.68, 0.92) * uLightningFlash * rippleCatch;
+          }
           float glyphOpacity = isHighDetailWater
             ? 0.86
             : (isActiveWake ? mix(0.55, 0.96, smoothstep(0.10, 0.55, wMapped)) : mix(0.22, 0.68, wMapped));
@@ -445,7 +453,7 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
 
     vec3 baseCol = (uWaterMode == 1)
       ? (isWaterAsciiCell ? waterAsciiOut : groundSmoothOut)
-      : (isWaterPixel ? waterSmoothCol : groundSmoothOut);
+      : (isWaterPixel ? waterSmoothCol + vec3(0.52, 0.68, 0.92) * uLightningFlash * (0.10 + 0.22 * dot(waterSmoothCol, LUMA)) : groundSmoothOut);
 
     // ------------------------------------------------------------
     // 3. FINE TYPOGRAPHIC GRASS & FLOWERS (\ | / ' , o * ·)
@@ -576,7 +584,7 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
     // ------------------------------------------------------------
     float blackHalo = texture2D(uBlackBloomTex, vUv).r;
     float haloDarken = clamp(blackHalo * uBlackBloomStrength, 0.0, 0.94);
-    bg *= (1.0 - haloDarken);
+    bg = mix(bg * (1.0 - haloDarken), vec3(0.007, 0.010, 0.018) * (1.0 - haloDarken * 0.72), haloDarken * 0.16);
 
     // ------------------------------------------------------------
     // 5. WORLD ASSETS (1x Coarse Ruins/Buildings/Trees on Row 0, Continuous World-Locked)
@@ -627,10 +635,22 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
       }
       vec3 cellBacking = isSolidWorld
         ? (uAsciiStyleMode == 3
-            ? mix(vec3(0.006, 0.008, 0.012), uBgColor * 0.65, 0.45)
-            : mix(vec3(0.012, 0.015, 0.020), uBgColor, 0.55))
+            ? mix(vec3(0.005, 0.007, 0.012), uBgColor * 0.62, 0.44)
+            : mix(vec3(0.009, 0.012, 0.019), uBgColor * 0.90, 0.50))
         : bg;
       vec3 worldAsciiOut = cellBacking;
+
+      // Zero-extra-tap architectural silhouette & bevel relief rim-pop from the 4 already-sampled corners.
+      float wRimEdge = isSolidWorld ? smoothstep(0.96, 0.42, wAlpha) : 0.0;
+      float wl0 = dot(wS0.rgb, LUMA);
+      float wl1 = dot(wS1.rgb, LUMA);
+      float wl2 = dot(wS2.rgb, LUMA);
+      float wl3 = dot(wS3.rgb, LUMA);
+      float wCornerSpan = max(max(wl0, wl1), max(wl2, wl3)) - min(min(wl0, wl1), min(wl2, wl3));
+      float wLitGate = smoothstep(0.10, 0.38, wL) * (1.0 - smoothstep(0.72, 0.94, wL));
+      float wReliefPop = isSolidWorld
+        ? clamp(wRimEdge * 0.14 + smoothstep(0.06, 0.36, wCornerSpan) * 0.09, 0.0, 0.20) * wLitGate
+        : 0.0;
 
       bool wEdgeHit = false;
       float wContourCol = 0.0;
@@ -691,7 +711,11 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
         } else if (uAsciiStyleMode == 4) {
           gain = mix(0.28, 1.18, pow(mapped, 1.06));
         }
-        fg *= gain;
+        fg *= gain * (1.0 + wReliefPop);
+        if (uLightningFlash > 0.001) {
+          float wFlashCatch = (0.14 + 0.38 * mapped + wRimEdge * 0.22);
+          fg = min(fg + vec3(0.52, 0.68, 0.92) * uLightningFlash * wFlashCatch, vec3(0.96, 0.98, 1.0));
+        }
         worldAsciiOut = mix(cellBacking, fg, gAlpha);
       }
 
@@ -778,8 +802,11 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
 
       vec3 cTn = tonemap(cAvg * 1.40);
       float cL = dot(cTn, LUMA);
-      vec3 inkBg = uAsciiStyleMode == 3 ? vec3(0.005, 0.006, 0.010) : vec3(0.010, 0.012, 0.016);
+      vec3 inkBg = uAsciiStyleMode == 3 ? vec3(0.004, 0.006, 0.011) : vec3(0.007, 0.009, 0.015);
       float cBP = uBlackPoint * 0.72;
+      // Subtle character contour rim-pop along cloak, weapon & armor silhouettes (zero extra taps).
+      float cRimEdge = smoothstep(0.95, 0.36, cAlpha);
+      float cRimLift = cRimEdge * smoothstep(0.14, 0.52, cL) * (1.0 - smoothstep(0.76, 0.96, cL)) * 0.16;
 
       bool cEdgeHit = false;
       float cContourCol = 0.0;
@@ -833,25 +860,32 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
         } else if (uAsciiStyleMode == 4) {
           cGain = mix(0.32, 1.24, pow(mapped, 1.02));
         }
-        fg *= cGain;
+        fg *= cGain * (1.0 + cRimLift);
+        if (uLightningFlash > 0.001) {
+          float cFlashCatch = 0.12 + 0.28 * mapped + cRimEdge * 0.24;
+          fg = min(fg + vec3(0.52, 0.68, 0.92) * uLightningFlash * cFlashCatch, vec3(0.98, 0.99, 1.0));
+        }
         comp = mix(inkBg, fg, gAlpha);
       } else {
         comp = inkBg;
       }
     } else if (isCharVfx) {
-      // Translucent combat projectiles / rings / telegraphs: preserve unmistakable crimson vs cyan hue
-      // even over bright sunlit Level 4/5 floors (no white-out additive wash).
+      // Translucent combat projectiles / rings / telegraphs: preserve unmistakable crimson (#ff3b2f)
+      // vs electric cyan (#7ef2ff) saturation even over bright sunlit Level 4/5 flagstones or lightning.
       vec3 vfxLin = cSum * 0.25;
       vec3 vfxTn = tonemap(vfxLin * 1.45);
-      float vfxL = dot(vfxTn, LUMA);
+      float vfxPeak = max(vfxTn.r, max(vfxTn.g, vfxTn.b));
+      vec3 vfxChroma = vfxTn / max(vfxPeak, 0.001);
+      vec3 vfxVivid = mix(vfxTn, vfxChroma * min(vfxPeak * 1.06, 1.0), 0.28);
+      float vfxL = dot(vfxVivid, LUMA);
       float mapped = quantizeTone(clamp(glyphShoulder(vfxL) / 0.80, 0.0, 1.0), activeToneSteps);
       float gAlpha = (uAsciiStyleMode == 3)
         ? sampleBoldTerminal(mapped, cCellUv, cCellSize, uGlyphSmoothing * 0.25)
         : (uAsciiStyleMode == 4
             ? sampleGlyphSmooth(9.0, mapped, cCellUv, cCellSize, uGlyphSmoothing * 0.26, 0.40, 0.60)
             : sampleGlyphSmooth(1.0, mapped, cCellUv, cCellSize, charSmooth, 0.22, 0.78));
-      vec3 vfxBlend = mix(comp * 0.22 + vfxTn * 1.10, vfxTn * 1.14, clamp(cAlpha * 1.15, 0.0, 1.0));
-      comp = mix(comp, vfxBlend, clamp(cAlpha * (0.58 + 0.42 * gAlpha), 0.0, 0.96));
+      vec3 vfxBlend = mix(comp * 0.18 + vfxVivid * 1.12, vfxVivid * 1.16, clamp(cAlpha * 1.15, 0.0, 1.0));
+      comp = mix(comp, vfxBlend, clamp(cAlpha * (0.60 + 0.40 * gAlpha), 0.0, 0.96));
     }
 
     // ------------------------------------------------------------
@@ -945,7 +979,8 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
         float colIdx = floor(colNorm * (uAtlasGrid.x - 1.0) + 0.5);
         float mGlyph = sampleGlyphAA(0.0, colIdx, mCellUv, mCellSize);
         float mOpacity = clamp(uFogOpacity / 0.7, 0.0, 1.2) * 0.28 * mistPatch * (1.0 - haloDarken * 0.65);
-        comp = mix(comp, uMistColor, clamp(mGlyph * mOpacity, 0.0, 0.34));
+        vec3 litMist = min(uMistColor + vec3(0.52, 0.68, 0.92) * uLightningFlash * 0.42, vec3(0.95));
+        comp = mix(comp, litMist, clamp(mGlyph * mOpacity, 0.0, 0.36));
       }
     }
 
@@ -955,7 +990,19 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
     vec4 at = texture2D(uAtmoTex, vUv);
     if (at.a > 0.004) {
       float fogAtten = (1.0 - haloDarken * 0.50) * (isSolidChar ? 0.25 : 1.0);
-      comp = mix(comp, at.rgb, clamp(at.a * fogAtten, 0.0, 0.55));
+      vec3 atLit = min(at.rgb + vec3(0.52, 0.68, 0.92) * uLightningFlash * 0.34, vec3(0.96, 0.98, 1.0));
+      comp = mix(comp, atLit, clamp(at.a * fogAtten, 0.0, 0.56));
+    }
+
+    // 7C. Overhead Sheet-Lightning Sky-Flash Illumination (clamped cleanly; preserves combat VFX contrast).
+    if (uLightningFlash > 0.001) {
+      float compL = dot(comp, LUMA);
+      float skyWeight = (0.065 + 0.165 * smoothstep(0.04, 0.65, compL)) * (1.0 - haloDarken * 0.45);
+      // Protect vivid crimson/cyan combat telegraphs from lightning washout.
+      skyWeight *= isCharVfx ? 0.10 : 1.0;
+      // Soft-headroom attenuation so bright sunlit scenes or peaks never clip into white mush.
+      skyWeight *= (1.0 - smoothstep(0.72, 0.98, compL));
+      comp = min(comp + vec3(0.52, 0.68, 0.92) * uLightningFlash * skyWeight, vec3(0.96, 0.98, 1.0));
     }
 
     // Combat feedback pulses: warm Radiant Burst / Flask glow + bright-white Parry flash.
@@ -1002,7 +1049,7 @@ const WHITE_BRIGHT_FRAGMENT_SHADER = /* glsl */ `
   }
 `;
 
-// Final Screen Output: subtle filmic micro-smoothing + tinted optical white bloom + vignette.
+// Final Screen Output: subtle filmic micro-smoothing + optical bloom + painterly split-tone + woodcut vignette.
 const FINAL_FRAGMENT_SHADER = /* glsl */ `
   precision highp float;
   varying vec2 vUv;
@@ -1012,6 +1059,7 @@ const FINAL_FRAGMENT_SHADER = /* glsl */ `
   uniform float uWhiteBloomStrength;
   uniform float uGlyphSmoothing;
   uniform vec3 uBloomTint;
+  const vec3 LUMA = vec3(0.299, 0.587, 0.114);
 
   void main() {
     vec3 center = texture2D(uCompositeTex, vUv).rgb;
@@ -1026,7 +1074,41 @@ const FINAL_FRAGMENT_SHADER = /* glsl */ `
     vec3 base = mix(center, soft, clamp(uGlyphSmoothing, 0.0, 1.0) * 0.42);
     vec3 bloom = texture2D(uWhiteBloomTex, vUv).rgb;
 
-    vec3 outCol = base + bloom * uWhiteBloomStrength * uBloomTint;
+    // 1. Combine composite + tinted optical bloom with a silky highlight shoulder
+    //    so torches, shrines, lightning & noon stone stay luminous without harsh clipping.
+    vec3 combined = base + bloom * uWhiteBloomStrength * uBloomTint;
+    float combLuma = dot(combined, LUMA);
+    if (combLuma > 0.82) {
+      float softPeak = 0.82 + (combLuma - 0.82) / (1.0 + (combLuma - 0.82) * 1.35);
+      combined *= softPeak / max(combLuma, 0.0001);
+    }
+
+    // 2. Painterly filmic contrast & split-toning:
+    //    Deep obsidian-indigo ink shadows, crisp warm-lit midtones, vivid perceptual hue preserve.
+    vec3 clamped = clamp(combined, vec3(0.0), vec3(1.0));
+    float l = dot(clamped, LUMA);
+    float sCurve = l * l * (3.0 - 2.0 * l);
+    float gradedL = mix(l, sCurve, 0.22);
+    gradedL = max(0.0, gradedL - 0.012 * (1.0 - smoothstep(0.0, 0.18, l)));
+    vec3 graded = clamped * (gradedL / max(l, 0.0005));
+
+    // Gentle midtone perceptual saturation preserve (keeps teal, amber, blight, gold, cyan/crimson rich).
+    float satWeight = smoothstep(0.04, 0.28, l) * (1.0 - smoothstep(0.84, 1.0, l));
+    vec3 lumaGray = vec3(dot(graded, LUMA));
+    graded = mix(lumaGray, graded, 1.0 + 0.11 * satWeight);
+
+    // Subtle woodcut split-tone: obsidian-indigo ink toe, warm illuminated midtone lift.
+    float shadowMask = (1.0 - smoothstep(0.04, 0.34, l)) * smoothstep(0.005, 0.05, l);
+    float hiMidMask = smoothstep(0.32, 0.72, l) * (1.0 - smoothstep(0.82, 1.0, l));
+    graded += vec3(-0.006, -0.002, 0.010) * shadowMask;
+    graded += vec3(0.010, 0.006, -0.004) * hiMidMask;
+
+    // 3. Refined illuminated-woodcut radial vignette (~18% corner darkening, clean edges & HUD).
+    vec2 vPos = vUv * 2.0 - 1.0;
+    float r2 = dot(vPos * vec2(0.88, 1.0), vPos * vec2(0.88, 1.0));
+    float vig = 1.0 - smoothstep(0.58, 1.78, r2) * 0.185;
+    vec3 outCol = clamp(graded * vig, vec3(0.0), vec3(1.0));
+
     gl_FragColor = vec4(outCol, 1.0);
   }
 `;
@@ -1245,6 +1327,7 @@ export class AsciiPostProcess {
         uFogOpacity: { value: this.config.fogOpacity },
         uBurstGlow: { value: 0 },
         uParryFlash: { value: 0 },
+        uLightningFlash: { value: 0 },
         uWaterMode: { value: this.config.waterMode === 'true-ascii' ? 1 : 0 },
         uFogMode: { value: this.fogModeToInt(this.config.fogMode) },
         uAsciiStyleMode: { value: this.asciiStyleModeToInt(this.config.asciiStyleMode) },
@@ -1494,6 +1577,12 @@ export class AsciiPostProcess {
 
   public setParryFlash(amount: number): void {
     this.compositeMaterial.uniforms.uParryFlash.value = amount;
+  }
+
+  /** Sheet-lightning sky flash illumination (`0..1`), synchronized from WeatherLayer. */
+  public setLightningFlash(flash: number): void {
+    this.compositeMaterial.uniforms.uLightningFlash.value =
+      flash > 0 ? (flash < 1 ? flash : 1) : 0;
   }
 
   /** Void colour shown below the black point and between glyphs (Settings Color Wheel). */

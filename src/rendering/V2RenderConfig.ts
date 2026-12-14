@@ -60,7 +60,7 @@ export interface V2RenderConfig {
 /** Locked Engine V2.2 "Moonlit Ruins" default rendering configuration. */
 export const V2_RENDER_DEFAULTS: Readonly<V2RenderConfig> = {
   asciiStyleMode: 'classic_fine',
-  asciiEdgeStrength: 0.55,
+  asciiEdgeStrength: 0.56,
   asciiToneSteps: 0,
   asciiCellScale: 1.0,
   asciiGlyphJitter: 0.12,
@@ -74,21 +74,21 @@ export const V2_RENDER_DEFAULTS: Readonly<V2RenderConfig> = {
   fogMode: 'micro-ascii',
   fogMicroScale: 2,
   gridLockMode: 'entity-world',
-  glyphSmoothing: 0.55,
+  glyphSmoothing: 0.48,
   contrastBlackPoint: 0.055,
-  blackBloomStrength: 0.65,
-  blackBloomRadius: 1.35,
-  whiteBloomStrength: 0.96,
-  whiteBloomThreshold: 0.22,
+  blackBloomStrength: 0.7,
+  blackBloomRadius: 1.4,
+  whiteBloomStrength: 0.88,
+  whiteBloomThreshold: 0.26,
   keyLightAngle: 156,
   keyLightIntensity: 3.8,
   playerAuraRadius: 2,
   playerAuraIntensity: 2.05,
   proximityDecay: 0.18,
   localShadowLift: 0.14,
-  normalBumpStrength: 1.15,
+  normalBumpStrength: 1.22,
   outerEdgeDarkening: 0.95,
-  silverTreeContour: 0.62,
+  silverTreeContour: 0.68,
   windSpeed: 0.65,
   fogOpacity: 0.7,
   waterFlowSpeed: 0.1,
@@ -104,6 +104,70 @@ export const V2_RENDER_DEFAULTS: Readonly<V2RenderConfig> = {
   ambientTintColor: '#6d88a8',
 };
 
+/**
+ * Curated per-biome woodcut/ASCII lookdev polish applied atop `LevelDefinition.renderOverrides`:
+ * balances glyph crispness, ink halo grounding, stone relief, and bloom threshold across every act.
+ */
+const BIOME_LOOKDEV_POLISH: Readonly<Record<string, Partial<V2RenderConfig>>> = {
+  act0_tutorial: {
+    glyphSmoothing: 0.46,
+    asciiEdgeStrength: 0.5,
+    blackBloomStrength: 0.56,
+    blackBloomRadius: 1.32,
+    whiteBloomStrength: 0.86,
+    whiteBloomThreshold: 0.3,
+    normalBumpStrength: 1.2,
+  },
+  act1_hollow: {
+    glyphSmoothing: 0.48,
+    asciiEdgeStrength: 0.58,
+    blackBloomStrength: 0.76,
+    blackBloomRadius: 1.48,
+    whiteBloomStrength: 0.88,
+    whiteBloomThreshold: 0.25,
+    silverTreeContour: 0.74,
+    normalBumpStrength: 1.26,
+  },
+  act2_orchard: {
+    glyphSmoothing: 0.46,
+    asciiEdgeStrength: 0.56,
+    blackBloomStrength: 0.62,
+    blackBloomRadius: 1.42,
+    whiteBloomStrength: 0.86,
+    whiteBloomThreshold: 0.3,
+    silverTreeContour: 0.84,
+    normalBumpStrength: 1.24,
+  },
+  act3_wheatfield: {
+    glyphSmoothing: 0.46,
+    asciiEdgeStrength: 0.56,
+    blackBloomStrength: 0.88,
+    blackBloomRadius: 1.45,
+    whiteBloomStrength: 1.18,
+    whiteBloomThreshold: 0.44,
+    normalBumpStrength: 1.2,
+  },
+  act4_colonnade: {
+    glyphSmoothing: 0.44,
+    asciiEdgeStrength: 0.54,
+    blackBloomStrength: 0.56,
+    blackBloomRadius: 1.35,
+    whiteBloomStrength: 0.94,
+    whiteBloomThreshold: 0.36,
+    normalBumpStrength: 1.28,
+  },
+  act5_citadel: {
+    glyphSmoothing: 0.46,
+    asciiEdgeStrength: 0.5,
+    contrastBlackPoint: 0.042,
+    blackBloomStrength: 0.48,
+    blackBloomRadius: 1.3,
+    whiteBloomStrength: 0.92,
+    whiteBloomThreshold: 0.46,
+    normalBumpStrength: 1.25,
+  },
+};
+
 export function createV2RenderConfig(overrides?: Partial<V2RenderConfig>): V2RenderConfig {
   return { ...V2_RENDER_DEFAULTS, ...overrides };
 }
@@ -112,7 +176,10 @@ export function createV2RenderConfig(overrides?: Partial<V2RenderConfig>): V2Ren
 export function getLevelV2Defaults(levelId: string): V2RenderConfig {
   const def = getLevelDefinition(levelId);
   if (def) {
-    return { ...V2_RENDER_DEFAULTS, ...def.renderOverrides };
+    const polish = BIOME_LOOKDEV_POLISH[def.id];
+    return polish
+      ? { ...V2_RENDER_DEFAULTS, ...def.renderOverrides, ...polish }
+      : { ...V2_RENDER_DEFAULTS, ...def.renderOverrides };
   }
   return { ...V2_RENDER_DEFAULTS };
 }
