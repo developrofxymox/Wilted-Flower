@@ -42,6 +42,14 @@ import { InventorySystem } from './InventorySystem';
 import { WORLD_BOUNDS, PLAYER_RADIUS } from './world';
 import type { TerrainGrid } from './TerrainGrid';
 import { LevelManager } from './LevelManager';
+import {
+  clearRunState,
+  generateRunSeed,
+  getSavedRunSummary,
+  loadRunState,
+  saveRunState,
+  type SavedRunData,
+} from './SaveSystem';
 import { DUNGEON_CHAMBER } from '../rendering/RuinsAndRocks';
 import type { PuzzleCallbacks, SealKey } from '../world/PuzzleSystem';
 import { SoundtrackSystem, type SoundtrackUpdateState } from '../audio/SoundtrackSystem';
@@ -316,6 +324,9 @@ export class Engine {
   private potionCooldown = 0;
   private potionPulseTimer = 0;
 
+  // Persistent run seed (resets only on game end / Play Again or page refresh) & save restore buffer.
+  private runSeed = generateRunSeed();
+  private pendingRestoredSave: SavedRunData | null = null;
   // Persistent boss-rush run boons, dungeon seals, run timer, pre-boss Ember Brazier checkpoint & per-boss death tracking.
   private readonly claimedBoons = new Set<DungeonBoonKind>();
   private readonly sealsClaimed: { l1: boolean; l2: boolean } = { l1: false, l2: false };
@@ -572,6 +583,13 @@ export class Engine {
       getSealsClaimed: () => this.sealsClaimed,
       getBossDeathCounts: () => this.bossDeaths,
       previewEnding: (endingId) => this.previewEnding(endingId),
+      getRunSeed: () => this.runSeed,
+      hasSavedRun: () => getSavedRunSummary() !== null,
+      saveCurrentRun: () => this.saveCurrentRun(false),
+      clearSavedRun: () => {
+        clearRunState();
+        this.hud.showToast('Saved run cleared');
+      },
       getMusicVolume: () => this.soundtrack.getVolume(),
       setMusicVolume: (v) => {
         this.unlockGameAudio();
@@ -629,10 +647,12 @@ export class Engine {
     this.startScreen = new StartScreen(container, {
       onSelectLevel: (id) => {
         if (id === 'act1_hollow') {
-          this.resetRunBoons();
+          this.resetRunBoons(false);
         }
         this.loadLevel(id);
       },
+      onContinueRun: () => this.continueSavedRun(),
+      getSavedRun: () => getSavedRunSummary(),
       onOpenOptions: () => this.openModalFromTitle('settings'),
       onOpenControls: () => this.openModalFromTitle('controls'),
       onOpenAssets: () => this.openModalFromTitle('assets'),
@@ -647,7 +667,8 @@ export class Engine {
     this.victoryScreen = new VictoryScreen(container, {
       onPlayAgain: () => {
         this.victoryPreviewActive = false;
-        this.resetRunBoons();
+        clearRunState();
+        this.resetRunBoons(true);
         this.loadLevel('act1_hollow');
       },
       onMainMenu: () => this.returnToTitle(),
@@ -835,7 +856,7 @@ export class Engine {
     let data: LevelData;
     const def = getLevelDefinition(id);
     if (def) {
-      data = LevelManager.createLevel(def.id);
+      data = LevelManager.createLevel(def.id, this.runSeed);
     } else {
       const custom = this.levelManager?.getCustomLevel(id);
       if (!custom) return;
@@ -850,7 +871,10 @@ export class Engine {
   }
 
   /** Clear persistent run boons, dungeon seals, per-boss death counters & timer when beginning a brand-new run. */
-  public resetRunBoons(): void {
+  public resetRunBoons(regenerateSeed = false): void {
+    if (regenerateSeed) {
+      this.runSeed = generateRunSeed();
+    }
     this.claimedBoons.clear();
     this.sealsClaimed.l1 = false;
     this.sealsClaimed.l2 = false;
@@ -865,6 +889,70 @@ export class Engine {
     this.victoryDelayTimer = 0;
     this.victoryPreviewActive = false;
     this.applyRunBoonsToStats(false);
+  }
+
+  /** Persist current run progress & deterministic run seed to localStorage. */
+  public saveCurrentRun(silent = true): boolean {
+    if (this.startScreenActive || this.victoryScreenActive || this.isTutorialLevel) {
+      return false;
+    }
+    const def = this.levelManager?.getActiveDefinition();
+    const ok = saveRunState({
+      version: 1,
+      savedAt: Date.now(),
+      runSeed: this.runSeed,
+      activeLevelId: this.activeTheme.id,
+      activeLevelName: def?.name ?? this.activeTheme.id,
+      equippedWeaponId: this.equippedWeaponId,
+      torchActive: this.torchActive,
+      claimedBoons: Array.from(this.claimedBoons),
+      sealsClaimed: { l1: this.sealsClaimed.l1, l2: this.sealsClaimed.l2 },
+      bossDeaths: { ...this.bossDeaths },
+      runElapsedSeconds: this.runElapsedSeconds,
+      foundRoninShrine: this.foundRoninShrine,
+      activeCheckpointLevelId: this.activeCheckpointLevelId,
+      activeCheckpointX: this.activeCheckpointX,
+      activeCheckpointZ: this.activeCheckpointZ,
+      checkpointLit: this.levelManager?.isCheckpointBrazierLit() === true,
+      health: this.stats.health,
+      potions: this.stats.potions,
+      emberCharges: this.emberCharges,
+      corruption: this.progression.corruption,
+      virtue: this.progression.virtue,
+    });
+    if (!silent) {
+      this.hud.showToast(ok ? 'Run saved' : 'Could not save run');
+    }
+    return ok;
+  }
+
+  /** Restore the persisted localStorage run (including its exact runSeed, boons, seals & checkpoint). */
+  public continueSavedRun(): void {
+    const saved = loadRunState();
+    if (!saved) {
+      this.loadLevel('act1_hollow');
+      return;
+    }
+    this.runSeed = saved.runSeed;
+    this.claimedBoons.clear();
+    for (let i = 0; i < saved.claimedBoons.length; i++) {
+      this.claimedBoons.add(saved.claimedBoons[i]);
+    }
+    this.sealsClaimed.l1 = saved.sealsClaimed.l1;
+    this.sealsClaimed.l2 = saved.sealsClaimed.l2;
+    for (const key in this.bossDeaths) {
+      delete this.bossDeaths[key];
+    }
+    for (const key in saved.bossDeaths) {
+      this.bossDeaths[key] = saved.bossDeaths[key];
+    }
+    this.runElapsedSeconds = saved.runElapsedSeconds;
+    this.foundRoninShrine = saved.foundRoninShrine;
+    this.activeCheckpointLevelId = saved.activeCheckpointLevelId;
+    this.activeCheckpointX = saved.activeCheckpointX;
+    this.activeCheckpointZ = saved.activeCheckpointZ;
+    this.pendingRestoredSave = saved;
+    this.loadLevel(saved.activeLevelId);
   }
 
   /** Readonly dungeon seal progression (`l1` Frostbound Seed, `l2` Waking Root — Ending II). */
@@ -928,6 +1016,7 @@ export class Engine {
         },
         onSealClaimed: (seal: SealKey) => {
           this.sealsClaimed[seal] = true;
+          this.saveCurrentRun(true);
           this.triggerScreenFlash(0.14);
           this.hud.flashInventoryButton();
         },
@@ -1137,6 +1226,29 @@ export class Engine {
     this.postProcess.invalidateSceneCache();
     this.closeInventory();
     this.drainGameplayInput();
+
+    // If continuing a saved run, restore weapon, torch, checkpoint, flasks, HP & alignment cleanly.
+    if (this.pendingRestoredSave) {
+      const saved = this.pendingRestoredSave;
+      this.pendingRestoredSave = null;
+      this.equipPlayerWeapon(saved.equippedWeaponId, false);
+      if (saved.torchActive !== this.torchActive) {
+        this.toggleTorch();
+      }
+      this.applyRunBoonsToStats(false);
+      this.stats.health = Math.max(1, Math.min(this.stats.maxHealth, saved.health));
+      this.stats.potions = Math.max(0, Math.min(this.stats.maxPotions, saved.potions));
+      this.emberCharges = Math.max(0, Math.min(EMBER_LANCE_MAX_CHARGES, saved.emberCharges));
+      this.progression.corruption = saved.corruption;
+      this.progression.virtue = saved.virtue;
+      if (saved.checkpointLit && saved.activeCheckpointLevelId === data.id) {
+        this.levelManager?.setCheckpointBrazierLit(true);
+        this.setPlayerPosition(saved.activeCheckpointX, saved.activeCheckpointZ);
+      }
+    } else if (!this.isTutorialLevel) {
+      this.saveCurrentRun(true);
+    }
+
     // Pre-compile WebGL shaders and warm up the multi-pass post-process pipeline while
     // covered by the solid black overlay so the first movement frame never hitches.
     this.warmupShaders();
@@ -3568,6 +3680,7 @@ export class Engine {
     this.triggerScreenFlash(0.12);
     this.playPotionChime();
     this.hud.showToast(`${boonName} claimed — ${boonDescription}`);
+    this.saveCurrentRun(true);
   }
 
   private updateLevelTransition(dt: number): void {
@@ -3840,6 +3953,7 @@ export class Engine {
     this.enemies.spawnShockwave(bx, bz, 1.0, 0.72, 0.28);
     this.playPotionChime();
     this.hud.showToast('Ember Kindled — Checkpoint Reached');
+    this.saveCurrentRun(true);
   }
 
   /** Handle player death: record per-boss death count and either instant-respawn at checkpoint or open Death Screen. */
@@ -3976,6 +4090,8 @@ export class Engine {
     this.drainGameplayInput();
     const resolvedEnding = this.resolveEnding();
     this.lastVictoryEndingId = resolvedEnding;
+    clearRunState();
+    this.runSeed = generateRunSeed();
     const { boonNames, totalBoons } = this.collectVictoryBoonStats();
     this.victoryScreen.show({
       endingId: resolvedEnding,

@@ -1,4 +1,5 @@
 import { LEVEL_DEFINITIONS } from '../world/LevelDefinitions';
+import type { SavedRunSummary } from '../core/SaveSystem';
 
 export interface StartScreenLevel {
   id: string;
@@ -8,6 +9,8 @@ export interface StartScreenLevel {
 
 export interface StartScreenCallbacks {
   onSelectLevel(id: string): void;
+  onContinueRun?(): void;
+  getSavedRun?(): SavedRunSummary | null;
   onOpenOptions(): void;
   onOpenControls(): void;
   onOpenAssets(): void;
@@ -183,6 +186,11 @@ export class StartScreen {
 
     this.element.addEventListener('click', (event) => {
       const target = event.target as HTMLElement;
+      const continueBtn = target.closest('[data-continue-run]') as HTMLElement | null;
+      if (continueBtn) {
+        this.callbacks.onContinueRun?.();
+        return;
+      }
       const levelBtn = target.closest('[data-level]') as HTMLElement | null;
       if (levelBtn?.dataset.level) {
         this.callbacks.onSelectLevel(levelBtn.dataset.level);
@@ -197,8 +205,20 @@ export class StartScreen {
     this.refreshLevels();
   }
 
-  /** Rebuild the level list (all 5 darkness-to-sun acts + any custom levels via the Loader). */
+  /** Rebuild the level list (all 5 darkness-to-sun acts + optional Continue Saved Run + custom levels). */
   public refreshLevels(): void {
+    const saved = this.callbacks.getSavedRun?.() ?? null;
+    const mins = saved ? Math.floor(saved.runElapsedSeconds / 60) : 0;
+    const secs = saved ? Math.floor(saved.runElapsedSeconds % 60) : 0;
+    const timeStr = `${mins}:${secs.toString().padStart(2, '0')}`;
+    const continueHtml = saved
+      ? `
+          <button class="wf-start__level" data-continue-run="1" type="button" style="border-top-color:#d8b36a;border-left-color:#d8b36a;background:rgba(46,38,20,0.9);">
+            <span class="wf-start__level-label" style="color:#ffe4a0;">CONTINUE SAVED RUN — ${saved.activeLevelName}</span>
+            <span class="wf-start__level-subtitle" style="color:#d8caa8;">Seed #${(saved.runSeed & 0xffff).toString(16).toUpperCase().padStart(4, '0')} · ${timeStr} · ${saved.boonCount} Boons · ${saved.sealCount}/2 Seals</span>
+          </button>`
+      : '';
+
     const builtIn: StartScreenLevel[] = LEVEL_DEFINITIONS.map((def) => ({
       id: def.id,
       label: `${def.shortLabel} (${def.timeOfDay})`,
@@ -214,20 +234,22 @@ export class StartScreen {
     }));
 
     const levels = [...builtIn, ...custom];
-    if (levels.length === 0) {
+    if (levels.length === 0 && !continueHtml) {
       this.levelsEl.innerHTML = '<div class="wf-start__empty">No levels available.</div>';
       return;
     }
 
-    this.levelsEl.innerHTML = levels
-      .map(
-        (level) => `
+    this.levelsEl.innerHTML =
+      continueHtml +
+      levels
+        .map(
+          (level) => `
           <button class="wf-start__level" data-level="${level.id}" type="button">
             <span class="wf-start__level-label">${level.label}</span>
             <span class="wf-start__level-subtitle">${level.subtitle}</span>
           </button>`
-      )
-      .join('');
+        )
+        .join('');
   }
 
   public show(): void {

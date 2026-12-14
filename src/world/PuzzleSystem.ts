@@ -88,9 +88,8 @@ const TORCH_IGNITE_RANGE = 3.2;
 const MOON_LANTERN_BURN_DURATION = 13.5;
 const MOON_LANTERN_WARN_DURATION = 3.5;
 
-// L2 Outdoor: The Four Resonance Blight Totems (Ordered Timed Purge).
+// L2 Outdoor: The Four Resonance Blight Totems (Ordered Timed Purge — order shuffled per runSeed).
 const L2_TOTEM_FRACTIONS: readonly number[] = [0.16, 0.38, 0.62, 0.84];
-const L2_TOTEM_ORDER: readonly number[] = [0, 2, 1, 3];
 const L2_TOTEM_OFFSET_X = 2.28;
 const BLIGHT_WINDOW_DURATION = 10.5;
 const BLIGHT_BACKLASH_HAZARD_RADIUS = 2.35;
@@ -106,12 +105,7 @@ const L1_PARRY_CHARGE_RANGE = 6.0;
 /** Deflected cyan trial orbs have radius ~0.425 (0.36 * 1.18), while Ember Lance has radius 0.34. */
 const DEFLECTED_ORB_RADIUS_THRESHOLD = 0.38;
 
-// L2 Wing B: Trial of the Waking Root (5-Pillar 3-Round Escalating Sequence + Hazards).
-const L2_ROUNDS: readonly (readonly number[])[] = [
-  [0, 3, 1],
-  [2, 4, 0, 3],
-  [4, 1, 3, 0, 2],
-];
+// L2 Wing B: Trial of the Waking Root (5-Pillar 3-Round Escalating Sequence + Hazards — sequences seeded per run).
 const L2_ROUND_FLASH_DURATION: readonly number[] = [0.60, 0.52, 0.44];
 const L2_ROUND_GAP_DURATION: readonly number[] = [0.22, 0.19, 0.16];
 const L2_ROUND_HAZARD_INTERVAL: readonly number[] = [0, 2.6, 2.1];
@@ -203,6 +197,15 @@ export class PuzzleSystem implements IRenderLayer {
   private l2DemoTimer = 0;
   private l2InputIndex = 0;
   private l2HazardTimer = 0;
+
+  // Run-seeded deterministic sequences & offsets (reset only on new run / refresh).
+  private activeTotemOrder: number[] = [0, 2, 1, 3];
+  private activeL2Rounds: number[][] = [
+    [0, 3, 1],
+    [2, 4, 0, 3],
+    [4, 1, 3, 0, 2],
+  ];
+  private activeRunSeed = 1337;
 
   // Scratch player state fed by Engine each frame.
   private playerX = 0;
@@ -467,7 +470,40 @@ export class PuzzleSystem implements IRenderLayer {
     terrain: TerrainGrid | null,
     sealL1Claimed: boolean,
     sealL2Claimed: boolean,
+    runSeed = 1337,
   ): void {
+    this.activeRunSeed = runSeed >>> 0;
+    let rng = (this.activeRunSeed ^ 0x6d2b79f5) >>> 0;
+    const nextRand = (): number => {
+      rng = (rng + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(rng ^ (rng >>> 15), 1 | rng);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+
+    // Deterministic per-run shuffle for L2 Blight Totem order (4 totems) & Wing B 3-round memory patterns.
+    const totemPerm = [0, 1, 2, 3];
+    for (let i = totemPerm.length - 1; i > 0; i--) {
+      const j = Math.floor(nextRand() * (i + 1));
+      const tmp = totemPerm[i];
+      totemPerm[i] = totemPerm[j];
+      totemPerm[j] = tmp;
+    }
+    this.activeTotemOrder = totemPerm;
+
+    const roundLengths = [3, 4, 5];
+    for (let r = 0; r < roundLengths.length; r++) {
+      const seq: number[] = [];
+      let prev = -1;
+      for (let k = 0; k < roundLengths[r]; k++) {
+        let pick = Math.floor(nextRand() * DUNGEON_PILLAR_COUNT);
+        if (pick === prev) pick = (pick + 1 + Math.floor(nextRand() * 3)) % DUNGEON_PILLAR_COUNT;
+        seq.push(pick);
+        prev = pick;
+      }
+      this.activeL2Rounds[r] = seq;
+    }
+
     this.inDungeon = false;
     this.outdoorSolved = false;
     this.blightWindowTimer = 0;
@@ -504,12 +540,13 @@ export class PuzzleSystem implements IRenderLayer {
       this.dungeonSolved = false;
     }
 
-    // 1. Place outdoor run-up nodes (L1: 5 Moon-Lanterns, L2: 4 Resonance Blight Totems).
+    // 1. Place outdoor run-up nodes (L1: 5 Moon-Lanterns, L2: 4 Resonance Blight Totems) with run-seeded stagger.
     const spanLen = runUp ? Math.max(12, runUp.endZ - runUp.startZ) : 40;
     const cx = runUp ? runUp.startX : 0;
     const isLanterns = this.outdoorKind === 'moon_lanterns';
     const fractions = isLanterns ? L1_LANTERN_FRACTIONS : L2_TOTEM_FRACTIONS;
     const activeCount = this.outdoorKind === 'none' || !runUp ? 0 : fractions.length;
+    const sideFlip: 1 | -1 = nextRand() < 0.5 ? 1 : -1;
 
     for (let i = 0; i < OUTDOOR_NODE_COUNT; i++) {
       const slot = this.outdoorSlots[i];
@@ -522,10 +559,11 @@ export class PuzzleSystem implements IRenderLayer {
       slot.lightSource.color.setHex(isLanterns ? 0xffb454 : 0x7eff7a);
 
       if (i < activeCount && runUp) {
-        const side = isLanterns ? (i % 2 === 0 ? -1 : 1) : (i % 2 === 0 ? 1 : -1);
-        const offsetX = isLanterns ? L1_LANTERN_OFFSET_X : L2_TOTEM_OFFSET_X;
+        const side = (isLanterns ? (i % 2 === 0 ? -1 : 1) : (i % 2 === 0 ? 1 : -1)) * sideFlip;
+        const offsetX = (isLanterns ? L1_LANTERN_OFFSET_X : L2_TOTEM_OFFSET_X) + (nextRand() - 0.5) * 0.42;
+        const fracJitter = (nextRand() - 0.5) * 0.045;
         const wx = cx + side * offsetX;
-        const wz = runUp.startZ + spanLen * fractions[i];
+        const wz = runUp.startZ + spanLen * Math.max(0.10, Math.min(0.90, fractions[i] + fracJitter));
         const gy = terrain ? terrain.getHeightAt(wx, wz) : 0;
 
         slot.active = true;
@@ -885,7 +923,7 @@ export class PuzzleSystem implements IRenderLayer {
         if (this.blightWindowTimer <= 0) {
           this.blightWindowTimer = 0;
           const nextIdx =
-            this.l2TotemProgress < L2_TOTEM_ORDER.length ? L2_TOTEM_ORDER[this.l2TotemProgress] : 0;
+            this.l2TotemProgress < this.activeTotemOrder.length ? this.activeTotemOrder[this.l2TotemProgress] : 0;
           const anchorSlot = this.outdoorSlots[nextIdx];
           if (anchorSlot && anchorSlot.active) {
             this.callbacks.onSpawnShockwave(anchorSlot.x, anchorSlot.z, 1.0, 0.22, 0.24);
@@ -903,12 +941,12 @@ export class PuzzleSystem implements IRenderLayer {
       const nextRequiredTotemIdx =
         this.outdoorKind === 'blight_totems' &&
         !this.outdoorSolved &&
-        this.l2TotemProgress < L2_TOTEM_ORDER.length
-          ? L2_TOTEM_ORDER[this.l2TotemProgress]
+        this.l2TotemProgress < this.activeTotemOrder.length
+          ? this.activeTotemOrder[this.l2TotemProgress]
           : -1;
       // Traveling harmonic preview phase cycling smoothly in [0, 2, 1, 3] order.
-      const harmonicOrderPos = Math.floor(t * 1.45) % L2_TOTEM_ORDER.length;
-      const harmonicSweepIdx = L2_TOTEM_ORDER[harmonicOrderPos];
+      const harmonicOrderPos = Math.floor(t * 1.45) % this.activeTotemOrder.length;
+      const harmonicSweepIdx = this.activeTotemOrder[harmonicOrderPos];
 
       for (let i = 0; i < OUTDOOR_NODE_COUNT; i++) {
         const slot = this.outdoorSlots[i];
@@ -1092,7 +1130,7 @@ export class PuzzleSystem implements IRenderLayer {
             this.startL2RoundDemo(this.l2RoundIndex, false);
           }
         } else if (this.l2DemoPlaying) {
-          const seq = L2_ROUNDS[this.l2RoundIndex];
+          const seq = this.activeL2Rounds[this.l2RoundIndex];
           const flashDur = L2_ROUND_FLASH_DURATION[this.l2RoundIndex];
           const gapDur = L2_ROUND_GAP_DURATION[this.l2RoundIndex];
           this.l2DemoTimer -= dt;
@@ -1350,7 +1388,7 @@ export class PuzzleSystem implements IRenderLayer {
     if (this.outdoorKind === 'blight_totems') {
       if (this.outdoorSolved || slot.solvedState) return;
 
-      const expectedIdx = L2_TOTEM_ORDER[this.l2TotemProgress];
+      const expectedIdx = this.activeTotemOrder[this.l2TotemProgress];
       if (idx !== expectedIdx) {
         // Out-of-order strike: crimson backlash shockwave + ground hazard + reform all 4 totems.
         this.callbacks.onSpawnShockwave(slot.x, slot.z, 1.0, 0.20, 0.22);
@@ -1374,7 +1412,7 @@ export class PuzzleSystem implements IRenderLayer {
       this.callbacks.onSpawnHitSparks(slot.x, slot.z, 1.75, dirX, dirZ, 7);
       this.callbacks.onCameraPulse(dirX, dirZ, 0.14);
 
-      if (this.l2TotemProgress >= L2_TOTEM_ORDER.length) {
+      if (this.l2TotemProgress >= this.activeTotemOrder.length) {
         this.outdoorSolved = true;
         this.blightWindowTimer = 0;
         this.callbacks.onL2GloomPurged();
@@ -1458,7 +1496,7 @@ export class PuzzleSystem implements IRenderLayer {
       this.callbacks.onSpawnHitSparks(pillar.x, pillar.z, 1.8, dirX, dirZ, 6);
       this.callbacks.onCameraPulse(dirX, dirZ, 0.10);
 
-      const seq = L2_ROUNDS[this.l2RoundIndex];
+      const seq = this.activeL2Rounds[this.l2RoundIndex];
       const expectedIdx = seq[this.l2InputIndex];
       if (idx === expectedIdx) {
         pillar.chargeLevel = 2;
@@ -1468,7 +1506,7 @@ export class PuzzleSystem implements IRenderLayer {
         this.l2InputIndex++;
 
         if (this.l2InputIndex >= seq.length) {
-          if (this.l2RoundIndex < L2_ROUNDS.length - 1) {
+          if (this.l2RoundIndex < this.activeL2Rounds.length - 1) {
             const completedRound = this.l2RoundIndex + 1;
             this.l2RoundIndex++;
             this.l2AwaitingInput = false;
@@ -1563,7 +1601,7 @@ export class PuzzleSystem implements IRenderLayer {
     this.l2HazardTimer = 0;
     this.callbacks.onSpawnShockwave(this.pedestalX, this.pedestalZ, 0.74, 0.98, 0.58);
     if (showIntroToast) {
-      const seqLen = L2_ROUNDS[roundIdx].length;
+      const seqLen = this.activeL2Rounds[roundIdx].length;
       const hazardNote = roundIdx > 0 ? ' Dodge blight eruptions while attuning!' : '';
       this.callbacks.onToast(
         `Trial of the Waking Root — Round ${roundIdx + 1}/3: Watch the ${seqLen}-pillar sequence...${hazardNote}`,

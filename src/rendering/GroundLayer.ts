@@ -68,7 +68,7 @@ export class GroundLayer implements IRenderLayer {
       depthWrite: true,
     });
 
-    this.material.customProgramCacheKey = () => 'v22-ground-smooth-floor-elev';
+    this.material.customProgramCacheKey = () => 'v23-ground-stylized-woodcut-elev';
     this.material.onBeforeCompile = (shader) => {
       shader.uniforms.uTerrainMap = this.uniforms.uTerrainMap;
       shader.uniforms.uHeightMap = this.uniforms.uHeightMap;
@@ -124,7 +124,49 @@ export class GroundLayer implements IRenderLayer {
         uniform vec3 uPlayerPos;
         uniform float uPlayerAuraRadius;
         uniform float uPlayerAuraIntensity;
-        uniform float uLocalShadowLift;`,
+        uniform float uLocalShadowLift;
+
+        float gHash(vec2 p) {
+          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+        }
+        float gNoise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          vec2 u = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(gHash(i), gHash(i + vec2(1.0, 0.0)), u.x),
+            mix(gHash(i + vec2(0.0, 1.0)), gHash(i + vec2(1.0, 1.0)), u.x),
+            u.y
+          );
+        }
+        float gFbm(vec2 p) {
+          float v = 0.0;
+          float a = 0.55;
+          for (int i = 0; i < 3; i++) {
+            v += a * gNoise(p);
+            p = p * 2.07 + vec2(13.1, 7.7);
+            a *= 0.48;
+          }
+          return v;
+        }
+        // Stylized irregular weathered flagstone pavers for trails & stone causeways.
+        // Returns (stoneMask 0=joint..1=slab, stoneShade 0..1 per-slab tonal variation).
+        vec2 gFlagstone(vec2 p) {
+          vec2 rowGrid = vec2(p.x * 0.92, p.y * 1.18);
+          float rowId = floor(rowGrid.y);
+          rowGrid.x += mod(rowId, 2.0) * 0.5 + (gHash(vec2(rowId, 3.7)) - 0.5) * 0.28;
+          vec2 cell = floor(rowGrid);
+          vec2 f = fract(rowGrid);
+          float h = gHash(cell);
+          // Slight organic bevel jitter so stones feel hand-laid & ancient.
+          vec2 warp = vec2(gNoise(p * 3.1) - 0.5, gNoise(p * 3.1 + 9.2) - 0.5) * 0.14;
+          vec2 d = abs((f - 0.5) + warp);
+          float edge = max(d.x, d.y);
+          float stoneMask = 1.0 - smoothstep(0.39, 0.47, edge);
+          // Occasional missing / sunken slab along worn paths.
+          float intact = step(0.18, h);
+          return vec2(stoneMask * intact, 0.76 + 0.42 * gHash(cell + 17.3));
+        }`,
       );
 
       shader.fragmentShader = shader.fragmentShader.replace(
@@ -147,52 +189,86 @@ export class GroundLayer implements IRenderLayer {
         float blightVal = terrainSample.g;
 
         float warmScene = smoothstep(0.05, 0.35, uAmbientTintColor.r - uAmbientTintColor.b);
+        float detailAmt = clamp(uGroundDetail * 0.65, 0.25, 1.35);
+
+        // World-space macro earth variation, subtle woodcut stipple grain, and worn path flagstones.
+        float macroSoil = gFbm(gameplayPos * 0.14);
+        float midMoss = gFbm(gameplayPos * 0.52 + vec2(4.2, -3.1));
+        float stippleCell = gHash(floor(gameplayPos * 5.5));
+        float stippleGrain = mix(0.84, 1.18, step(0.56, stippleCell) * 0.65 + midMoss * 0.35);
+        vec2 flagInfo = gFlagstone(gameplayPos * 0.78);
         vec3 surf;
 
         if (uHasElevation > 0.5) {
-          // Guided valley rolling hills (Levels 1, 2, 4, 5): drive floor darkness & warmth
-          // from uGroundColor so midnight (#020504) -> pre-dawn (#050810) -> morning gold
-          // (#0d0d0b) -> blinding noon (#12110e) progress smoothly while keeping grass crisp.
+          // Guided valley rolling hills (Levels 1, 2, 4, 5): woodcut-styled floor with
+          // stepped elevation contours, dappled moss pockets, and weathered stone trail pavers.
           float elev = mix(uHeightMin, uHeightMax, texture2D(uHeightMap, terrainUv).r);
           vec3 meadowFloor = max(vec3(0.0020, 0.0028, 0.0026), uGroundColor * 1.85);
-          // Slope catch across rolling hills & cliff shoulders tinted by active sun/moon light.
           vec3 wN = normalize(vGWorldNormal);
           float hillLight = clamp(dot(wN, normalize(uKeyLightDir)), 0.0, 1.0);
-          float crestBoost = smoothstep(0.45, 3.2, elev) * 0.42;
-          vec3 lightBias = mix(vec3(1.0), uOverallLightColor, 0.35);
-          meadowFloor *= lightBias * (0.84 + hillLight * 0.48 + crestBoost);
+          float slope = 1.0 - clamp(wN.y, 0.0, 1.0);
 
-          // Frayed dirt path: driven live by uPathColor so Road/Path Dirt tint updates immediately.
+          // Soft 3-step woodcut hill-shading + delicate topographic elevation contour lines.
+          float steppedHill = mix(hillLight, floor(hillLight * 4.0 + 0.5) / 4.0, 0.45);
+          float contourFrac = fract(elev * 2.15 + macroSoil * 0.18);
+          float contourLine = 1.0 - smoothstep(0.0, 0.075, min(contourFrac, 1.0 - contourFrac));
+          float contourMask = contourLine * smoothstep(0.03, 0.24, slope) * smoothstep(0.28, 0.72, elev);
+
+          float crestBoost = smoothstep(0.45, 3.2, elev) * 0.42;
+          vec3 lightBias = mix(vec3(1.0), uOverallLightColor, 0.38);
+          // Dappled moss vs dark loam pockets break up large open meadows rhythmically.
+          float mossPatch = smoothstep(0.44, 0.76, macroSoil * 0.65 + midMoss * 0.35);
+          vec3 loamFloor = meadowFloor * vec3(0.88, 0.84, 0.80);
+          vec3 mossFloor = meadowFloor * vec3(0.92, 1.18, 1.02);
+          meadowFloor = mix(loamFloor, mossFloor, mossPatch);
+          meadowFloor *= lightBias * (0.82 + steppedHill * 0.50 + crestBoost);
+          meadowFloor *= mix(1.0, stippleGrain, 0.36 * detailAmt);
+          // Subtle ink-etched topographic contour accent (bright rim on sunlit slopes, ink crease in shade).
+          vec3 contourTint = mix(meadowFloor * 0.48, meadowFloor * 1.38 + uOverallLightColor * 0.008, steppedHill);
+          meadowFloor = mix(meadowFloor, contourTint, contourMask * 0.58 * detailAmt);
+
+          // Frayed ancient stone-and-earth trail: recessed mortar + weathered stepping flagstones.
           float shoulderMask = smoothstep(0.14, 0.58, pathVal);
-          float coreMask = smoothstep(0.54, 0.92, pathVal);
-          vec3 pathShoulder = uPathColor * mix(0.36, 0.52, warmScene);
-          vec3 pathCore = uPathColor * mix(0.68, 0.96, warmScene);
+          float coreMask = smoothstep(0.48, 0.90, pathVal);
+          vec3 pathShoulder = uPathColor * mix(0.34, 0.50, warmScene) * mix(0.82, 1.22, stippleCell);
+          vec3 pathMortar = uPathColor * mix(0.30, 0.44, warmScene);
+          vec3 pathStone = uPathColor * mix(0.74, 1.08, warmScene) * flagInfo.y;
+          vec3 pathCore = mix(pathMortar, pathStone, flagInfo.x * (0.68 + 0.32 * coreMask));
+          // Crushed-pebble stipple dusting along trail shoulders.
+          float pebble = step(0.82, gHash(floor(gameplayPos * 7.5))) * shoulderMask * (1.0 - coreMask * 0.6);
           vec3 pathDirt = mix(pathShoulder, pathCore, coreMask);
+          pathDirt += uOverallLightColor * pebble * 0.016 * detailAmt;
           surf = mix(meadowFloor, pathDirt, shoulderMask);
 
-          // Damp wet eroded riverbank band only near actual rivers (riverByte < 248).
+          // Damp wet eroded riverbank band with subtle dark wet pebbles & moon-glint rim.
           float nearRiver = 1.0 - smoothstep(140.0, 240.0, riverByte);
-          float wetBand = (1.0 - smoothstep(0.0, 0.35, elev)) * step(-0.04, elev) * nearRiver;
-          vec3 wetBankCol = vec3(0.0038, 0.0056, 0.0064);
-          surf = mix(surf, wetBankCol, wetBand * 0.82);
+          float wetBand = (1.0 - smoothstep(0.0, 0.38, elev)) * step(-0.04, elev) * nearRiver;
+          float bankPebble = step(0.70, gHash(floor(gameplayPos * 6.0)));
+          vec3 wetBankCol = vec3(0.0034, 0.0052, 0.0062) * (0.78 + 0.55 * bankPebble);
+          wetBankCol += uOverallLightColor * bankPebble * hillLight * 0.009;
+          surf = mix(surf, wetBankCol, wetBand * 0.84);
 
-          // Cold blight corruption tint along blighted zones (0 on sunlit levels).
-          surf = mix(surf, vec3(0.010, 0.032, 0.020), blightVal * 0.38);
+          // Cold blight corruption veins along blighted zones (0 on sunlit levels).
+          float blightVein = smoothstep(0.48, 0.72, midMoss) * blightVal;
+          surf = mix(surf, vec3(0.010, 0.036, 0.022), clamp(blightVal * 0.34 + blightVein * 0.24, 0.0, 0.58));
         } else {
-          // Flat levels (Tutorial & Level 3 wheatfield): react live to uGroundColor & uPathColor.
-          float trailMask = smoothstep(0.38, 0.92, pathVal);
+          // Flat levels (Tutorial & Level 3 wheatfield): stylized soil dither + weathered flagstones.
+          float trailMask = smoothstep(0.36, 0.90, pathVal);
           float bankEdge = 1.0 - smoothstep(0.0, 1.35, edgeDist);
           vec3 baseEarth = mix(
             max(vec3(0.0026, 0.0065, 0.0052), uGroundColor * 0.55),
             max(vec3(0.042, 0.036, 0.030), uGroundColor * 0.14),
             warmScene
           );
-          vec3 trailEarth = mix(uPathColor * 0.52, uPathColor * 0.92, warmScene);
-          vec3 bankEarth = mix(baseEarth * 1.35, trailEarth * 0.82, 0.50);
+          baseEarth *= mix(0.86, 1.16, macroSoil * 0.6 + stippleCell * 0.4);
+          vec3 mortarEarth = mix(uPathColor * 0.34, uPathColor * 0.58, warmScene);
+          vec3 stoneEarth = mix(uPathColor * 0.62, uPathColor * 1.05, warmScene) * flagInfo.y;
+          vec3 trailEarth = mix(mortarEarth, stoneEarth, flagInfo.x * 0.72);
+          vec3 bankEarth = mix(baseEarth * 1.32, trailEarth * 0.82, 0.50);
 
-          surf = mix(baseEarth, trailEarth, trailMask * 0.78);
+          surf = mix(baseEarth, trailEarth, trailMask * 0.82);
           surf = mix(surf, bankEarth, bankEdge * 0.72);
-          surf = mix(surf, vec3(0.010, 0.032, 0.020), blightVal * 0.38);
+          surf = mix(surf, vec3(0.010, 0.034, 0.020), blightVal * 0.38);
         }
 
         diffuseColor.rgb = surf * uBaseTint;`,

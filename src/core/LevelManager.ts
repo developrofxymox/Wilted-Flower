@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { TerrainGrid } from './TerrainGrid';
 import type { Engine } from './Engine';
+import { deriveLevelSeed } from './SaveSystem';
 import { GroundLayer } from '../rendering/GroundLayer';
 import { GrassLayer } from '../rendering/GrassLayer';
 import type { GrassDarkSpot, GrassExclusion } from '../rendering/GrassLayer';
@@ -95,8 +96,10 @@ export class LevelManager {
   /**
    * Build any canonical level (`act0_tutorial` + `act1_hollow` through `act5_citadel`,
    * plus legacy aliases `act1_harbor` and `act2_wheatfield`) from `LevelDefinitions`.
+   * When `runSeed` is provided, derives a deterministic per-run seed for valleys,
+   * run-ups, trees, catacomb dungeons, and puzzle trials.
    */
-  public static createLevel(id: string): LevelData {
+  public static createLevel(id: string, runSeed?: number): LevelData {
     const def = getLevelDefinition(id) ?? getLevelDefinition('act1_hollow') ?? LEVEL_DEFINITIONS[0];
     if (def.generatorKind === 'tutorial') {
       return LevelManager.createTutorialLevel();
@@ -105,7 +108,9 @@ export class LevelManager {
       return LevelManager.createSunsetWheatfieldLevel();
     }
 
-    const world = generateGuidedValley(def);
+    const levelSeed =
+      runSeed !== undefined ? deriveLevelSeed(def.seed, runSeed, def.index) : def.seed;
+    const world = generateGuidedValley(def, [], { seed: levelSeed });
     const entities: PlacedEntity[] = [];
 
     // 1. Structured skirmish enemy packs inside open mid-path clearings (L1/L2/L4; 0 on L5).
@@ -167,10 +172,9 @@ export class LevelManager {
       });
     }
 
-    // 3. Off-map Multi-Room Crypt guards (Levels 1 & 2 only): 3 patrolling/room guards in
-    //    Room 2 Main Nave + 1 elite guardian protecting Room 3 Boon & Lore Sanctum.
+    // 3. Off-map Multi-Room Crypt guards (Levels 1 & 2 only): 11 guards across 7 rooms
     if (def.dungeon && def.dungeon.guard) {
-      const dungeonLayout = generateDungeonLayout(def.seed, def.index);
+      const dungeonLayout = generateDungeonLayout(levelSeed, def.index);
       for (let gIdx = 0; gIdx < dungeonLayout.guards.length; gIdx++) {
         const g = dungeonLayout.guards[gIdx];
         entities.push({
@@ -222,7 +226,7 @@ export class LevelManager {
       heightMapBase64: heightPayload?.base64,
       heightMin: heightPayload?.heightMin,
       heightMax: heightPayload?.heightMax,
-      forestSeed: def.seed,
+      forestSeed: levelSeed,
       spawn: world.spawn,
       entities,
     };
@@ -1170,6 +1174,7 @@ export class LevelManager {
       this.terrain,
       seals.l1,
       seals.l2,
+      this.data.forestSeed || this.activeDef?.seed || 1337,
     );
     this.worldModels?.setExtraOutdoorLightSources(this.puzzles.getOutdoorLightSources());
   }

@@ -82,6 +82,10 @@ export interface ModalServices {
   getSealsClaimed(): { readonly l1: boolean; readonly l2: boolean };
   getBossDeathCounts(): Readonly<Record<string, number>>;
   previewEnding(endingId: EndingId): void;
+  getRunSeed(): number;
+  hasSavedRun(): boolean;
+  saveCurrentRun(): boolean;
+  clearSavedRun(): void;
   getMusicVolume(): number;
   setMusicVolume(v: number): void;
   getAmbienceVolume(): number;
@@ -1183,6 +1187,42 @@ export class InventoryModal {
     }
     endingCard.appendChild(previewRow);
     wrap.appendChild(endingCard);
+
+    // 0D. Run Seed & Save System
+    const saveCard = document.createElement('div');
+    saveCard.className = 'drawer-card';
+    const saveTitle = document.createElement('div');
+    saveTitle.className = 'drawer-card__title';
+    const seedHex = (this.services.getRunSeed() & 0xffff).toString(16).toUpperCase().padStart(4, '0');
+    saveTitle.textContent = `Run Save · Seed #${seedHex}`;
+    saveCard.appendChild(saveTitle);
+
+    const saveRow = document.createElement('div');
+    saveRow.className = 'ending-preview-row';
+
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.className = 'ending-preview-btn';
+    saveBtn.textContent = this.services.hasSavedRun() ? 'Save Run (Overwrite)' : 'Save Run';
+    saveBtn.addEventListener('click', () => {
+      this.services.saveCurrentRun();
+      this.render();
+    });
+    saveRow.appendChild(saveBtn);
+
+    if (this.services.hasSavedRun()) {
+      const clearBtn = document.createElement('button');
+      clearBtn.type = 'button';
+      clearBtn.className = 'ending-preview-btn';
+      clearBtn.textContent = 'Clear Save';
+      clearBtn.addEventListener('click', () => {
+        this.services.clearSavedRun();
+        this.render();
+      });
+      saveRow.appendChild(clearBtn);
+    }
+    saveCard.appendChild(saveRow);
+    wrap.appendChild(saveCard);
 
     // 1. Quick 1-5 Level Jump
     const levelCard = document.createElement('div');

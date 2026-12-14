@@ -871,10 +871,22 @@ function generateValleyTrees(opts: ValleyTreeOpts): TreePlacement[] {
     let kind: TreeKind;
     if (roll < effectiveBlightProb) {
       kind = 'wilted';
-    } else if (maturity > 0.70 && roll < effectiveBlightProb + (1 - effectiveBlightProb) * 0.24) {
-      kind = 'oak';
     } else {
-      kind = 'pine';
+      const rem = (roll - effectiveBlightProb) / Math.max(0.05, 1 - effectiveBlightProb);
+      const nearWater = h < 0.72 && elevNorm < 0.28;
+      if (nearWater && rem < 0.44) {
+        kind = 'willow';
+      } else if (wallBoost > 0.35 && rem < 0.30) {
+        kind = 'cypress';
+      } else if (maturity > 0.56 && rem < 0.34) {
+        kind = 'oak';
+      } else if (rem < 0.50) {
+        kind = 'birch';
+      } else if (rem < 0.64) {
+        kind = 'cypress';
+      } else {
+        kind = 'pine';
+      }
     }
 
     placements.push({
@@ -952,11 +964,12 @@ export function generateGuidedValley(
     z: bossArena.z + bossArena.radius * 0.72,
   };
 
-  // Dedicated 26-42u quiet, enemy-free pre-boss run-up leading straight into the south arena gate.
-  const runUpLen = clamp(t.bossRunUpLength, 26, 44);
+  // Dedicated 26-44u quiet, enemy-free pre-boss run-up leading straight into the south arena gate.
+  // Run-seeded micro-variation (+/- 2.2u length, +/- 0.45u width) keeps each run's approach distinct.
+  const runUpLen = clamp(t.bossRunUpLength + (layoutRand() - 0.5) * 4.4, 26, 44);
   const approachEndY = bossArena.z - bossArena.radius;
   const approachStartY = approachEndY - runUpLen;
-  const runUpWidth =
+  const baseRunUpWidth =
     t.bossRunUpStyle === 'sunken_causeway'
       ? 6.2
       : t.bossRunUpStyle === 'deadwood_tunnel'
@@ -964,6 +977,7 @@ export function generateGuidedValley(
         : t.bossRunUpStyle === 'viaduct_promenade'
           ? 7.6
           : 7.4;
+  const runUpWidth = baseRunUpWidth + (layoutRand() - 0.5) * 0.9;
   const bossRunUp: BossRunUp = {
     startX: 0,
     startZ: approachStartY,
@@ -985,29 +999,30 @@ export function generateGuidedValley(
   //    Guaranteed strictly south of `bossRunUp.startZ` so ZERO skirmish enemies spawn in the run-up.
   const skirmishNodes: SkirmishNode[] = [];
   const lateralAmp = Math.min(8.5, halfWid * 0.28);
-  const firstSide = def.index % 2 === 1 ? -1 : 1;
+  const seedParity = ((config.seed >>> 0) ^ ((config.seed >>> 13) & 0xff)) & 1;
+  const firstSide = (def.index + seedParity) % 2 === 1 ? -1 : 1;
   const maxSafeSkirmishZ = (t.hasRiver ? riverBaseY - 12.0 : approachStartY - 14.5);
 
   if (t.skirmishCount >= 1) {
-    const s1y = Math.min(-valleyLength * 0.24, maxSafeSkirmishZ - 24.0);
-    const s1x = firstSide * (lateralAmp * (0.62 + layoutRand() * 0.26));
+    const s1y = Math.min(-valleyLength * (0.22 + layoutRand() * 0.05), maxSafeSkirmishZ - 23.0);
+    const s1x = firstSide * (lateralAmp * (0.56 + layoutRand() * 0.34));
     skirmishNodes.push({ x: s1x, z: s1y, radius: 7.4, packSize: 3 });
   }
   if (t.skirmishCount >= 2) {
-    const s2y = Math.min(-valleyLength * 0.08, maxSafeSkirmishZ);
-    const s2x = -firstSide * (lateralAmp * (0.58 + layoutRand() * 0.28));
+    const s2y = Math.min(-valleyLength * (0.06 + layoutRand() * 0.05), maxSafeSkirmishZ);
+    const s2x = -firstSide * (lateralAmp * (0.54 + layoutRand() * 0.34));
     skirmishNodes.push({ x: s2x, z: s2y, radius: 7.8, packSize: 3 });
   }
 
   // 3. Mid-path dungeon spur socket branching laterally to a recessed gothic archway pad.
   //    On Level 5 (The Ascent), tuck Chamber of the First Seed gently off the mid-ascent.
-  const dungeonSide = isSolemnApproach ? -1 : firstSide;
+  const dungeonSide = isSolemnApproach ? (layoutRand() < 0.5 ? -1 : 1) : (layoutRand() < 0.5 ? firstSide : -firstSide);
   const spurJunctionY = isSolemnApproach
-    ? approachStartY + runUpLen * 0.44
+    ? approachStartY + runUpLen * (0.40 + layoutRand() * 0.12)
     : skirmishNodes.length >= 2
-      ? (skirmishNodes[0].z + skirmishNodes[1].z) * 0.5
+      ? (skirmishNodes[0].z + skirmishNodes[1].z) * 0.5 + (layoutRand() - 0.5) * 3.2
       : -valleyLength * 0.14;
-  const spurJunctionX = isSolemnApproach ? 0 : -dungeonSide * 1.8;
+  const spurJunctionX = isSolemnApproach ? 0 : -dungeonSide * (1.4 + layoutRand() * 1.1);
 
   const dungeonEntrance: DungeonEntrance | null = t.hasDungeonEntrance
     ? {
@@ -2098,12 +2113,14 @@ const DUNGEON_ORIGIN_Z = 0;
 export function generateDungeonLayout(seed: number, levelIndex: number): DungeonLayout {
   const mixedSeed = ((seed >>> 0) ^ Math.imul((levelIndex + 1) >>> 0, 0x9e3779b1)) >>> 0;
   const rand = createMulberry32(mixedSeed);
-  const archetype: DungeonArchetype = levelIndex === 1 ? 'pillared_nave' : 'cross_vault';
+  // Seeded architectural style + handedness flip: every run varies both nave architecture & wing side.
+  const archetype: DungeonArchetype =
+    ((levelIndex + ((mixedSeed >>> 3) & 1)) & 1) === 1 ? 'pillared_nave' : 'cross_vault';
   const cx = DUNGEON_ORIGIN_X;
   const cy = DUNGEON_ORIGIN_Z;
 
   // Deterministic handedness flip: mirrors Wing A (Ossuary & Boon Sanctum) vs Wing B (Vestibule & Seal Chamber).
-  const wingA: 1 | -1 = (levelIndex + (seed & 1)) % 2 === 0 ? 1 : -1;
+  const wingA: 1 | -1 = (levelIndex + (mixedSeed & 1)) % 2 === 0 ? 1 : -1;
   const wingB: 1 | -1 = wingA === 1 ? -1 : 1;
   const ax = (lx: number): number => cx + wingA * lx;
   const bx = (lx: number): number => cx + wingB * lx;
@@ -2554,38 +2571,40 @@ export function generateDungeonLayout(seed: number, levelIndex: number): Dungeon
   }
 
   // -------------------------------------------------------------------------
-  // 10. MULTI-ROOM GUARD ROSTER ACROSS ROOMS 2, 3, 4, 5 & 6 (11 TOTAL)
+  // 10. MULTI-ROOM GUARD ROSTER ACROSS ROOMS 2, 3, 4, 5 & 6 (11 TOTAL, RUN-SEEDED)
   // -------------------------------------------------------------------------
   const isL1 = levelIndex === 1;
-  const guardX = ax(27.0);
-  const guardZ = cy + 21.5;
+  const gOff = (amp: number): number => (rand() - 0.5) * 2 * amp;
+  const guardFlip: 1 | -1 = rand() < 0.5 ? 1 : -1;
+  const guardX = ax(27.0 + gOff(0.8));
+  const guardZ = cy + 21.5 + gOff(0.8);
 
   guards.push(
-    // Room 2 Grand Catacomb Nave (3)
+    // Room 2 Grand Catacomb Nave (3 — mirrored/jittered per run)
     {
-      x: cx - 3.6,
-      z: cy - 7.8,
+      x: cx - 3.6 * guardFlip + gOff(0.7),
+      z: cy - 7.8 + gOff(1.0),
       assetId: isL1 ? 'hollow_husk' : 'blight_stalker',
     },
     {
-      x: cx + 3.8,
-      z: cy - 1.6,
-      assetId: 'hollow_husk',
+      x: cx + 3.8 * guardFlip + gOff(0.7),
+      z: cy - 1.6 + gOff(1.2),
+      assetId: rand() < 0.35 && !isL1 ? 'blight_stalker' : 'hollow_husk',
     },
     {
-      x: cx - 2.6,
-      z: cy + 6.4,
+      x: cx - 2.6 * guardFlip + gOff(0.8),
+      z: cy + 6.4 + gOff(0.9),
       assetId: 'ash_caster',
     },
     // Room 3 Wing A Ossuary Hall (2)
     {
-      x: ax(24.2),
-      z: cy - 2.2,
+      x: ax(24.2 + gOff(1.1)),
+      z: cy - 2.2 + gOff(1.2),
       assetId: isL1 ? 'hollow_husk' : 'blight_stalker',
     },
     {
-      x: ax(28.0),
-      z: cy - 6.5,
+      x: ax(28.0 + gOff(1.0)),
+      z: cy - 6.5 + gOff(1.0),
       assetId: 'ash_caster',
     },
     // Room 4 Wing A Grand Boon Sanctum (Elite Sanctuary Warden + ranged acolyte)
@@ -2599,30 +2618,30 @@ export function generateDungeonLayout(seed: number, levelIndex: number): Dungeon
       damage: isL1 ? 20 : 23,
     },
     {
-      x: ax(31.8),
-      z: cy + 23.2,
+      x: ax(31.8 + gOff(0.9)),
+      z: cy + 23.2 + gOff(1.1),
       assetId: 'ash_caster',
     },
     // Room 5 North Reliquary Crossing (2)
     {
-      x: cx - 2.8,
-      z: cy + 24.8,
+      x: cx - 2.8 * guardFlip + gOff(0.9),
+      z: cy + 24.8 + gOff(1.0),
       assetId: isL1 ? 'hollow_husk' : 'colonnade_lancer',
     },
     {
-      x: cx + 3.2,
-      z: cy + 27.6,
+      x: cx + 3.2 * guardFlip + gOff(0.9),
+      z: cy + 27.6 + gOff(0.9),
       assetId: 'ash_caster',
     },
     // Room 6 Wing B Conduit Vestibule (2)
     {
-      x: bx(24.2),
-      z: cy - 3.2,
+      x: bx(24.2 + gOff(1.0)),
+      z: cy - 3.2 + gOff(1.2),
       assetId: isL1 ? 'hollow_husk' : 'blight_stalker',
     },
     {
-      x: bx(26.2),
-      z: cy + 1.0,
+      x: bx(26.2 + gOff(1.0)),
+      z: cy + 1.0 + gOff(1.1),
       assetId: isL1 ? 'ash_caster' : 'colonnade_lancer',
     },
   );

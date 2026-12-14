@@ -235,35 +235,35 @@ export class WeatherAudioSystem {
     const now = ctx.currentTime;
 
     try {
-      // 1. Rain bed: crisp pink-noise patter + deep brown-noise downpour body
+      // 1. Rain bed: delicate meditative pink-noise patter + gentle rain body
       if (this.rainPatterGain && this.rainPatterBpf && this.rainShowerGain) {
-        const patterTarget = rain > 0.002 ? Math.pow(rain, 0.85) * 0.34 : 0;
-        const patterCenterHz = lerp(1750, 3050, rain);
-        const showerTarget = rain > 0.002 ? Math.pow(rain, 1.38) * 0.42 : 0;
+        const patterTarget = rain > 0.002 ? Math.pow(rain, 0.85) * 0.24 : 0;
+        const patterCenterHz = lerp(1650, 2650, rain);
+        const showerTarget = rain > 0.002 ? Math.pow(rain, 1.35) * 0.27 : 0;
 
-        this.rainPatterGain.gain.setTargetAtTime(patterTarget, now, 0.22);
-        this.rainPatterBpf.frequency.setTargetAtTime(patterCenterHz, now, 0.25);
-        this.rainShowerGain.gain.setTargetAtTime(showerTarget, now, 0.26);
+        this.rainPatterGain.gain.setTargetAtTime(patterTarget, now, 0.24);
+        this.rainPatterBpf.frequency.setTargetAtTime(patterCenterHz, now, 0.28);
+        this.rainShowerGain.gain.setTargetAtTime(showerTarget, now, 0.28);
       }
 
-      // 2. Wind gust bed: resonant sweeping bandpass (180Hz..680Hz) breathing organically
+      // 2. Subtle atmospheric breeze (soft airy breath rather than gale/tornado roar)
       if (this.windHowlBpf && this.windHowlGain && this.windLowBpf && this.windLowGain) {
-        const gSlow = 0.5 + 0.5 * Math.sin(this.windPhase * 0.71);
-        const gMid = 0.5 + 0.5 * Math.sin(this.windPhase * 1.63 + 1.25);
-        const gFast = 0.5 + 0.5 * Math.sin(this.windPhase * 2.91 + 2.6);
-        const gust = gSlow * 0.52 + gMid * 0.33 + gFast * 0.15;
+        const gSlow = 0.5 + 0.5 * Math.sin(this.windPhase * 0.48);
+        const gMid = 0.5 + 0.5 * Math.sin(this.windPhase * 1.12 + 1.25);
+        const gFast = 0.5 + 0.5 * Math.sin(this.windPhase * 2.05 + 2.6);
+        const gust = gSlow * 0.58 + gMid * 0.30 + gFast * 0.12;
 
-        const howlFreq = 180 + (wind * 0.62 + gust * 0.38) * 500; // 180Hz..680Hz
-        const lowFreq = 145 + (wind * 0.55 + gust * 0.45) * 235;  // 145Hz..380Hz
+        const howlFreq = 155 + (wind * 0.55 + gust * 0.45) * 210; // gentle 155Hz..365Hz sigh
+        const lowFreq = 125 + (wind * 0.50 + gust * 0.50) * 145;  // soft 125Hz..270Hz air
 
-        const gustEnvelope = 0.34 + 0.66 * gust;
-        const howlTarget = wind > 0.002 ? Math.pow(wind, 1.1) * 0.26 * gustEnvelope : 0;
-        const lowTarget = wind > 0.002 ? Math.pow(wind, 0.95) * 0.3 * (0.45 + 0.55 * gSlow) : 0;
+        const gustEnvelope = 0.45 + 0.55 * gust;
+        const howlTarget = wind > 0.002 ? Math.pow(wind, 1.15) * 0.075 * gustEnvelope : 0;
+        const lowTarget = wind > 0.002 ? Math.pow(wind, 1.0) * 0.095 * (0.50 + 0.50 * gSlow) : 0;
 
-        this.windHowlBpf.frequency.setTargetAtTime(howlFreq, now, 0.16);
-        this.windHowlGain.gain.setTargetAtTime(howlTarget, now, 0.18);
-        this.windLowBpf.frequency.setTargetAtTime(lowFreq, now, 0.2);
-        this.windLowGain.gain.setTargetAtTime(lowTarget, now, 0.22);
+        this.windHowlBpf.frequency.setTargetAtTime(howlFreq, now, 0.24);
+        this.windHowlGain.gain.setTargetAtTime(howlTarget, now, 0.26);
+        this.windLowBpf.frequency.setTargetAtTime(lowFreq, now, 0.28);
+        this.windLowGain.gain.setTargetAtTime(lowTarget, now, 0.30);
       }
 
       // 3. Dungeon stone-muffle filter (14000Hz outdoors <-> 360Hz in dungeons)

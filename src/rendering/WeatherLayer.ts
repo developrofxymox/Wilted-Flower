@@ -26,15 +26,15 @@ interface WeatherProfile {
 }
 
 const PROFILE_TUTORIAL: WeatherProfile = {
-  rainBase: 0.25,
-  rainSquallAmp: 0.04,
-  windBase: 0.28,
-  windGustAmp: 0.1,
-  fallSpeed: 11.5,
+  rainBase: 0.14,
+  rainSquallAmp: 0.03,
+  windBase: 0.10,
+  windGustAmp: 0.04,
+  fallSpeed: 9.2,
   particleStyle: 0,
   ascendMode: 0,
-  sporeScale: 1.05,
-  petalScale: 0.85,
+  sporeScale: 1.0,
+  petalScale: 0.78,
   lightningEnabled: false,
   lightningMinInterval: 99,
   lightningMaxInterval: 99,
@@ -46,55 +46,55 @@ const PROFILE_TUTORIAL: WeatherProfile = {
 };
 
 const PROFILE_HOLLOW: WeatherProfile = {
-  rainBase: 0.86,
-  rainSquallAmp: 0.14,
-  windBase: 0.7,
-  windGustAmp: 0.25,
-  fallSpeed: 18.5,
+  rainBase: 0.44,
+  rainSquallAmp: 0.08,
+  windBase: 0.18,
+  windGustAmp: 0.07,
+  fallSpeed: 12.4,
   particleStyle: 0,
   ascendMode: 0,
-  sporeScale: 0.82,
-  petalScale: 0.42,
+  sporeScale: 0.85,
+  petalScale: 0.36,
   lightningEnabled: true,
-  lightningMinInterval: 7.0,
-  lightningMaxInterval: 14.0,
-  lightningStrength: 1.0,
-  lightningDistMin: 0.08,
+  lightningMinInterval: 10.5,
+  lightningMaxInterval: 19.5,
+  lightningStrength: 0.74,
+  lightningDistMin: 0.16,
   lightningDistMax: 0.95,
-  firstStrikeMin: 3.2,
-  firstStrikeMax: 6.2,
+  firstStrikeMin: 5.0,
+  firstStrikeMax: 9.5,
 };
 
 const PROFILE_ORCHARD: WeatherProfile = {
-  rainBase: 0.57,
-  rainSquallAmp: 0.15,
-  windBase: 0.54,
-  windGustAmp: 0.18,
-  fallSpeed: 13.5,
+  rainBase: 0.32,
+  rainSquallAmp: 0.07,
+  windBase: 0.15,
+  windGustAmp: 0.06,
+  fallSpeed: 10.6,
   particleStyle: 0,
   ascendMode: 0,
-  sporeScale: 1.18,
-  petalScale: 0.65,
+  sporeScale: 1.05,
+  petalScale: 0.55,
   lightningEnabled: true,
-  lightningMinInterval: 11.0,
-  lightningMaxInterval: 20.0,
-  lightningStrength: 0.74,
-  lightningDistMin: 0.28,
+  lightningMinInterval: 14.0,
+  lightningMaxInterval: 26.0,
+  lightningStrength: 0.58,
+  lightningDistMin: 0.32,
   lightningDistMax: 0.95,
-  firstStrikeMin: 5.5,
-  firstStrikeMax: 9.5,
+  firstStrikeMin: 7.5,
+  firstStrikeMax: 13.0,
 };
 
 const PROFILE_WHEATFIELD: WeatherProfile = {
   rainBase: 0.0,
   rainSquallAmp: 0.0,
-  windBase: 0.65,
-  windGustAmp: 0.2,
-  fallSpeed: 3.4,
+  windBase: 0.22,
+  windGustAmp: 0.07,
+  fallSpeed: 2.2,
   particleStyle: 1,
   ascendMode: 0,
-  sporeScale: 1.25,
-  petalScale: 1.35,
+  sporeScale: 1.05,
+  petalScale: 1.12,
   lightningEnabled: false,
   lightningMinInterval: 99,
   lightningMaxInterval: 99,
@@ -106,35 +106,35 @@ const PROFILE_WHEATFIELD: WeatherProfile = {
 };
 
 const PROFILE_COLONNADE: WeatherProfile = {
-  rainBase: 0.1,
-  rainSquallAmp: 0.06,
-  windBase: 0.75,
-  windGustAmp: 0.2,
-  fallSpeed: 14.2,
+  rainBase: 0.08,
+  rainSquallAmp: 0.04,
+  windBase: 0.24,
+  windGustAmp: 0.08,
+  fallSpeed: 10.4,
   particleStyle: 2,
   ascendMode: 0,
-  sporeScale: 1.15,
-  petalScale: 0.9,
+  sporeScale: 0.95,
+  petalScale: 0.72,
   lightningEnabled: true,
-  lightningMinInterval: 12.0,
-  lightningMaxInterval: 22.0,
-  lightningStrength: 0.78,
-  lightningDistMin: 0.18,
+  lightningMinInterval: 15.0,
+  lightningMaxInterval: 26.0,
+  lightningStrength: 0.62,
+  lightningDistMin: 0.24,
   lightningDistMax: 0.95,
-  firstStrikeMin: 6.0,
-  firstStrikeMax: 11.0,
+  firstStrikeMin: 8.0,
+  firstStrikeMax: 14.0,
 };
 
 const PROFILE_CITADEL: WeatherProfile = {
   rainBase: 0.0,
   rainSquallAmp: 0.0,
-  windBase: 0.475,
-  windGustAmp: 0.125,
-  fallSpeed: 2.2,
+  windBase: 0.15,
+  windGustAmp: 0.05,
+  fallSpeed: 1.6,
   particleStyle: 3,
   ascendMode: 1,
-  sporeScale: 1.2,
-  petalScale: 1.1,
+  sporeScale: 1.05,
+  petalScale: 0.92,
   lightningEnabled: false,
   lightningMinInterval: 99,
   lightningMaxInterval: 99,
@@ -201,135 +201,122 @@ const WEATHER_VERTEX_SHADER = /* glsl */ `
         vEmberGlow = 1.0;
         localPos *= vec2(0.72, 0.52);
       } else if (uParticleStyle > 1.5 && uParticleStyle < 2.5) {
-        // Act 4 (High-Altitude Viaduct Squall): marble dust & wind motes + light mist-spit streaks in gusts.
+        // Act 4 (High-Altitude Viaduct): calm mist-spit ASCII drops & quiet marble dust motes.
         if (aOffset.z < 0.24) {
-          float mistGate = clamp(uRainIntensity * 1.45, 0.0, 0.24);
+          float mistGate = clamp(uRainIntensity * 1.4, 0.0, 0.24);
           if (uRainIntensity <= 0.02 || aOffset.z > mistGate) {
             gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
             return;
           }
-          float fallVel = uFallSpeed * aSpeed * (0.85 + 0.25 * uWindGust);
-          float windSlope = 0.28 + 0.34 * uWindGust;
-          pos.x -= uTime * fallVel * windSlope;
+          float fallVel = uFallSpeed * aSpeed;
+          const float steadySlope = 0.055;
+          pos.x -= uTime * fallVel * steadySlope;
           pos.y -= uTime * fallVel;
           worldY = 1.5 + aOffset.z * 8.5;
-          float speedNorm = clamp((fallVel - 8.0) / 14.0, 0.0, 1.0);
-          localPos.x *= mix(0.42, 0.30, speedNorm);
-          localPos.y *= mix(1.05, 1.80, speedNorm);
-          float tilt = atan(windSlope * 1.18, 1.0);
-          float ca = cos(tilt);
-          float sa = sin(tilt);
-          localPos = vec2(localPos.x * ca + localPos.y * sa, -localPos.x * sa + localPos.y * ca);
+          localPos *= vec2(0.58, 0.92);
           vStreakMode = 1.0;
-          vAlpha = clamp(0.32 + uRainIntensity * 1.2 + uLightningFlash * 0.28, 0.0, 0.78);
-        } else if (aOffset.z < 0.72) {
-          float gustVel = (3.4 + 5.0 * uWindGust) * aSpeed;
-          pos.x -= uTime * gustVel;
-          pos.y -= uTime * gustVel * 0.34 + sin(uTime * 1.85 + aOffset.z * 19.0) * 1.45;
+          vAlpha = clamp(0.14 + uRainIntensity * 0.46 + uLightningFlash * 0.16, 0.0, 0.42);
+        } else if (aOffset.z < 0.62) {
+          float driftVel = 0.72 * aSpeed;
+          pos.x -= uTime * driftVel;
+          pos.y -= uTime * driftVel * 0.22 + sin(uTime * 0.65 + aOffset.z * 19.0) * 0.55;
           worldY = 1.0 + fract(aOffset.z * 4.3) * 2.7;
-          float tumble = uTime * (1.2 + aSpeed) + aOffset.z * 6.28318;
-          float ct = cos(tumble);
-          float st = sin(tumble);
-          localPos *= vec2(0.68, 0.48);
-          localPos = vec2(localPos.x * ct - localPos.y * st, localPos.x * st + localPos.y * ct);
-          vAlpha = clamp(0.34 + 0.32 * uWindGust + 0.22 * uLightningFlash, 0.0, 0.85);
+          localPos *= vec2(0.58, 0.44);
+          vAlpha = clamp(0.20 + 0.12 * uWindGust + 0.14 * uLightningFlash, 0.0, 0.52);
         } else {
           gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
           return;
         }
       } else if (uParticleStyle > 0.5) {
-        // Act 3 (Golden Twilight Wind): warm sweeping dusk pollen motes & drifting petals.
-        if (aOffset.z > 0.62) {
+        // Act 3 (Golden Twilight): calm drifting dusk pollen motes & gentle petals.
+        if (aOffset.z > 0.48) {
           gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
           return;
         }
-        float gustVel = (2.3 + 4.4 * uWindGust) * aSpeed;
-        pos.x -= uTime * gustVel;
-        pos.y -= uTime * gustVel * 0.30 + sin(uTime * 1.45 + aOffset.z * 15.0) * 1.75;
+        float driftVel = 0.68 * aSpeed;
+        pos.x -= uTime * driftVel;
+        pos.y -= uTime * driftVel * 0.20 + sin(uTime * 0.62 + aOffset.z * 15.0) * 0.65;
         worldY = 1.0 + fract(aOffset.z * 3.1) * 2.6;
-        float sway = sin(uTime * 2.1 + aOffset.z * 12.0) * 0.45;
-        float cs = cos(sway);
-        float ss = sin(sway);
-        localPos *= vec2(0.76, 0.54);
-        localPos = vec2(localPos.x * cs - localPos.y * ss, localPos.x * ss + localPos.y * cs);
-        vAlpha = 0.42 + 0.36 * (0.5 + 0.5 * sin(uTime * 2.2 + aOffset.z * 16.0));
+        localPos *= vec2(0.66, 0.50);
+        vAlpha = 0.30 + 0.24 * (0.5 + 0.5 * sin(uTime * 1.2 + aOffset.z * 16.0));
       } else {
-        // Acts 0, 1, 2 (Rain / Drizzle / Thunderstorm): crisp wind-slanted driving rain streaks.
-        float densityGate = clamp(0.14 + uRainIntensity * 0.88, 0.0, 1.0);
+        // Acts 0, 1, 2 (Subtle ASCII Rain): consistent, calm, nearly-vertical typographic drops
+        // (zero erratic gust whipping or sideways swaying).
+        float densityGate = clamp(0.10 + uRainIntensity * 0.68, 0.0, 0.78);
         if (uRainIntensity <= 0.01 || aOffset.z > densityGate) {
           gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
           return;
         }
-        float fallVel = uFallSpeed * aSpeed * (0.76 + 0.34 * uRainIntensity);
-        float windSlope = 0.28 + 0.34 * uWindGust;
-        pos.x -= uTime * fallVel * windSlope;
+        // Steady consistent fall cadence & subtle fixed ~3.2 deg calligraphic slant.
+        float fallVel = uFallSpeed * aSpeed;
+        const float steadySlope = 0.055;
+        pos.x -= uTime * fallVel * steadySlope;
         pos.y -= uTime * fallVel;
         worldY = 1.4 + aOffset.z * 2.5;
 
-        // Stretch taller & thinner when falling fast and slant along live wind gust vector.
-        float speedNorm = clamp((fallVel - 8.0) / 14.0, 0.0, 1.0);
-        localPos.x *= mix(0.46, 0.33, speedNorm);
-        localPos.y *= mix(1.18, 2.08, speedNorm);
-        float tiltAngle = atan(windSlope * 1.18, 1.0);
+        // Crisp slender ASCII character silhouette matching the world's typographic scale.
+        localPos.x *= 0.64;
+        localPos.y *= 1.05;
+        const float tiltAngle = 0.055;
         float ca = cos(tiltAngle);
         float sa = sin(tiltAngle);
         localPos = vec2(localPos.x * ca + localPos.y * sa, -localPos.x * sa + localPos.y * ca);
 
         vStreakMode = 1.0;
         vAlpha = clamp(
-          mix(0.36, 0.68, uRainIntensity) * (0.76 + 0.24 * aSpeed) + uLightningFlash * 0.28,
+          mix(0.16, 0.34, uRainIntensity) * (0.78 + 0.22 * aSpeed) + uLightningFlash * 0.18,
           0.0,
-          0.95
+          0.54
         );
       }
     } else if (aType < 1.5) {
-      // Drifting fireflies / ash spores / pollen motes / rising embers.
+      // Drifting fireflies / ash spores / pollen motes / rising embers (calm drift).
       if (uAscendMode > 0.5) {
-        float cycle = fract(aOffset.z * 2.31 + uTime * 0.11 * aSpeed);
+        float cycle = fract(aOffset.z * 2.31 + uTime * 0.09 * aSpeed);
         worldY = 0.5 + cycle * 4.1;
-        pos.x -= uTime * (0.45 + uWindGust * 0.9) * aSpeed - sin(uTime * 1.05 + aOffset.z * 9.0) * 1.3;
-        pos.y += uTime * 0.65 * aSpeed + cos(uTime * 0.85 + aOffset.z * 11.0) * 1.0;
+        pos.x -= uTime * 0.24 * aSpeed - sin(uTime * 0.65 + aOffset.z * 9.0) * 0.65;
+        pos.y += uTime * 0.52 * aSpeed + cos(uTime * 0.55 + aOffset.z * 11.0) * 0.55;
         float env = sin(cycle * 3.14159265);
-        vAlpha = env * (0.45 + 0.55 * (0.5 + 0.5 * sin(uTime * 3.2 + aOffset.z * 14.0))) * uSporeScale;
+        vAlpha = env * (0.42 + 0.50 * (0.5 + 0.5 * sin(uTime * 2.2 + aOffset.z * 14.0))) * uSporeScale;
         vEmberGlow = 0.95;
-        localPos *= vec2(0.84, 0.62);
+        localPos *= vec2(0.76, 0.56);
       } else {
-        pos.x -= uTime * (0.35 + uWindGust * 1.25) * aSpeed;
-        pos.x += sin(uTime * 0.85 + aOffset.z * 6.28318) * 1.45;
-        pos.y += cos(uTime * 0.65 + aOffset.z * 6.28318) * 1.15;
+        pos.x -= uTime * 0.16 * aSpeed;
+        pos.x += sin(uTime * 0.50 + aOffset.z * 6.28318) * 0.72;
+        pos.y += cos(uTime * 0.42 + aOffset.z * 6.28318) * 0.60;
         worldY = 1.1 + aOffset.z * 2.1;
         vAlpha = clamp(
-          (0.32 + 0.62 * (0.5 + 0.5 * sin(uTime * 2.8 + aOffset.z * 12.0))) * uSporeScale,
+          (0.24 + 0.48 * (0.5 + 0.5 * sin(uTime * 1.9 + aOffset.z * 12.0))) * uSporeScale,
           0.0,
-          0.95
+          0.78
         );
-        localPos *= vec2(0.88, 0.68);
+        localPos *= vec2(0.78, 0.62);
       }
     } else {
-      // Wilted petals / sunlit dusk petals / rising ash flakes.
+      // Wilted petals / sunlit dusk petals / rising ash flakes (minimal sway).
       if (uAscendMode > 0.5) {
-        float cycle = fract(aOffset.z * 1.87 + uTime * 0.095 * aSpeed);
+        float cycle = fract(aOffset.z * 1.87 + uTime * 0.08 * aSpeed);
         worldY = 0.6 + cycle * 4.4;
-        pos.x -= uTime * (0.40 + uWindGust * 0.85) * aSpeed - sin(uTime * 1.1 + aOffset.z * 6.28318) * 1.5;
-        pos.y += uTime * 0.55 * aSpeed;
-        float tumble = uTime * 1.1 + aOffset.z * 6.28318;
+        pos.x -= uTime * 0.22 * aSpeed - sin(uTime * 0.70 + aOffset.z * 6.28318) * 0.70;
+        pos.y += uTime * 0.44 * aSpeed;
+        float tumble = uTime * 0.65 + aOffset.z * 6.28318;
         float ct = cos(tumble);
         float st = sin(tumble);
-        localPos *= vec2(0.82, 0.64);
+        localPos *= vec2(0.74, 0.58);
         localPos = vec2(localPos.x * ct - localPos.y * st, localPos.x * st + localPos.y * ct);
-        vAlpha = clamp(sin(cycle * 3.14159265) * 0.84 * uPetalScale, 0.0, 0.92);
+        vAlpha = clamp(sin(cycle * 3.14159265) * 0.72 * uPetalScale, 0.0, 0.82);
         vEmberGlow = 0.82;
       } else {
-        pos.x -= uTime * (0.65 + 2.35 * uWindGust) * aSpeed;
-        pos.y -= uTime * aSpeed * (0.55 + 0.35 * uWindGust);
-        pos.x += sin(uTime * 1.25 + aOffset.z * 6.28318) * 1.85;
+        pos.x -= uTime * 0.32 * aSpeed;
+        pos.y -= uTime * 0.34 * aSpeed;
+        pos.x += sin(uTime * 0.65 + aOffset.z * 6.28318) * 0.70;
         worldY = 1.2 + aOffset.z * 2.6;
-        float tumble = sin(uTime * 1.8 + aOffset.z * 10.0) * 0.55;
+        float tumble = sin(uTime * 0.90 + aOffset.z * 10.0) * 0.28;
         float ct = cos(tumble);
         float st = sin(tumble);
-        localPos *= vec2(0.92, 0.72);
+        localPos *= vec2(0.80, 0.64);
         localPos = vec2(localPos.x * ct - localPos.y * st, localPos.x * st + localPos.y * ct);
-        vAlpha = clamp(0.76 * uPetalScale, 0.0, 0.92);
+        vAlpha = clamp(0.54 * uPetalScale, 0.0, 0.74);
       }
     }
 
@@ -357,21 +344,6 @@ const WEATHER_FRAGMENT_SHADER = /* glsl */ `
   varying float vEmberGlow;
 
   void main() {
-    if (vStreakMode > 0.5) {
-      // Crisp analytical tapered raindrop streak: razor-thin bright core + subtle leading drop.
-      float dx = abs(vUv.x - 0.5) * 2.0;
-      float core = exp(-dx * dx * 18.0) * smoothstep(1.0, 0.24, dx);
-      float taper = smoothstep(0.0, 0.14, vUv.y) * pow(max(0.0001, 1.0 - vUv.y), 0.72);
-      float streakAlpha = core * taper;
-      if (streakAlpha < 0.03) discard;
-
-      // Rain catches silver-blue sky flash cleanly in midair during lightning strikes.
-      vec3 rainCol = mix(uWeatherTint * 1.06, vec3(0.84, 0.92, 1.0), 0.30 + 0.58 * uLightningFlash);
-      rainCol *= (0.96 + 0.56 * uLightningFlash);
-      gl_FragColor = vec4(rainCol, clamp(streakAlpha * vAlpha, 0.0, 0.92));
-      return;
-    }
-
     float idx = floor(vGlyphIndex + 0.5);
     float col = mod(idx, uAtlasGrid.x);
     float row = floor(idx / uAtlasGrid.x);
@@ -382,6 +354,18 @@ const WEATHER_FRAGMENT_SHADER = /* glsl */ `
     );
 
     float glyphAlpha = texture2D(uAtlas, atlasUv).a;
+
+    if (vStreakMode > 0.5) {
+      // Subtle ASCII-themed raindrops: crisp typographic glyph ('|', ':', ';', ''', ',')
+      // with delicate moonlight tint and restrained opacity.
+      if (glyphAlpha < 0.22) discard;
+      float crispGlyph = smoothstep(0.22, 0.78, glyphAlpha);
+      vec3 rainCol = mix(uWeatherTint * 0.96, vec3(0.82, 0.90, 0.98), 0.24 + 0.56 * uLightningFlash);
+      rainCol *= (0.88 + 0.52 * uLightningFlash);
+      gl_FragColor = vec4(rainCol, clamp(crispGlyph * vAlpha, 0.0, 0.46));
+      return;
+    }
+
     if (vEmberGlow > 0.5) {
       // Rising solar ash embers blend crisp ASCII glyph + warm incandescent center spark.
       vec2 d = vUv - vec2(0.5);
@@ -404,7 +388,7 @@ const WEATHER_FRAGMENT_SHADER = /* glsl */ `
   }
 `;
 
-// Ground-hugging raindrop impact ripple rings (y = 0.05 around player, zero CPU allocations).
+// Ground-hugging ASCII-dotted raindrop impact ripple rings (y = 0.05 around player, zero CPU allocations).
 const SPLASH_VERTEX_SHADER = /* glsl */ `
   attribute vec3 aSplashOffset;
   attribute float aSplashSpeed;
@@ -416,6 +400,7 @@ const SPLASH_VERTEX_SHADER = /* glsl */ `
   uniform float uLightningFlash;
 
   varying float vRingT;
+  varying float vRingAngle;
   varying float vAlpha;
 
   float sHash(vec2 p) {
@@ -424,10 +409,11 @@ const SPLASH_VERTEX_SHADER = /* glsl */ `
 
   void main() {
     vRingT = 0.0;
+    vRingAngle = 0.0;
     vAlpha = 0.0;
     // Only visible when rain/drizzle is active; smoothly scales ripple count with uRainIntensity.
-    float activeCut = smoothstep(0.08, 0.92, uRainIntensity);
-    if (uRainIntensity <= 0.08 || aSplashOffset.z > activeCut) {
+    float activeCut = smoothstep(0.10, 0.92, uRainIntensity) * 0.75;
+    if (uRainIntensity <= 0.10 || aSplashOffset.z > activeCut) {
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
       return;
     }
@@ -445,15 +431,16 @@ const SPLASH_VERTEX_SHADER = /* glsl */ `
     vec2 basePos = aSplashOffset.xy + jitter;
     vec2 rel = mod(basePos - uPlayerPos + uSplashBounds * 0.5, uSplashBounds) - uSplashBounds * 0.5;
 
-    // RingGeometry(0.07, 0.14) rotated into XZ plane: normalize radial band 0..1 for fragment shader.
+    // RingGeometry(0.07, 0.14) rotated into XZ plane: normalize radial band 0..1 & angle for ASCII stipple.
     float localR = length(position.xz);
     vRingT = clamp((localR - 0.07) / 0.07, 0.0, 1.0);
+    vRingAngle = atan(position.z, position.x);
 
-    float expandScale = 0.24 + pow(max(0.0001, life), 0.65) * 1.55;
-    float popIn = smoothstep(0.0, 0.12, life);
-    float fadeOut = pow(max(0.0001, 1.0 - life), 1.45);
-    float rainGain = smoothstep(0.08, 0.48, uRainIntensity);
-    vAlpha = popIn * fadeOut * rainGain * (1.0 + uLightningFlash * 0.85);
+    float expandScale = 0.22 + pow(max(0.0001, life), 0.70) * 1.25;
+    float popIn = smoothstep(0.0, 0.14, life);
+    float fadeOut = pow(max(0.0001, 1.0 - life), 1.55);
+    float rainGain = smoothstep(0.10, 0.50, uRainIntensity);
+    vAlpha = popIn * fadeOut * rainGain * (1.0 + uLightningFlash * 0.65);
 
     vec3 worldCenter = vec3(uPlayerPos.x + rel.x, 0.05, -(uPlayerPos.y + rel.y));
     vec3 worldPos = worldCenter + vec3(position.x * expandScale, 0.0, position.z * expandScale);
@@ -467,15 +454,18 @@ const SPLASH_FRAGMENT_SHADER = /* glsl */ `
   uniform float uLightningFlash;
 
   varying float vRingT;
+  varying float vRingAngle;
   varying float vAlpha;
 
   void main() {
     float band = sin(clamp(vRingT, 0.0, 1.0) * 3.14159265);
-    float alpha = clamp(band * vAlpha * 0.58, 0.0, 0.85);
+    // Crisp 8-dot ASCII-stippled puddle ring instead of a solid smooth vector circle.
+    float dotPattern = step(0.18, cos(vRingAngle * 8.0));
+    float alpha = clamp(band * dotPattern * vAlpha * 0.30, 0.0, 0.36);
     if (alpha < 0.01) discard;
 
-    vec3 col = mix(uWeatherTint * 1.08, vec3(0.84, 0.93, 1.0), 0.36 + 0.52 * uLightningFlash);
-    col *= (1.0 + 0.42 * uLightningFlash);
+    vec3 col = mix(uWeatherTint * 1.02, vec3(0.82, 0.90, 0.98), 0.30 + 0.48 * uLightningFlash);
+    col *= (0.94 + 0.36 * uLightningFlash);
     gl_FragColor = vec4(col, alpha);
   }
 `;
@@ -621,10 +611,14 @@ export class WeatherLayer implements IRenderLayer {
     const colors = new Float32Array(total * 3);
     const types = new Float32Array(total);
 
+    const pipeIdx = atlas.getIndex('|');
+    const colonIdx = atlas.getIndex(':');
+    const semiIdx = atlas.getIndex(';');
     const dotIdx = atlas.getIndex('.');
     const commaIdx = atlas.getIndex(',');
     const aposIdx = atlas.getIndex("'");
     const petalIdx = atlas.getIndex('*');
+    const rainGlyphs = [pipeIdx, colonIdx, aposIdx, semiIdx, pipeIdx, commaIdx];
 
     for (let i = 0; i < total; i++) {
       offsets[i * 3 + 0] = (Math.random() - 0.5) * boundsX;
@@ -633,15 +627,12 @@ export class WeatherLayer implements IRenderLayer {
 
       if (i < rainCount) {
         types[i] = 0.0;
-        // Normalized speed multiplier (actual fall/gust speed driven by biome profile uniforms).
-        speeds[i] = 0.78 + Math.random() * 0.5;
-        // Delicate varied glyphs used when primary slots render pollen/marble dust/ash embers.
-        const gPick = i % 4;
-        glyphIndices[i] =
-          gPick === 0 ? dotIdx : gPick === 1 ? aposIdx : gPick === 2 ? commaIdx : petalIdx;
-        colors[i * 3 + 0] = 0.78 + Math.random() * 0.2;
-        colors[i * 3 + 1] = 0.8 + Math.random() * 0.18;
-        colors[i * 3 + 2] = 0.84 + Math.random() * 0.16;
+        // Tight, consistent rainfall cadence (calm uniform rhythm rather than erratic gusts).
+        speeds[i] = 0.90 + Math.random() * 0.24;
+        glyphIndices[i] = rainGlyphs[i % rainGlyphs.length];
+        colors[i * 3 + 0] = 0.78 + Math.random() * 0.16;
+        colors[i * 3 + 1] = 0.82 + Math.random() * 0.14;
+        colors[i * 3 + 2] = 0.86 + Math.random() * 0.12;
       } else if (i < rainCount + sporeCount) {
         types[i] = 1.0;
         speeds[i] = 0.8 + Math.random() * 0.45;
