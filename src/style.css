@@ -2329,3 +2329,70 @@ body,
   font-size: 9px;
   text-align: right;
 }
+
+/* --- Ending Progress & Dev Preview card in Levels & Run drawer ------------- */
+
+.ending-seals-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.ending-seal-chip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 7px;
+  font-size: 10px;
+  font-weight: 700;
+  color: #9aa6b8;
+  background: rgba(12, 14, 20, 0.92);
+  border: 1px solid #2c3342;
+}
+
+.ending-seal-chip.is-claimed {
+  color: #c8f2c2;
+  background: rgba(18, 36, 24, 0.92);
+  border-color: #5ca26c;
+}
+
+.ending-deaths-line {
+  padding: 5px 8px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  font-variant-numeric: tabular-nums;
+  color: #cfd6e4;
+  background: rgba(10, 12, 18, 0.92);
+  border: 1px solid #2b3140;
+  text-align: center;
+}
+
+.ending-preview-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.ending-preview-btn {
+  padding: 6px 4px;
+  font: inherit;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  color: #e6e8f0;
+  background: rgba(20, 22, 30, 0.94);
+  border: 2px solid;
+  border-top-color: #545a6c;
+  border-left-color: #545a6c;
+  border-bottom-color: #0b0c10;
+  border-right-color: #0b0c10;
+  cursor: pointer;
+  text-align: center;
+}
+
+.ending-preview-btn:hover {
+  background: rgba(36, 40, 54, 0.96);
+  border-top-color: #8c98b4;
+  border-left-color: #8c98b4;
+}

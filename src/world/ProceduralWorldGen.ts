@@ -952,8 +952,8 @@ export function generateGuidedValley(
     z: bossArena.z + bossArena.radius * 0.72,
   };
 
-  // Dedicated 26-32u quiet, enemy-free pre-boss run-up leading straight into the south arena gate.
-  const runUpLen = clamp(t.bossRunUpLength, 26, 32);
+  // Dedicated 26-42u quiet, enemy-free pre-boss run-up leading straight into the south arena gate.
+  const runUpLen = clamp(t.bossRunUpLength, 26, 44);
   const approachEndY = bossArena.z - bossArena.radius;
   const approachStartY = approachEndY - runUpLen;
   const runUpWidth =

@@ -3216,9 +3216,11 @@ function buildBossRunUpAndArena(
       rubbleDensity: 0.48,
     });
 
-    // 4 paired dim waystones lining the Sunken Causeway.
-    for (let w = 0; w < 4; w++) {
-      const wz = runUp.startZ + spanLen * (0.14 + w * 0.22);
+    // 5 paired dim waystones lining the extended Sunken Causeway (leaving clear pockets for the 3 Moon-Lanterns).
+    const waystoneCount = spanLen >= 35 ? 5 : 4;
+    for (let w = 0; w < waystoneCount; w++) {
+      const frac = waystoneCount === 5 ? 0.08 + w * 0.21 : 0.14 + w * 0.22;
+      const wz = runUp.startZ + spanLen * frac;
       for (let side = -1; side <= 1; side += 2) {
         addWaystone(ctx, cx + side * 3.85, wz, side < 0 ? Math.PI * 0.5 : -Math.PI * 0.5, rand);
       }

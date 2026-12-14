@@ -611,6 +611,11 @@ export class EnemyManager implements HazardEnemyBridge {
       }
     }
 
+    // 3. Outdoor run-up puzzles (Moon-Lanterns / Blight Totems) & Wing B dungeon rune pillars.
+    if (this.engine.checkPuzzleFriendlyProjectileHit(px, pz, radius, hitDirX, hitDirZ)) {
+      return true;
+    }
+
     return false;
   }
 
@@ -2579,6 +2584,16 @@ export class EnemyManager implements HazardEnemyBridge {
         }
       }
     }
+
+    // 3. Check hits against outdoor run-up puzzles (Moon-Lanterns / Blight Totems) & Wing B rune pillars.
+    this.engine.checkPuzzleMeleeHit(
+      px,
+      py,
+      weapon.reach,
+      weapon.aimAngle,
+      weapon.arcHalfAngle,
+      weapon.swingId,
+    );
 
     for (let i = 0; i < this.enemies.length; i++) {
       const enemy = this.enemies[i];

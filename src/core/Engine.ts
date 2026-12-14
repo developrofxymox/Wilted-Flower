@@ -36,13 +36,14 @@ import type {
 } from '../ui/InventoryModal';
 import { StartScreen } from '../ui/StartScreen';
 import { DeathScreen } from '../ui/DeathScreen';
-import { VictoryScreen } from '../ui/VictoryScreen';
+import { VictoryScreen, type EndingId } from '../ui/VictoryScreen';
 import { TutorialOverlay } from '../ui/TutorialOverlay';
 import { InventorySystem } from './InventorySystem';
 import { WORLD_BOUNDS, PLAYER_RADIUS } from './world';
 import type { TerrainGrid } from './TerrainGrid';
 import { LevelManager } from './LevelManager';
 import { DUNGEON_CHAMBER } from '../rendering/RuinsAndRocks';
+import type { PuzzleCallbacks, SealKey } from '../world/PuzzleSystem';
 import {
   getLevelDefinition,
   getNextLevelDefinition,
@@ -93,6 +94,13 @@ const INTERACT_RANGE = 2.8;
 const BASE_SWORD_DAMAGE = 20;
 const EMBER_LANCE_MAX_CHARGES = 3.0;
 const EMBER_LANCE_COOLDOWN = 0.28;
+const FIVE_BOSS_LEVEL_IDS: readonly string[] = [
+  'act1_hollow',
+  'act2_orchard',
+  'act3_wheatfield',
+  'act4_colonnade',
+  'act5_citadel',
+];
 const EMBER_LANCE_CAST_DURATION = 0.12;
 const EMBER_LANCE_SPEED = 24.0;
 const EMBER_LANCE_DAMAGE = 22;
@@ -306,9 +314,12 @@ export class Engine {
   private potionCooldown = 0;
   private potionPulseTimer = 0;
 
-  // Persistent boss-rush run boons, run timer, pre-boss Ember Brazier checkpoint & per-boss death tracking.
+  // Persistent boss-rush run boons, dungeon seals, run timer, pre-boss Ember Brazier checkpoint & per-boss death tracking.
   private readonly claimedBoons = new Set<DungeonBoonKind>();
+  private readonly sealsClaimed: { l1: boolean; l2: boolean } = { l1: false, l2: false };
   private readonly bossDeaths: Record<string, number> = {};
+  private victoryPreviewActive = false;
+  private puzzleCallbacks: PuzzleCallbacks | null = null;
   private activeCheckpointLevelId: string | null = null;
   private activeCheckpointX = 0;
   private activeCheckpointZ = 0;
@@ -533,6 +544,9 @@ export class Engine {
       getEmberCharges: () => this.emberCharges,
       getEmberMaxCharges: () => EMBER_LANCE_MAX_CHARGES,
       getClaimedBoons: () => this.getClaimedBoonViews(),
+      getSealsClaimed: () => this.sealsClaimed,
+      getBossDeathCounts: () => this.bossDeaths,
+      previewEnding: (endingId) => this.previewEnding(endingId),
       getCustomAssets: () => AssetRegistry.getCustomPngAssets(),
       registerPng: (asset) => this.registerCustomPng(asset),
       deletePng: (id) => this.deleteCustomPng(id),
@@ -591,10 +605,12 @@ export class Engine {
 
     this.victoryScreen = new VictoryScreen(container, {
       onPlayAgain: () => {
+        this.victoryPreviewActive = false;
         this.resetRunBoons();
         this.loadLevel('act1_hollow');
       },
       onMainMenu: () => this.returnToTitle(),
+      onClosePreview: () => this.closeEndingPreview(),
     });
 
     // The sidebar [I] button toggles the gear & quest screen.
@@ -790,9 +806,11 @@ export class Engine {
     this.postProcess.invalidateSceneCache();
   }
 
-  /** Clear persistent run boons, per-boss death counters & timer when beginning a brand-new boss-rush run. */
+  /** Clear persistent run boons, dungeon seals, per-boss death counters & timer when beginning a brand-new run. */
   public resetRunBoons(): void {
     this.claimedBoons.clear();
+    this.sealsClaimed.l1 = false;
+    this.sealsClaimed.l2 = false;
     for (const key in this.bossDeaths) {
       delete this.bossDeaths[key];
     }
@@ -802,7 +820,163 @@ export class Engine {
     this.foundRoninShrine = false;
     this.runElapsedSeconds = 0;
     this.victoryDelayTimer = 0;
+    this.victoryPreviewActive = false;
     this.applyRunBoonsToStats(false);
+  }
+
+  /** Readonly dungeon seal progression (`l1` Frostbound Seed, `l2` Waking Root — Ending II). */
+  public getSealsClaimed(): { readonly l1: boolean; readonly l2: boolean } {
+    return this.sealsClaimed;
+  }
+
+  /** Cached zero-allocation callback bundle consumed by LevelManager's pre-allocated PuzzleSystem. */
+  public getPuzzleCallbacks(): PuzzleCallbacks {
+    if (!this.puzzleCallbacks) {
+      this.puzzleCallbacks = {
+        onRestoreFlask: () => {
+          if (this.stats.potions < this.stats.maxPotions) {
+            this.stats.potions += 1;
+            return true;
+          }
+          return false;
+        },
+        onToast: (text) => this.hud.showToast(text),
+        onLoreHint: (title, text, anchorX, anchorZ, inDungeon) => {
+          this.loreEchoActive = true;
+          this.loreEchoTimer = LORE_ECHO_DURATION;
+          this.loreEchoAnchorX = anchorX;
+          this.loreEchoAnchorZ = anchorZ;
+          this.loreEchoRequiresDungeon = inDungeon;
+          this.hud.showLoreEcho(title, text);
+        },
+        onSpawnShockwave: (x, y, r, g, b) => this.enemies.spawnShockwave(x, y, r, g, b),
+        onSpawnHitSparks: (x, y, h, dx, dy, count) =>
+          this.enemies.spawnHitSparks(x, y, h, dx, dy, count),
+        onSpawnParryOrb: (x, z, vx, vz) => {
+          this.hazardPool.spawnProjectile(x, z, vx, vz, true, 8, 0.36, 4.2, null, 0, 'orb', false);
+        },
+        onClearTrialOrbs: () => {
+          this.hazardPool.clear();
+        },
+        onSealClaimed: (seal: SealKey) => {
+          this.sealsClaimed[seal] = true;
+          this.triggerScreenFlash(0.14);
+          this.hud.flashInventoryButton();
+        },
+        onL2GloomPurged: () => {
+          if (!this.inDungeon) {
+            this.renderConfig.fogOpacity = Math.max(0.08, this.renderConfig.fogOpacity * 0.52);
+            this.renderConfig.localShadowLift = Math.min(0.42, this.renderConfig.localShadowLift + 0.08);
+            this.applyRenderConfig();
+          }
+          this.triggerScreenFlash(0.11);
+        },
+        onChime: (freqA, freqB) => this.playPuzzleChime(freqA, freqB),
+        onErrorBuzz: () => this.playPuzzleErrorBuzz(),
+        onCameraPulse: (dx, dy, amount) => {
+          this.triggerCameraPunch(dx, dy, amount);
+          this.triggerShake(amount * 0.7, 0.11);
+        },
+      };
+    }
+    return this.puzzleCallbacks;
+  }
+
+  /** Forward player melee swing hit checks to the active level's pre-allocated PuzzleSystem. */
+  public checkPuzzleMeleeHit(
+    px: number,
+    py: number,
+    reach: number,
+    aimAngle: number,
+    arcHalfAngle: number,
+    swingId: number,
+  ): boolean {
+    const puzzles = this.levelManager?.getPuzzleSystem();
+    if (!puzzles) return false;
+    return puzzles.checkMeleeHit(px, py, reach, aimAngle, arcHalfAngle, swingId);
+  }
+
+  /** Forward friendly projectiles (Ember Lance [Q] & deflected cyan orbs) to PuzzleSystem. */
+  public checkPuzzleFriendlyProjectileHit(
+    px: number,
+    pz: number,
+    radius: number,
+    hitDirX: number,
+    hitDirZ: number,
+  ): boolean {
+    const puzzles = this.levelManager?.getPuzzleSystem();
+    if (!puzzles) return false;
+    return puzzles.checkFriendlyProjectileHit(px, pz, radius, hitDirX, hitDirZ);
+  }
+
+  /** Soft resonant puzzle chime (Web Audio, best-effort). */
+  private playPuzzleChime(freqA: number, freqB?: number): void {
+    try {
+      if (!this.audioContext) {
+        const Ctor =
+          (window as { AudioContext?: typeof AudioContext }).AudioContext ??
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (!Ctor) return;
+        this.audioContext = new Ctor();
+      }
+      const ctx = this.audioContext;
+      if (ctx.state === 'suspended') void ctx.resume();
+      const now = ctx.currentTime;
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.exponentialRampToValueAtTime(0.16, now + 0.018);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.44);
+      gain.connect(ctx.destination);
+
+      const osc1 = ctx.createOscillator();
+      osc1.type = 'sine';
+      osc1.frequency.setValueAtTime(freqA, now);
+      osc1.connect(gain);
+      osc1.start(now);
+      osc1.stop(now + 0.34);
+
+      if (freqB !== undefined) {
+        const osc2 = ctx.createOscillator();
+        osc2.type = 'triangle';
+        osc2.frequency.setValueAtTime(freqB, now + 0.08);
+        osc2.connect(gain);
+        osc2.start(now + 0.08);
+        osc2.stop(now + 0.45);
+      }
+    } catch {
+      // Best-effort audio.
+    }
+  }
+
+  /** Brief low dissonant buzz when a puzzle step fails or resets. */
+  private playPuzzleErrorBuzz(): void {
+    try {
+      if (!this.audioContext) {
+        const Ctor =
+          (window as { AudioContext?: typeof AudioContext }).AudioContext ??
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (!Ctor) return;
+        this.audioContext = new Ctor();
+      }
+      const ctx = this.audioContext;
+      if (ctx.state === 'suspended') void ctx.resume();
+      const now = ctx.currentTime;
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.exponentialRampToValueAtTime(0.16, now + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.28);
+      gain.connect(ctx.destination);
+
+      const osc = ctx.createOscillator();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(170, now);
+      osc.frequency.exponentialRampToValueAtTime(105, now + 0.25);
+      osc.connect(gain);
+      osc.start(now);
+      osc.stop(now + 0.28);
+    } catch {
+      // Best-effort audio.
+    }
   }
 
   /** Persistent per-boss death count for a specific level (or total across all bosses when omitted). */
@@ -1166,6 +1340,7 @@ export class Engine {
     this.triggerHitstop(HITSTOP_PARRY);
     this.triggerShake(0.24, 0.16);
     this.parryFlashTimer = PARRY_FLASH_DURATION;
+    this.levelManager?.getPuzzleSystem()?.onPlayerParry(this.playerPos.x, this.playerPos.y);
     if (this.isTutorialLevel && this.tutorialOverlay.completeStep('parry')) {
       this.hud.showToast('Parry mastered!');
     }
@@ -1725,6 +1900,10 @@ export class Engine {
       this.updateLevelTransition(dt);
     } else if (this.deathScreenActive || this.victoryScreenActive) {
       // Fully frozen: pause movement, AI, regen and menus while the overlay shows.
+      // When inspecting an Ending Preview from the drawer, Esc cleanly closes the preview.
+      if (this.victoryPreviewActive && this.input.consumeCancel()) {
+        this.closeEndingPreview();
+      }
       this.drainGameplayInput();
       this.input.consumeHeal();
       this.input.consumeInventory();
@@ -2201,6 +2380,12 @@ export class Engine {
       this.stats.dodgeIFrameRatio,
       this.weapon.swingDir,
       emberCastProgress,
+    );
+
+    this.levelManager?.getPuzzleSystem()?.setPlayerState(
+      this.playerPos.x,
+      this.playerPos.y,
+      this.torchActive,
     );
 
     if (!this.inDungeon) {
@@ -2945,9 +3130,16 @@ export class Engine {
         this.hud.setInteractPrompt(this.loreEchoActive ? `[${interactKey}] Dismiss` : `[${interactKey}] Listen`);
         return;
       }
-      if (dPuzzle <= 2.7) {
+      if (dPuzzle <= 2.9) {
         this.activeDungeonInteract = 'puzzle';
-        this.hud.setInteractPrompt(this.loreEchoActive ? `[${interactKey}] Dismiss` : `[${interactKey}] Inspect`);
+        const puzzles = lm.getPuzzleSystem();
+        if (puzzles && puzzles.hasDungeonTrial()) {
+          this.hud.setInteractPrompt(
+            this.loreEchoActive ? `[${interactKey}] Dismiss` : puzzles.getDungeonPedestalPrompt(interactKey),
+          );
+        } else {
+          this.hud.setInteractPrompt(this.loreEchoActive ? `[${interactKey}] Dismiss` : `[${interactKey}] Inspect`);
+        }
         return;
       }
 
@@ -3121,18 +3313,23 @@ export class Engine {
     if (this.activeDungeonInteract === 'puzzle') {
       if (this.loreEchoActive) {
         this.dismissLoreEcho();
-      } else {
-        const layout = lm?.getDungeonLayout();
-        this.loreEchoActive = true;
-        this.loreEchoTimer = LORE_ECHO_DURATION;
-        this.loreEchoAnchorX = layout ? layout.puzzlePedestalPos.x : DUNGEON_CHAMBER.puzzleX;
-        this.loreEchoAnchorZ = layout ? layout.puzzlePedestalPos.z : DUNGEON_CHAMBER.puzzleZ;
-        this.loreEchoRequiresDungeon = true;
-        this.hud.showLoreEcho(
-          'DORMANT SEAL PEDESTAL',
-          'Three dormant runes wait for an offering not yet found.',
-        );
+        return;
       }
+      const puzzles = lm?.getPuzzleSystem();
+      if (puzzles && puzzles.hasDungeonTrial()) {
+        puzzles.interactDungeonPedestal();
+        return;
+      }
+      const layout = lm?.getDungeonLayout();
+      this.loreEchoActive = true;
+      this.loreEchoTimer = LORE_ECHO_DURATION;
+      this.loreEchoAnchorX = layout ? layout.puzzlePedestalPos.x : DUNGEON_CHAMBER.puzzleX;
+      this.loreEchoAnchorZ = layout ? layout.puzzlePedestalPos.z : DUNGEON_CHAMBER.puzzleZ;
+      this.loreEchoRequiresDungeon = true;
+      this.hud.showLoreEcho(
+        'DORMANT SEAL PEDESTAL',
+        'Three dormant runes wait for an offering not yet found.',
+      );
       return;
     }
     if (this.activeDungeonInteract === 'roadside_shrine' && activeDef?.roadsideShrine) {
@@ -3610,16 +3807,32 @@ export class Engine {
     this.deathScreen.show(this.deathContext ?? undefined);
   }
 
-  /** Show the End-of-Run / Sun Restored Victory overlay summarizing run time & claimed boons. */
-  private showVictoryScreen(): void {
-    this.victoryScreenActive = true;
-    this.victoryDelayTimer = 0;
-    this.hitstopTimer = 0;
-    this.hazardPool.clear();
-    this.enemies.clearBossSummons();
-    this.hud.hideBossDialogue();
-    this.hud.setVisible(false);
-    this.drainGameplayInput();
+  /** Resolve which of the 3 endings triggers upon Level 5 (The Pale Sovereign) defeat. */
+  private resolveEnding(): EndingId {
+    // Ending III — Bearer of the Wilt: >= 2 deaths to EVERY boss across Levels 1–5.
+    let allBossThresholdMet = true;
+    for (let i = 0; i < FIVE_BOSS_LEVEL_IDS.length; i++) {
+      const id = FIVE_BOSS_LEVEL_IDS[i];
+      if ((this.bossDeaths[id] ?? 0) < 2) {
+        allBossThresholdMet = false;
+        break;
+      }
+    }
+    if (allBossThresholdMet) {
+      return 'bearer_of_the_wilt';
+    }
+
+    // Ending II — The First Seed: both L1 & L2 Wing B dungeon seals claimed.
+    if (this.sealsClaimed.l1 && this.sealsClaimed.l2) {
+      return 'first_seed';
+    }
+
+    // Ending I — Noon Restored (standard ending).
+    return 'noon_restored';
+  }
+
+  /** Collect active run boon names + total available boons for the end-of-run screen. */
+  private collectVictoryBoonStats(): { boonNames: string[]; totalBoons: number } {
     const boonNames: string[] = [];
     let totalBoons = 0;
     for (let i = 0; i < LEVEL_DEFINITIONS.length; i++) {
@@ -3630,11 +3843,62 @@ export class Engine {
         boonNames.push(dungeon.boonName);
       }
     }
+    return { boonNames, totalBoons };
+  }
+
+  /** Show the End-of-Run overlay resolving Ending I, II, or III based on run state. */
+  private showVictoryScreen(): void {
+    this.victoryPreviewActive = false;
+    this.victoryScreenActive = true;
+    this.victoryDelayTimer = 0;
+    this.hitstopTimer = 0;
+    this.hazardPool.clear();
+    this.enemies.clearBossSummons();
+    this.hud.hideBossDialogue();
+    this.hud.setVisible(false);
+    this.drainGameplayInput();
+    const { boonNames, totalBoons } = this.collectVictoryBoonStats();
     this.victoryScreen.show({
+      endingId: this.resolveEnding(),
       elapsedSeconds: this.runElapsedSeconds,
       boonNames,
       totalBoons,
+      sealsClaimed: this.sealsClaimed,
+      bossDeaths: this.bossDeaths,
+      isPreview: false,
     });
+  }
+
+  /** Dev/testing preview for any of the 3 Ending overlays without resetting the live run. */
+  public previewEnding(endingId: EndingId): void {
+    this.closeInventory();
+    this.victoryPreviewActive = true;
+    this.victoryScreenActive = true;
+    this.hud.hideBossDialogue();
+    this.hud.setVisible(false);
+    this.drainGameplayInput();
+    const { boonNames, totalBoons } = this.collectVictoryBoonStats();
+    this.victoryScreen.show({
+      endingId,
+      elapsedSeconds: this.runElapsedSeconds,
+      boonNames,
+      totalBoons,
+      sealsClaimed: this.sealsClaimed,
+      bossDeaths: this.bossDeaths,
+      isPreview: true,
+    });
+  }
+
+  /** Dismiss an Ending Preview overlay and resume the active run cleanly. */
+  private closeEndingPreview(): void {
+    if (!this.victoryPreviewActive) return;
+    this.victoryPreviewActive = false;
+    this.victoryScreenActive = false;
+    this.victoryScreen.hide();
+    if (!this.startScreenActive && !this.deathScreenActive) {
+      this.hud.setVisible(true);
+    }
+    this.drainGameplayInput();
   }
 
   /** Retry the current level with full HP, stamina, flasks and fresh enemies. */
@@ -3662,6 +3926,7 @@ export class Engine {
     this.startScreenActive = true;
     this.deathScreenActive = false;
     this.victoryScreenActive = false;
+    this.victoryPreviewActive = false;
     this.dungeonFadePhase = 'none';
     this.checkpointRespawnPhase = 'none';
     this.checkpointRespawnTimer = 0;

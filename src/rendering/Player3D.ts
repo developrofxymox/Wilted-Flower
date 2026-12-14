@@ -178,7 +178,9 @@ export class Player3D {
       TORCH_LIGHT_DECAY,
     );
     this.torchLight.castShadow = false;
-    this.torchLight.visible = false;
+    // Keep permanently visible so Three.js NUM_POINT_LIGHTS stays constant and never recompiles
+    // WebGL shaders on toggle; intensity drives lit (26 + flicker) vs stowed (0).
+    this.torchLight.visible = true;
     this.torchLight.position.set(0, 1.38, 0);
 
     // Dedicated HUD portrait rig sharing the exact same cached GPU geometries.
@@ -268,11 +270,11 @@ export class Player3D {
     this.setCombatArc(reach, arcHalfAngle);
   }
 
-  /** Toggle the pre-allocated off-hand handheld torch mesh and warm PointLight (zero allocations). */
+  /** Toggle the pre-allocated off-hand handheld torch mesh and warm PointLight intensity (zero allocations, no shader recompile). */
   public setTorchActive(active: boolean): void {
     this.torchActive = active;
     this.torchGroup.visible = active;
-    this.torchLight.visible = active;
+    // Never toggle torchLight.visible (keeps NUM_POINT_LIGHTS constant in WebGL shaders).
     if (!active) {
       this.torchLight.intensity = 0;
       this.torchFlickerNorm = 0;
@@ -563,13 +565,13 @@ export class Player3D {
     this.rig.updateAnimation(ap);
 
     // Zero-allocation handheld torch flame flicker + world-space PointLight sync.
+    // torchLight.visible remains permanently true to prevent WebGL shader recompilation hitches.
     if (this.torchActive) {
       const flicker =
         Math.sin(this.torchClock * 9.5) + 0.5 * Math.sin(this.torchClock * 21.3);
       const norm = 1.0 + 0.085 * flicker;
       this.torchFlickerNorm = norm;
       this.torchLight.intensity = TORCH_LIGHT_BASE_INTENSITY * norm;
-      this.torchLight.visible = true;
       const sinF = Math.sin(this.facingAngle);
       const cosF = Math.cos(this.facingAngle);
       this.torchLight.position.set(
@@ -582,8 +584,7 @@ export class Player3D {
         1.0 + 0.11 * flicker,
         1.0 + 0.04 * flicker,
       );
-    } else if (this.torchLight.visible || this.torchLight.intensity > 0) {
-      this.torchLight.visible = false;
+    } else if (this.torchLight.intensity > 0) {
       this.torchLight.intensity = 0;
       this.torchFlickerNorm = 0;
     }

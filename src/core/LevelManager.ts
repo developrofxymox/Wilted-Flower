@@ -16,6 +16,7 @@ import { WorldModelsLayer } from '../rendering/WorldModelsLayer';
 import type { WorldModelPlacement } from '../rendering/WorldModelsLayer';
 import { SunSealPortal } from '../rendering/SunSealPortal';
 import { EmberBrazier } from '../rendering/EmberBrazier';
+import { PuzzleSystem } from '../world/PuzzleSystem';
 import { AssetRegistry } from '../data/AssetRegistry';
 import type { LevelData, PlacedEntity } from '../data/levelTypes';
 import { getLevelTheme, clonePalette, hexToColor, type LevelTheme } from './LevelTheme';
@@ -68,6 +69,7 @@ export class LevelManager {
   private worldModels: WorldModelsLayer | null = null;
   private portal: SunSealPortal | null = null;
   private brazier: EmberBrazier | null = null;
+  private puzzles: PuzzleSystem | null = null;
 
   constructor(engine: Engine) {
     this.engine = engine;
@@ -406,8 +408,14 @@ export class LevelManager {
     if (this.brazier) {
       this.brazier.object3D.visible = showOutdoor;
     }
+    this.puzzles?.setDungeonMode(inDungeon);
     this.worldModels?.setDungeonAccentsVisible(inDungeon, boonClaimed, playerX, playerY);
     this.engine.invalidatePostProcessCache();
+  }
+
+  /** Pre-allocated mechanical puzzle system for L1/L2 outdoor run-ups & Wing B rune trials. */
+  public getPuzzleSystem(): PuzzleSystem | null {
+    return this.puzzles;
   }
 
   /** Dim the Boon Altar flame immediately after the player claims this chamber's boon. */
@@ -596,6 +604,7 @@ export class LevelManager {
     this.rebuildWorldModels();
     this.rebuildWater();
     this.rebuildBrazier();
+    this.rebuildPuzzles();
     this.rebuildGroundAndGrass();
     this.rebuildForest();
     this.rebuildBuilding();
@@ -1142,6 +1151,23 @@ export class LevelManager {
     }
   }
 
+  private rebuildPuzzles(): void {
+    if (!this.puzzles) {
+      this.puzzles = new PuzzleSystem(this.engine.getPuzzleCallbacks());
+      this.engine.addLayer(this.puzzles);
+    }
+    const seals = this.engine.getSealsClaimed();
+    this.puzzles.configureLevel(
+      this.theme.id,
+      this.valleyWorld?.bossRunUp ?? null,
+      this.dungeonLayout,
+      this.terrain,
+      seals.l1,
+      seals.l2,
+    );
+    this.worldModels?.setExtraOutdoorLightSources(this.puzzles.getOutdoorLightSources());
+  }
+
   private rebuildColliders(): void {
     this.engine.collision.clear();
     if (this.forest) this.engine.collision.addMany(this.forest.getColliders());
@@ -1152,6 +1178,12 @@ export class LevelManager {
     }
     if (this.brazier) {
       this.engine.collision.add({ x: this.brazier.worldX, y: this.brazier.worldZ, radius: 0.68 });
+    }
+    if (this.puzzles) {
+      const pCols = this.puzzles.getColliders();
+      for (let i = 0; i < pCols.length; i++) {
+        this.engine.collision.add(pCols[i]);
+      }
     }
     for (const e of this.data.entities) {
       if (e.kind !== 'boulder') continue;

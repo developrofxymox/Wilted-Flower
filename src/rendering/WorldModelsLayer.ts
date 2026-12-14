@@ -90,6 +90,7 @@ export class WorldModelsLayer implements IRenderLayer {
   private readonly outdoorFlameMeshes: THREE.Mesh[] = [];
   private dungeonTorchSockets: readonly DungeonTorchSocket[] = [];
   private outdoorTorchSources: LightSource[] = [];
+  private extraOutdoorSources: readonly LightSource[] = [];
   private dungeonTorchesActive = false;
   private activeDungeonTorchCount = 0;
   private boonClaimedVisual = false;
@@ -370,6 +371,11 @@ export class WorldModelsLayer implements IRenderLayer {
     this.applyStructureTint();
   }
 
+  /** Register external pre-allocated outdoor light sources (e.g. Level 1 Moon-Lanterns) into the existing 6-slot light pool. */
+  public setExtraOutdoorLightSources(sources: readonly LightSource[]): void {
+    this.extraOutdoorSources = sources;
+  }
+
   /** Palette Dungeon Torch channel: tint pooled dungeon & archway torch lights + flame cores live. */
   public setDungeonTorchColor(hex: string): void {
     this.dungeonTorchHex = hex;
@@ -468,6 +474,42 @@ export class WorldModelsLayer implements IRenderLayer {
           }
           topSources[pos] = source;
           topFactors[pos] = factor;
+          topDistSq[pos] = dSq;
+        }
+      }
+    }
+
+    // Include ignited outdoor puzzle lights (e.g. Level 1 Moon-Lanterns) in the same 6-slot pool (zero extra lights).
+    if (!this.dungeonTorchesActive && this.extraOutdoorSources.length > 0) {
+      for (let sIdx = 0; sIdx < this.extraOutdoorSources.length; sIdx++) {
+        const source = this.extraOutdoorSources[sIdx];
+        if (source.intensity <= 0.01) continue;
+        const dx = source.x - px;
+        const dy = source.y - py;
+        const dSq = dx * dx + dy * dy;
+
+        if (topCount < POOL_SIZE) {
+          let pos = topCount;
+          while (pos > 0 && dSq < topDistSq[pos - 1]) {
+            topSources[pos] = topSources[pos - 1];
+            topFactors[pos] = topFactors[pos - 1];
+            topDistSq[pos] = topDistSq[pos - 1];
+            pos--;
+          }
+          topSources[pos] = source;
+          topFactors[pos] = 1.0;
+          topDistSq[pos] = dSq;
+          topCount++;
+        } else if (dSq < topDistSq[POOL_SIZE - 1]) {
+          let pos = POOL_SIZE - 1;
+          while (pos > 0 && dSq < topDistSq[pos - 1]) {
+            topSources[pos] = topSources[pos - 1];
+            topFactors[pos] = topFactors[pos - 1];
+            topDistSq[pos] = topDistSq[pos - 1];
+            pos--;
+          }
+          topSources[pos] = source;
+          topFactors[pos] = 1.0;
           topDistSq[pos] = dSq;
         }
       }

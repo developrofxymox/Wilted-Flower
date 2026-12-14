@@ -23,6 +23,7 @@ import {
   PLAYER_WEAPONS,
   type PlayerWeaponId,
 } from '../rendering/Weapon';
+import type { EndingId } from './VictoryScreen';
 
 export type DrawerTab = 'colors' | 'renderer' | 'levels' | 'controls';
 export type LegacyTab = 'gear' | 'quests' | 'settings' | 'assets';
@@ -78,6 +79,9 @@ export interface ModalServices {
   getEmberCharges(): number;
   getEmberMaxCharges(): number;
   getClaimedBoons(): ReadonlyArray<ClaimedBoonView>;
+  getSealsClaimed(): { readonly l1: boolean; readonly l2: boolean };
+  getBossDeathCounts(): Readonly<Record<string, number>>;
+  previewEnding(endingId: EndingId): void;
   getCustomAssets(): CustomPngAsset[];
   registerPng(asset: CustomPngAsset): void;
   deletePng(id: string): void;
@@ -1106,6 +1110,73 @@ export class InventoryModal {
     }
 
     wrap.appendChild(loadoutCard);
+
+    // 0B. Ending Progress & Dev Preview Readout (Seals, Per-Boss Deaths, Ending I/II/III Preview)
+    const endingCard = document.createElement('div');
+    endingCard.className = 'drawer-card';
+    const endingTitle = document.createElement('div');
+    endingTitle.className = 'drawer-card__title';
+    endingTitle.textContent = 'Ending Progress';
+    endingCard.appendChild(endingTitle);
+
+    const seals = this.services.getSealsClaimed();
+    const deaths = this.services.getBossDeathCounts();
+
+    const sealsLabel = document.createElement('div');
+    sealsLabel.className = 'loadout-sublabel';
+    sealsLabel.textContent = `DUNGEON SEALS (${(seals.l1 ? 1 : 0) + (seals.l2 ? 1 : 0)}/2 · ENDING II)`;
+    endingCard.appendChild(sealsLabel);
+
+    const sealsRow = document.createElement('div');
+    sealsRow.className = 'ending-seals-row';
+    sealsRow.innerHTML =
+      `<div class="ending-seal-chip${seals.l1 ? ' is-claimed' : ''}">` +
+      `<span>${seals.l1 ? '[x]' : '[ ]'}</span><span>L1: Frostbound Seed</span>` +
+      `</div>` +
+      `<div class="ending-seal-chip${seals.l2 ? ' is-claimed' : ''}">` +
+      `<span>${seals.l2 ? '[x]' : '[ ]'}</span><span>L2: Waking Root</span>` +
+      `</div>`;
+    endingCard.appendChild(sealsRow);
+
+    const deathsLabel = document.createElement('div');
+    deathsLabel.className = 'loadout-sublabel';
+    deathsLabel.textContent = 'BOSS DEATHS (2+ EACH · ENDING III)';
+    endingCard.appendChild(deathsLabel);
+
+    const deathsLine = document.createElement('div');
+    deathsLine.className = 'ending-deaths-line';
+    const d1 = deaths.act1_hollow ?? 0;
+    const d2 = deaths.act2_orchard ?? 0;
+    const d3 = deaths.act3_wheatfield ?? 0;
+    const d4 = deaths.act4_colonnade ?? 0;
+    const d5 = deaths.act5_citadel ?? 0;
+    deathsLine.textContent = `L1: ${d1} | L2: ${d2} | L3: ${d3} | L4: ${d4} | L5: ${d5}`;
+    endingCard.appendChild(deathsLine);
+
+    const previewLabel = document.createElement('div');
+    previewLabel.className = 'loadout-sublabel';
+    previewLabel.textContent = 'PREVIEW ENDINGS (DEV)';
+    endingCard.appendChild(previewLabel);
+
+    const previewRow = document.createElement('div');
+    previewRow.className = 'ending-preview-row';
+    const previews: ReadonlyArray<{ id: EndingId; label: string }> = [
+      { id: 'noon_restored', label: 'Ending I' },
+      { id: 'first_seed', label: 'Ending II' },
+      { id: 'bearer_of_the_wilt', label: 'Ending III' },
+    ];
+    for (const p of previews) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ending-preview-btn';
+      btn.textContent = p.label;
+      btn.addEventListener('click', () => {
+        this.services.previewEnding(p.id);
+      });
+      previewRow.appendChild(btn);
+    }
+    endingCard.appendChild(previewRow);
+    wrap.appendChild(endingCard);
 
     // 1. Quick 1-5 Level Jump
     const levelCard = document.createElement('div');
