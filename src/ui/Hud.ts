@@ -1,4 +1,5 @@
 import { formatKeyCode, type KeybindMap } from '../core/Keybinds';
+import { PLAYER_WEAPONS, type PlayerWeaponId } from '../rendering/Weapon';
 
 export interface HudState {
   health: number;
@@ -18,11 +19,16 @@ export interface HudState {
   /** 0..1 */
   dashCooldownFraction: number;
   dashCooldownSeconds: number;
-  radiantUnlocked: boolean;
-  radiantReady: boolean;
+  /** Ember Lance ranged ability (0..emberMaxCharges float, refilled by melee & parries). */
+  emberCharges: number;
+  emberMaxCharges: number;
+  emberReady: boolean;
   /** 0..1 */
-  radiantCooldownFraction: number;
-  radiantCooldownSeconds: number;
+  emberCooldownFraction: number;
+  emberCooldownSeconds: number;
+  /** Equipped main-hand player weapon & off-hand torch state. */
+  weaponId: PlayerWeaponId;
+  torchActive: boolean;
   parryReady: boolean;
   /** 0..1 */
   parryCooldownFraction: number;
@@ -125,10 +131,19 @@ export class Hud {
   private readonly dashPip0: HTMLSpanElement;
   private readonly dashPip1: HTMLSpanElement;
 
-  private readonly burstBadge: HTMLDivElement;
-  private readonly burstKeyEl: HTMLSpanElement;
-  private readonly burstSweep: HTMLDivElement;
-  private readonly burstState: HTMLSpanElement;
+  private readonly emberBadge: HTMLDivElement;
+  private readonly emberKeyEl: HTMLSpanElement;
+  private readonly emberSweep: HTMLDivElement;
+  private readonly emberState: HTMLSpanElement;
+  private readonly emberPip0: HTMLSpanElement;
+  private readonly emberPip1: HTMLSpanElement;
+  private readonly emberPip2: HTMLSpanElement;
+
+  private readonly loadoutWeaponDot: HTMLSpanElement;
+  private readonly loadoutWeaponName: HTMLSpanElement;
+  private readonly loadoutTorchEl: HTMLDivElement;
+  private readonly loadoutTorchKeyEl: HTMLSpanElement;
+  private readonly loadoutTorchStateEl: HTMLSpanElement;
 
   private readonly parryBadge: HTMLDivElement;
   private readonly parryKeyEl: HTMLSpanElement;
@@ -167,13 +182,16 @@ export class Hud {
   private lastHealthLow = false;
   private lastStaminaLow = false;
   private lastDashUnlocked: boolean | null = null;
-  private lastBurstUnlocked: boolean | null = null;
   private lastDashCharges = -1;
   private lastDashSweep = -1;
   private lastDashState = '';
   private lastDashReady: boolean | null = null;
-  private lastBurstSweep = -1;
-  private lastBurstState = '';
+  private lastEmberPipKey = -1;
+  private lastEmberSweep = -1;
+  private lastEmberState = '';
+  private lastEmberReady: boolean | null = null;
+  private lastWeaponId: PlayerWeaponId | '' = '';
+  private lastTorchActive: boolean | null = null;
   private lastParrySweep = -1;
   private lastParryState = '';
   private lastFlaskText = '';
@@ -278,13 +296,20 @@ export class Hud {
                 <div class="hud-ability__state hud-ability__state--dash">2/2</div>
               </div>
             </div>
-            <div class="hud-ability hud-ability--burst">
+            <div class="hud-ability hud-ability--ember">
               <div class="hud-ability__sweep"></div>
               <div class="hud-ability__row">
                 <span class="hud-ability__key">[Q]</span>
-                <span class="hud-ability__name">Radiant Burst</span>
+                <span class="hud-ability__name">Ember Lance</span>
               </div>
-              <div class="hud-ability__state hud-ability__state--burst">RDY</div>
+              <div class="hud-ability__footer">
+                <div class="hud-ember-pips" aria-hidden="true">
+                  <span class="hud-ember-pip hud-ember-pip--0 is-filled"></span>
+                  <span class="hud-ember-pip hud-ember-pip--1 is-filled"></span>
+                  <span class="hud-ember-pip hud-ember-pip--2 is-filled"></span>
+                </div>
+                <div class="hud-ability__state hud-ability__state--ember is-ready">3/3</div>
+              </div>
             </div>
             <div class="hud-ability hud-ability--parry">
               <div class="hud-ability__sweep"></div>
@@ -301,10 +326,21 @@ export class Hud {
               </div>
               <div class="hud-ability__state hud-ability__state--flask">3/3</div>
             </div>
+            <div class="hud-loadout">
+              <div class="hud-loadout__weapon">
+                <span class="hud-loadout__dot"></span>
+                <span class="hud-loadout__name">MOONLIT BLADE</span>
+              </div>
+              <div class="hud-loadout__torch">
+                <span class="hud-loadout__torch-key">[T]</span>
+                <span class="hud-loadout__torch-icon" aria-hidden="true">&#9670;</span>
+                <span class="hud-loadout__torch-state">OFF</span>
+              </div>
+            </div>
             <button class="hud-ability hud-inventory-button" type="button">
               <div class="hud-ability__row">
                 <span class="hud-ability__key">[I]</span>
-                <span class="hud-ability__name">Gear / Quests</span>
+                <span class="hud-ability__name">Loadout / Menu</span>
               </div>
               <div class="hud-ability__state hud-ability__state--inventory">OPEN</div>
             </button>
@@ -355,10 +391,19 @@ export class Hud {
     this.dashPip0 = this.dashBadge.querySelector('.hud-dash-pip--0') as HTMLSpanElement;
     this.dashPip1 = this.dashBadge.querySelector('.hud-dash-pip--1') as HTMLSpanElement;
 
-    this.burstBadge = this.element.querySelector('.hud-ability--burst') as HTMLDivElement;
-    this.burstKeyEl = this.burstBadge.querySelector('.hud-ability__key') as HTMLSpanElement;
-    this.burstSweep = this.burstBadge.querySelector('.hud-ability__sweep') as HTMLDivElement;
-    this.burstState = this.burstBadge.querySelector('.hud-ability__state--burst') as HTMLSpanElement;
+    this.emberBadge = this.element.querySelector('.hud-ability--ember') as HTMLDivElement;
+    this.emberKeyEl = this.emberBadge.querySelector('.hud-ability__key') as HTMLSpanElement;
+    this.emberSweep = this.emberBadge.querySelector('.hud-ability__sweep') as HTMLDivElement;
+    this.emberState = this.emberBadge.querySelector('.hud-ability__state--ember') as HTMLSpanElement;
+    this.emberPip0 = this.emberBadge.querySelector('.hud-ember-pip--0') as HTMLSpanElement;
+    this.emberPip1 = this.emberBadge.querySelector('.hud-ember-pip--1') as HTMLSpanElement;
+    this.emberPip2 = this.emberBadge.querySelector('.hud-ember-pip--2') as HTMLSpanElement;
+
+    this.loadoutWeaponDot = this.element.querySelector('.hud-loadout__dot') as HTMLSpanElement;
+    this.loadoutWeaponName = this.element.querySelector('.hud-loadout__name') as HTMLSpanElement;
+    this.loadoutTorchEl = this.element.querySelector('.hud-loadout__torch') as HTMLDivElement;
+    this.loadoutTorchKeyEl = this.loadoutTorchEl.querySelector('.hud-loadout__torch-key') as HTMLSpanElement;
+    this.loadoutTorchStateEl = this.loadoutTorchEl.querySelector('.hud-loadout__torch-state') as HTMLSpanElement;
 
     this.parryBadge = this.element.querySelector('.hud-ability--parry') as HTMLDivElement;
     this.parryKeyEl = this.parryBadge.querySelector('.hud-ability__key') as HTMLSpanElement;
@@ -383,7 +428,8 @@ export class Hud {
   /** Sync sidebar ability keycap badges with the active user keybinds. */
   public setKeybinds(binds: Readonly<KeybindMap>): void {
     this.dashKeyEl.textContent = `[${formatKeyCode(binds.dash, true)}]`;
-    this.burstKeyEl.textContent = `[${formatKeyCode(binds.radiant, true)}]`;
+    this.emberKeyEl.textContent = `[${formatKeyCode(binds.radiant, true)}]`;
+    this.loadoutTorchKeyEl.textContent = `[${formatKeyCode(binds.torch, true)}]`;
     this.parryKeyEl.textContent = `[${formatKeyCode(binds.parry, true)}]`;
     this.flaskKeyEl.textContent = `[${formatKeyCode(binds.heal, true)}]`;
     this.inventoryKeyEl.textContent = `[${formatKeyCode(binds.inventory, true)}]`;
@@ -497,31 +543,53 @@ export class Hud {
       this.dashState.classList.toggle('is-ready', state.dashReady);
     }
 
-    // Radiant Burst plate: dimmed until virtue unlocks it.
-    if (state.radiantUnlocked !== this.lastBurstUnlocked) {
-      this.lastBurstUnlocked = state.radiantUnlocked;
-      this.burstBadge.classList.toggle('is-unlocked', state.radiantUnlocked);
+    // Ember Lance plate: 3 cyan-gold diamond pips + shot cooldown sweep (strictly dirty-checked).
+    const emberMax = Math.max(1, state.emberMaxCharges | 0);
+    const emberClamped = Math.max(0, Math.min(emberMax, state.emberCharges));
+    const emberFull = Math.floor(emberClamped + 1e-4);
+    const emberFrac = emberFull < emberMax ? emberClamped - emberFull : 0;
+    const emberPartialBucket = emberFrac >= 0.25 ? 1 : 0;
+    const emberPipKey = emberFull * 4 + emberPartialBucket;
+    if (emberPipKey !== this.lastEmberPipKey) {
+      this.lastEmberPipKey = emberPipKey;
+      this.emberPip0.classList.toggle('is-filled', emberFull >= 1);
+      this.emberPip0.classList.toggle('is-partial', emberFull === 0 && emberPartialBucket > 0);
+      this.emberPip1.classList.toggle('is-filled', emberFull >= 2);
+      this.emberPip1.classList.toggle('is-partial', emberFull === 1 && emberPartialBucket > 0);
+      this.emberPip2.classList.toggle('is-filled', emberFull >= 3);
+      this.emberPip2.classList.toggle('is-partial', emberFull === 2 && emberPartialBucket > 0);
+      this.emberBadge.classList.toggle('is-empty', emberFull <= 0);
     }
-    if (state.radiantUnlocked) {
-      const burstSweepPct = Math.round(Math.max(0, Math.min(1, state.radiantCooldownFraction)) * 100);
-      const burstLabel = state.radiantReady ? 'RDY' : `${state.radiantCooldownSeconds.toFixed(1)}s`;
-      if (burstSweepPct !== this.lastBurstSweep) {
-        this.lastBurstSweep = burstSweepPct;
-        this.burstSweep.style.width = `${burstSweepPct}%`;
-      }
-      if (burstLabel !== this.lastBurstState) {
-        this.lastBurstState = burstLabel;
-        this.burstState.textContent = burstLabel;
-        this.burstBadge.classList.toggle('is-on-cooldown', !state.radiantReady);
-        this.burstState.classList.toggle('is-ready', state.radiantReady);
-      }
-    } else if (this.lastBurstState !== 'LOCKED') {
-      this.lastBurstSweep = 0;
-      this.lastBurstState = 'LOCKED';
-      this.burstSweep.style.width = '0%';
-      this.burstBadge.classList.remove('is-on-cooldown');
-      this.burstState.textContent = 'LOCKED';
-      this.burstState.classList.remove('is-ready');
+    const emberSweepPct = Math.round(Math.max(0, Math.min(1, state.emberCooldownFraction)) * 100);
+    if (emberSweepPct !== this.lastEmberSweep) {
+      this.lastEmberSweep = emberSweepPct;
+      this.emberSweep.style.width = `${emberSweepPct}%`;
+    }
+    const emberLabel =
+      state.emberCooldownSeconds > 0.04
+        ? `${state.emberCooldownSeconds.toFixed(1)}s`
+        : `${emberFull}/${emberMax}`;
+    if (emberLabel !== this.lastEmberState) {
+      this.lastEmberState = emberLabel;
+      this.emberState.textContent = emberLabel;
+    }
+    if (state.emberReady !== this.lastEmberReady) {
+      this.lastEmberReady = state.emberReady;
+      this.emberBadge.classList.toggle('is-on-cooldown', !state.emberReady);
+      this.emberState.classList.toggle('is-ready', state.emberReady);
+    }
+
+    // Active Main-Hand weapon + Off-Hand torch strip (strictly dirty-checked).
+    if (state.weaponId !== this.lastWeaponId) {
+      this.lastWeaponId = state.weaponId;
+      const spec = PLAYER_WEAPONS[state.weaponId];
+      this.loadoutWeaponName.textContent = spec.shortName;
+      this.loadoutWeaponDot.style.background = spec.accentCss;
+    }
+    if (state.torchActive !== this.lastTorchActive) {
+      this.lastTorchActive = state.torchActive;
+      this.loadoutTorchEl.classList.toggle('is-lit', state.torchActive);
+      this.loadoutTorchStateEl.textContent = state.torchActive ? 'LIT' : 'OFF';
     }
 
     // Parry plate: always unlocked, gated only by its cooldown.

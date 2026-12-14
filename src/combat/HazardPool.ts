@@ -20,7 +20,7 @@ const DELAYED_BLOOM_HANG_TIME = 0.45;
 const DELAYED_BLOOM_MIN_SPEED = 0.08;
 
 export type FanParryMode = 'none' | 'center' | 'center_flanks' | 'two_cyan';
-export type HazardProjectileStyle = 'orb' | 'ghostfire';
+export type HazardProjectileStyle = 'orb' | 'ghostfire' | 'ember_lance';
 
 const DEFLECT_RANGE = 2.65;
 const DEFLECT_SPEED_MULT = 1.8;
@@ -53,6 +53,14 @@ const COL_CYAN_B = 1.05;
 const COL_GOLD_R = 1.05;
 const COL_GOLD_G = 0.88;
 const COL_GOLD_B = 0.30;
+
+// Ember Lance player ability palette (#9ef6ff solar-cyan core <-> #ffe49e warm solar trail, clamped <= 1.1 luma).
+const COL_EMBER_CORE_R = 0.38;
+const COL_EMBER_CORE_G = 0.94;
+const COL_EMBER_CORE_B = 1.06;
+const COL_EMBER_TRAIL_R = 1.05;
+const COL_EMBER_TRAIL_G = 0.86;
+const COL_EMBER_TRAIL_B = 0.42;
 
 // Ghostfire bolt palette matched to unified language:
 // Electric Cyan (#5ceeff / #7ef2ff) when parryable, Deep Crimson-Orange (#ff3b2f <-> #ff5a32) when unparryable.
@@ -341,7 +349,17 @@ export interface HazardEnemyBridge {
     postureDamage: number,
     hitDirX: number,
     hitDirZ: number,
+    isEmberLance?: boolean,
   ): void;
+  checkFriendlyHazardSpecialHits?(
+    px: number,
+    pz: number,
+    radius: number,
+    damage: number,
+    hitDirX: number,
+    hitDirZ: number,
+    isEmberLance: boolean,
+  ): boolean;
 }
 
 /**
@@ -754,6 +772,7 @@ export class HazardPool {
     sourceEnemyId: string | null = null,
     postureDamage = DEFLECT_DEFAULT_POSTURE,
     style: HazardProjectileStyle = 'orb',
+    friendly = false,
   ): ProjectileSlot | null {
     if (!Number.isFinite(x) || !Number.isFinite(z) || !Number.isFinite(vx) || !Number.isFinite(vz)) {
       return null;
@@ -797,12 +816,12 @@ export class HazardPool {
     slot.life = life;
     slot.maxLife = life;
     slot.parryable = parryable;
-    slot.friendly = false;
+    slot.friendly = friendly;
     slot.sourceEnemyId = sourceEnemyId;
     slot.angularVel = 0;
     slot.accel = 0;
     slot.minSpeed = 0;
-    slot.maxSpeed = Math.max(speed, 24);
+    slot.maxSpeed = Math.max(speed, 28);
     slot.age = 0;
     slot.bloomDelay = 0;
     slot.bloomBurstSpeed = 0;
@@ -810,7 +829,11 @@ export class HazardPool {
     slot.bloomTriggered = false;
 
     // Immediately write instanceColor on spawn so the first rendered frame never flashes stale color.
-    if (parryable) {
+    if (style === 'ember_lance') {
+      this.colorScratch.setRGB(COL_EMBER_CORE_R, COL_EMBER_CORE_G, COL_EMBER_CORE_B);
+    } else if (friendly) {
+      this.colorScratch.setRGB(COL_GOLD_R, COL_GOLD_G, COL_GOLD_B);
+    } else if (parryable) {
       this.colorScratch.setRGB(COL_CYAN_R, COL_CYAN_G, COL_CYAN_B);
     } else {
       this.colorScratch.setRGB(COL_CRIMSON_R, COL_CRIMSON_G, COL_CRIMSON_B);
@@ -820,6 +843,36 @@ export class HazardPool {
       this.projectileMesh.instanceColor.needsUpdate = true;
     }
     return slot;
+  }
+
+  /**
+   * Player ranged ability — Ember Lance: spawns a fast solar-cyan friendly bolt stretched
+   * along its travel axis using the existing 256-slot projectile InstancedMesh (0 draw calls, 0 allocs).
+   */
+  public spawnEmberLance(
+    x: number,
+    z: number,
+    vx: number,
+    vz: number,
+    damage = 22,
+    postureDamage = 12,
+    radius = 0.34,
+    life = 1.65,
+  ): ProjectileSlot | null {
+    return this.spawnProjectile(
+      x,
+      z,
+      vx,
+      vz,
+      false,
+      damage,
+      radius,
+      life,
+      null,
+      postureDamage,
+      'ember_lance',
+      true,
+    );
   }
 
   /**
@@ -1965,28 +2018,46 @@ export class HazardPool {
               this.beginProjectileFade(p, PROJECTILE_IMPACT_FADE_TIME, 0.16);
             }
           } else {
-            // Deflected friendly gold-white projectile seeks enemies & deals HP + posture damage.
-            for (let eIdx = 0; eIdx < enemyList.length; eIdx++) {
-              const e = enemyList[eIdx];
-              if (e.hp <= 0) continue;
-              if (e.roninInvuln !== undefined && e.roninInvuln > 0) continue;
-              const eRad = enemies.getEnemyRadius(e.assetId);
-              const dx = e.x - p.x;
-              const dz = e.y - p.z;
-              const hitR = eRad + p.radius + 0.15;
-              if (dx * dx + dz * dz <= hitR * hitR) {
-                const vLen = Math.hypot(p.vx, p.vz);
-                const hDirX = vLen > 0.0001 ? p.vx / vLen : 0;
-                const hDirZ = vLen > 0.0001 ? p.vz / vLen : 1;
-                enemies.onDeflectedHazardHit(
-                  e.id,
-                  p.damage,
-                  p.postureDamage,
-                  hDirX,
-                  hDirZ,
-                );
-                this.beginProjectileFade(p, PROJECTILE_IMPACT_FADE_TIME, 0.15);
-                break;
+            // Friendly projectile (deflected bolt or Ember Lance): check Boss 2 Blight Clones,
+            // Boss 4/5 Sun-Banners, and live enemies/bosses cleanly (zero allocations).
+            const isEmberLance = p.style === 'ember_lance';
+            const vLen = Math.hypot(p.vx, p.vz);
+            const hDirX = vLen > 0.0001 ? p.vx / vLen : 0;
+            const hDirZ = vLen > 0.0001 ? p.vz / vLen : 1;
+
+            if (
+              enemies.checkFriendlyHazardSpecialHits?.(
+                p.x,
+                p.z,
+                p.radius,
+                p.damage,
+                hDirX,
+                hDirZ,
+                isEmberLance,
+              )
+            ) {
+              this.beginProjectileFade(p, PROJECTILE_IMPACT_FADE_TIME, 0.15);
+            } else {
+              for (let eIdx = 0; eIdx < enemyList.length; eIdx++) {
+                const e = enemyList[eIdx];
+                if (e.hp <= 0) continue;
+                if (e.roninInvuln !== undefined && e.roninInvuln > 0) continue;
+                const eRad = enemies.getEnemyRadius(e.assetId);
+                const dx = e.x - p.x;
+                const dz = e.y - p.z;
+                const hitR = eRad + p.radius + 0.15;
+                if (dx * dx + dz * dz <= hitR * hitR) {
+                  enemies.onDeflectedHazardHit(
+                    e.id,
+                    p.damage,
+                    p.postureDamage,
+                    hDirX,
+                    hDirZ,
+                    isEmberLance,
+                  );
+                  this.beginProjectileFade(p, PROJECTILE_IMPACT_FADE_TIME, 0.15);
+                  break;
+                }
               }
             }
           }
@@ -2001,7 +2072,29 @@ export class HazardPool {
       const groundY = this.sampleGroundY(terrain, p.x, p.z);
       pos.set(p.x, groundY + 0.72, -p.z);
 
-      if (p.style === 'ghostfire') {
+      if (p.style === 'ember_lance') {
+        // Crisp solar-cyan Ember Lance stretched cleanly along its travel direction (+Z local).
+        const yaw = Math.atan2(p.vx, -p.vz);
+        this.eulerScratch.set(0, yaw, 0);
+        quat.setFromEuler(this.eulerScratch);
+
+        const shimmer = 0.5 + 0.5 * Math.sin(this.pulseClock * 36 + i * 1.9);
+        const pulse = 0.94 + 0.10 * shimmer;
+        const radial = 0.34 * scaleFade * pulse;
+        const stretch = 2.15 * scaleFade;
+        scl.set(radial, radial, stretch);
+        mat.compose(pos, quat, scl);
+        this.safeSetMatrixAt(this.projectileMesh, i, mat);
+
+        // Bright #9ef6ff solar-cyan lance core shimmering with #ffe49e warm trail highlight.
+        const trailMix = 0.16 + 0.22 * shimmer;
+        col.setRGB(
+          (COL_EMBER_CORE_R * (1 - trailMix) + COL_EMBER_TRAIL_R * trailMix) * colFade,
+          (COL_EMBER_CORE_G * (1 - trailMix) + COL_EMBER_TRAIL_G * trailMix) * colFade,
+          (COL_EMBER_CORE_B * (1 - trailMix) + COL_EMBER_TRAIL_B * trailMix) * colFade,
+        );
+        this.safeSetColorAt(this.projectileMesh, i, col);
+      } else if (p.style === 'ghostfire') {
         // Oblong flickering ghostfire bolt oriented cleanly along travel direction (+Z in local space).
         const yaw = Math.atan2(p.vx, -p.vz);
         this.eulerScratch.set(0, yaw, 0);

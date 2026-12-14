@@ -23,13 +23,17 @@ import {
 } from '../rendering/ProceduralNormals';
 import { Player3D } from '../rendering/Player3D';
 import { MAX_GRASS_ACTORS } from '../rendering/GrassLayer';
-import { Weapon } from '../rendering/Weapon';
-import type { WeaponAssetId } from '../rendering/Weapons';
+import { PLAYER_WEAPONS, Weapon, type PlayerWeaponId } from '../rendering/Weapon';
 import { EnemyLayer } from '../rendering/EnemyLayer';
 import { Hud } from '../ui/Hud';
 import { DialogueBox } from '../ui/DialogueBox';
 import { InventoryModal } from '../ui/InventoryModal';
-import type { CustomLevelListItem, ModalServices, PlaytestTuning } from '../ui/InventoryModal';
+import type {
+  ClaimedBoonView,
+  CustomLevelListItem,
+  ModalServices,
+  PlaytestTuning,
+} from '../ui/InventoryModal';
 import { StartScreen } from '../ui/StartScreen';
 import { DeathScreen } from '../ui/DeathScreen';
 import { VictoryScreen } from '../ui/VictoryScreen';
@@ -84,15 +88,17 @@ const DEFAULT_TUNING: PlaytestTuning = {
   staminaRegen: 22,
 };
 
-// Interaction + Radiant Burst tuning.
+// Interaction + Ember Lance ranged ability tuning.
 const INTERACT_RANGE = 2.8;
-const RADIANT_COOLDOWN = 5.0;
-const RADIANT_RADIUS = 5.5;
-const RADIANT_DAMAGE = 15;
-const RADIANT_STAMINA = 25;
-const RADIANT_HEAL = 25;
-const RADIANT_STUN_DURATION = 1.2;
-const RADIANT_BURST_DURATION = 2.5;
+const BASE_SWORD_DAMAGE = 20;
+const EMBER_LANCE_MAX_CHARGES = 3.0;
+const EMBER_LANCE_COOLDOWN = 0.28;
+const EMBER_LANCE_CAST_DURATION = 0.12;
+const EMBER_LANCE_SPEED = 24.0;
+const EMBER_LANCE_DAMAGE = 22;
+const EMBER_LANCE_POSTURE = 12;
+const EMBER_LANCE_MELEE_REFILL = 0.35;
+const EMBER_LANCE_PARRY_REFILL = 1.0;
 
 // Right-click parry tuning (widened +45ms total acceptance window across pre/post zenith).
 const PARRY_COOLDOWN = 0.55;
@@ -254,11 +260,15 @@ export class Engine {
   private bufferedAction: BufferedCombatAction = 'none';
   private bufferTimer = 0;
 
-  // Dash + ability + dialogue state.
+  // Dash + Ember Lance + Arsenal loadout + dialogue state.
   private dashDirX = 0;
   private dashDirY = 0;
-  private radiantCooldown = 0;
-  private radiantBurstTimer = 0;
+  private equippedWeaponId: PlayerWeaponId = 'moonlit_blade';
+  private torchActive = false;
+  private previousTwoHandedWeapon: PlayerWeaponId | null = null;
+  private emberCharges = EMBER_LANCE_MAX_CHARGES;
+  private emberCooldown = 0;
+  private emberCastTimer = 0;
   private dialogueOpen = false;
   private inventoryOpen = false;
   private currentInteract: PlacedEntity | null = null;
@@ -402,7 +412,10 @@ export class Engine {
 
     this.player3D = new Player3D();
     this.scene.add(this.player3D.group);
-    this.weapon = new Weapon(this.player3D.handPivot);
+    // Add the pre-allocated torch PointLight as a top-level scene light so AsciiPostProcess keeps it
+    // active across worldRT (ruins/rocks/dungeons), groundRT, and charRT when character roots hide.
+    this.scene.add(this.player3D.torchLight);
+    this.weapon = new Weapon(this.player3D.handPivot, this.player3D.leftHandPivot);
 
     // Quarter-res transparent target for lightweight dynamic-character reflections.
     this.playerReflectionRT = new THREE.WebGLRenderTarget(1, 1, {
@@ -513,6 +526,13 @@ export class Engine {
       setHealthRegen: (v) => this.setHealthRegen(v),
       setStaminaRegen: (v) => this.setStaminaRegen(v),
       resetStats: () => this.resetStats(),
+      getEquippedWeaponId: () => this.equippedWeaponId,
+      equipWeapon: (id) => this.equipPlayerWeapon(id),
+      isTorchActive: () => this.torchActive,
+      toggleTorch: () => this.toggleTorch(),
+      getEmberCharges: () => this.emberCharges,
+      getEmberMaxCharges: () => EMBER_LANCE_MAX_CHARGES,
+      getClaimedBoons: () => this.getClaimedBoonViews(),
       getCustomAssets: () => AssetRegistry.getCustomPngAssets(),
       registerPng: (asset) => this.registerCustomPng(asset),
       deletePng: (id) => this.deleteCustomPng(id),
@@ -625,10 +645,13 @@ export class Engine {
       dashMaxCharges: 2,
       dashCooldownFraction: 0,
       dashCooldownSeconds: 0,
-      radiantUnlocked: false,
-      radiantReady: false,
-      radiantCooldownFraction: 0,
-      radiantCooldownSeconds: 0,
+      emberCharges: EMBER_LANCE_MAX_CHARGES,
+      emberMaxCharges: EMBER_LANCE_MAX_CHARGES,
+      emberReady: true,
+      emberCooldownFraction: 0,
+      emberCooldownSeconds: 0,
+      weaponId: this.equippedWeaponId,
+      torchActive: this.torchActive,
       parryReady: true,
       parryCooldownFraction: 0,
       parryCooldownSeconds: 0,
@@ -642,6 +665,7 @@ export class Engine {
       bossStaggered: false,
     };
 
+    this.applyEquippedWeaponState();
     this.applyViewport();
     this.postProcess.setSize(this.renderer);
     this.camera.updateMatrixWorld(true);
@@ -901,6 +925,7 @@ export class Engine {
     this.hazardPool.setWarmupVisible(true);
     this.enemyLayer.setWarmupVisible(true);
     this.player3D.setWarmupVisible(true);
+    this.weapon.setWarmupVisible(true);
     this.postProcess.invalidateSceneCache();
 
     this.renderer.compile(this.scene, this.camera);
@@ -928,11 +953,13 @@ export class Engine {
     rp.atmoScene = this.inDungeon ? null : this.atmoScene;
     rp.weatherScene = this.inDungeon ? null : this.weatherScene;
     rp.characterObjects = this.fillCharacterObjects();
+    rp.elapsed = ctx.elapsed;
     this.postProcess.render(rp);
 
     this.hazardPool.setWarmupVisible(false);
     this.enemyLayer.setWarmupVisible(false);
     this.player3D.setWarmupVisible(false);
+    this.weapon.setWarmupVisible(false);
   }
 
   /** Apply a level's theme to the lighting rig + post-process (called on load). */
@@ -1063,6 +1090,9 @@ export class Engine {
     this.camera.updateMatrixWorld(true);
     this.updateKeyLightShadowCamera();
     this.lanternLight.position.set(x, gy + 0.9, -y);
+    if (this.torchActive) {
+      this.player3D.torchLight.position.set(x, gy + 1.38, -y);
+    }
     syncV2SurfacePlayer(this.playerPos, this.camera, gy);
   }
 
@@ -1126,9 +1156,10 @@ export class Engine {
     return this.parryActiveTimer > 0 || (withZenithGrace && this.parryGraceTimer > 0);
   }
 
-  /** Parry payoff: refund stamina, cut cooldown, 95ms hitstop + flash + blade glint. */
+  /** Parry payoff: refund stamina, restore +1.0 Ember charge, cut cooldown, 95ms hitstop + flash + glint. */
   public onParrySuccess(): void {
     this.stats.restoreStamina(PARRY_STAMINA_REFUND);
+    this.emberCharges = Math.min(EMBER_LANCE_MAX_CHARGES, this.emberCharges + EMBER_LANCE_PARRY_REFILL);
     this.parryCooldown = Math.min(this.parryCooldown, PARRY_SUCCESS_COOLDOWN);
     this.parryJustSucceeded = true;
     this.weapon.triggerParrySuccessFlash();
@@ -1161,8 +1192,19 @@ export class Engine {
     return this.getPlayerGroundY(x, y);
   }
 
-  /** Melee hit payoff: 50ms normal / 75ms heavy-or-kill hitstop + strike-vector camera punch. */
-  public onMeleeHit(dirX: number, dirY: number, isHeavyOrKill: boolean): void {
+  /** Melee hit payoff: 50ms normal / 75ms heavy-or-kill hitstop + strike-vector camera punch + Ember refill. */
+  public onMeleeHit(
+    dirX: number,
+    dirY: number,
+    isHeavyOrKill: boolean,
+    grantEmberCharge = true,
+  ): void {
+    if (grantEmberCharge) {
+      this.emberCharges = Math.min(
+        EMBER_LANCE_MAX_CHARGES,
+        this.emberCharges + EMBER_LANCE_MELEE_REFILL,
+      );
+    }
     this.triggerHitstop(isHeavyOrKill ? HITSTOP_HEAVY : HITSTOP_NORMAL);
     this.triggerCameraPunch(dirX, dirY, isHeavyOrKill ? 0.26 : 0.18);
     this.triggerShake(isHeavyOrKill ? 0.18 : 0.11, isHeavyOrKill ? 0.16 : 0.11);
@@ -1303,8 +1345,9 @@ export class Engine {
     this.weapon.resetState();
     this.hazardPool.clear();
     this.enemies.clearBossSummons();
-    this.radiantCooldown = 0;
-    this.radiantBurstTimer = 0;
+    this.emberCharges = EMBER_LANCE_MAX_CHARGES;
+    this.emberCooldown = 0;
+    this.emberCastTimer = 0;
     this.parryCooldown = 0;
     this.parryActiveTimer = 0;
     this.parryGraceTimer = 0;
@@ -1476,6 +1519,7 @@ export class Engine {
       rp.atmoScene = this.inDungeon ? null : this.atmoScene;
       rp.weatherScene = this.inDungeon ? null : this.weatherScene;
       rp.characterObjects = this.fillCharacterObjects();
+      rp.elapsed = elapsed;
       this.postProcess.render(rp);
     };
     tick();
@@ -1662,7 +1706,6 @@ export class Engine {
       this.hitstopTimer = Math.min(HITSTOP_MAX, Math.max(0, this.hitstopTimer - dt));
     }
     this.shakeTimer = Number.isFinite(this.shakeTimer) ? Math.max(0, this.shakeTimer - dt) : 0;
-    this.radiantBurstTimer = Math.max(0, this.radiantBurstTimer - dt);
     this.parryFlashTimer = Math.max(0, this.parryFlashTimer - dt);
     this.potionPulseTimer = Math.max(0, this.potionPulseTimer - dt);
     this.potionCooldown = Math.max(0, this.potionCooldown - dt);
@@ -1760,13 +1803,9 @@ export class Engine {
       this.layers[i].update(ctx);
     }
 
-    const burst =
-      this.radiantBurstTimer > 0
-        ? Math.pow(this.radiantBurstTimer / RADIANT_BURST_DURATION, 1.5)
-        : 0;
-    // Flask use adds a brief emerald-gold bloom pulse on top of any burst.
+    // Flask use adds a brief emerald-gold bloom pulse.
     const potionPulse = this.potionPulseTimer > 0 ? this.potionPulseTimer / POTION_PULSE_DURATION : 0;
-    this.postProcess.setBurstGlow(Math.max(burst, potionPulse));
+    this.postProcess.setBurstGlow(potionPulse);
 
     const parryFlash =
       this.parryFlashTimer > 0 ? this.parryFlashTimer / PARRY_FLASH_DURATION : 0;
@@ -1787,8 +1826,9 @@ export class Engine {
       this.dialogueBox.close();
     }
 
-    // Drain the ability so a stray Q never fires on close.
+    // Drain ability & torch inputs so a stray Q/T never fires on close.
     this.input.consumeLightAbility();
+    this.input.consumeTorch();
 
     if (!this.dialogueBox.isOpen) {
       this.dialogueOpen = false;
@@ -1808,6 +1848,7 @@ export class Engine {
     this.input.consumeDash();
     this.input.consumeInteract();
     this.input.consumeLightAbility();
+    this.input.consumeTorch();
     this.input.consumeParry();
     this.input.consumeCancel();
     this.bufferedAction = 'none';
@@ -1932,6 +1973,7 @@ export class Engine {
     this.input.consumeDash();
     this.input.consumeInteract();
     this.input.consumeLightAbility();
+    this.input.consumeTorch();
     this.input.consumeParry();
   }
 
@@ -1941,9 +1983,9 @@ export class Engine {
     // Feed corruption to the stats for Blight Dash + move-speed bonuses.
     this.stats.corruption = this.progression.corruption;
 
-    // Wire equipped gear into stats, the sword and enemy combat strictly when gear or boons change.
+    // Wire equipped armor + main-hand weapon + run boons into stats & enemy combat strictly on change.
     const combat = this.inventory.getCombatStats();
-    const wId = this.inventory.equippedWeaponId;
+    const wId = this.equippedWeaponId;
     const aId = this.inventory.equippedArmorId;
     const boonCount = this.claimedBoons.size;
     if (
@@ -1955,11 +1997,7 @@ export class Engine {
       this.lastSyncedArmorId = aId;
       this.lastSyncedBoonCount = boonCount;
       this.stats.applyEquipment(combat.bonusMaxHp, combat.bonusMaxStamina, combat.damageReduction);
-      this.weapon.setCombat(combat.reach, combat.arcHalfAngle);
-      this.player3D.setCombatArc(combat.reach, combat.arcHalfAngle);
-      this.weapon.setTint(combat.weaponTint.r, combat.weaponTint.g, combat.weaponTint.b);
-      this.weapon.setWeaponAsset(`weapon_${wId}` as WeaponAssetId);
-      this.enemies.swordDamage = Math.round(combat.swordDamage * this.getRunDamageMultiplier());
+      this.applyEquippedWeaponState();
     }
 
     // During a boss's pre-fight standoff dialogue, E or Space advances the dialogue line cleanly.
@@ -1973,9 +2011,14 @@ export class Engine {
     // Poll slash / dash / parry into the 140ms single-slot combat input buffer.
     this.pollCombatInputBuffer(dt);
 
-    // Radiant Burst (Q).
+    // Handheld Torch toggle (T).
+    if (this.input.consumeTorch()) {
+      this.toggleTorch();
+    }
+
+    // Ember Lance ranged ability (Q).
     if (this.input.consumeLightAbility()) {
-      this.tryRadiantBurst();
+      this.tryFireEmberLance();
     }
 
     // Interact (E).
@@ -1988,7 +2031,8 @@ export class Engine {
       this.consumePotion();
     }
 
-    this.radiantCooldown = Math.max(0, this.radiantCooldown - dt);
+    this.emberCooldown = Math.max(0, this.emberCooldown - dt);
+    this.emberCastTimer = Math.max(0, this.emberCastTimer - dt);
     this.parryCooldown = Math.max(0, this.parryCooldown - dt);
 
     const moving = Math.hypot(state.moveX, state.moveY) > 0.05;
@@ -2016,7 +2060,7 @@ export class Engine {
       const aimLen = Math.hypot(aimX, aimY);
       const ldx = aimLen > 0.001 ? aimX / aimLen : Math.sin(this.weapon.aimAngle);
       const ldy = aimLen > 0.001 ? aimY / aimLen : Math.cos(this.weapon.aimAngle);
-      const lungeMult = this.weapon.isHeavyFinisher ? 1.22 : 1.0;
+      const lungeMult = (this.weapon.isHeavyFinisher ? 1.22 : 1.0) * this.weapon.spec.lungeMult;
       this.lungeVx = ldx * ATTACK_LUNGE_IMPULSE * lungeMult;
       this.lungeVy = ldy * ATTACK_LUNGE_IMPULSE * lungeMult;
     }
@@ -2133,6 +2177,8 @@ export class Engine {
     this.aimY = aimY;
 
     const playerGroundY = this.getPlayerGroundY();
+    const emberCastProgress =
+      this.emberCastTimer > 0 ? 1 - this.emberCastTimer / EMBER_LANCE_CAST_DURATION : 0;
     this.weapon.update(dt, aimX, aimY, this.playerPos.x, this.playerPos.y);
     this.player3D.setParrying(this.parryActiveTimer > 0);
     this.player3D.update(
@@ -2153,7 +2199,19 @@ export class Engine {
       this.stats.dashProgress,
       this.stats.staggerProgress,
       this.stats.dodgeIFrameRatio,
+      this.weapon.swingDir,
+      emberCastProgress,
     );
+
+    if (!this.inDungeon) {
+      const tlPos = this.player3D.torchLight.position;
+      this.levelManager?.setTorchLight(
+        tlPos.x,
+        tlPos.y,
+        tlPos.z,
+        this.player3D.torchLightStrength,
+      );
+    }
 
     // Enemy AI, sword/enemy hits, projectiles, and zero-allocation bullet-hell HazardPool.
     this.enemies.update(dt);
@@ -2362,13 +2420,14 @@ export class Engine {
     hs.dashMaxCharges = this.stats.maxDashCharges;
     hs.dashCooldownFraction = this.stats.dashCooldownFraction;
     hs.dashCooldownSeconds = this.stats.dashCooldownRemaining;
-    hs.radiantUnlocked = this.progression.virtue >= 25;
-    hs.radiantReady =
-      this.progression.virtue >= 25 &&
-      this.radiantCooldown <= 0 &&
-      this.stats.stamina >= RADIANT_STAMINA;
-    hs.radiantCooldownFraction = this.radiantCooldown > 0 ? this.radiantCooldown / RADIANT_COOLDOWN : 0;
-    hs.radiantCooldownSeconds = this.radiantCooldown;
+    hs.emberCharges = this.emberCharges;
+    hs.emberMaxCharges = EMBER_LANCE_MAX_CHARGES;
+    hs.emberReady = this.emberCharges >= 1.0 && this.emberCooldown <= 0;
+    hs.emberCooldownFraction =
+      this.emberCooldown > 0 ? this.emberCooldown / EMBER_LANCE_COOLDOWN : 0;
+    hs.emberCooldownSeconds = this.emberCooldown;
+    hs.weaponId = this.equippedWeaponId;
+    hs.torchActive = this.torchActive;
     hs.parryReady = this.parryCooldown <= 0 && this.stats.stamina >= PARRY_STAMINA_COST;
     hs.parryCooldownFraction = this.parryCooldown > 0 ? this.parryCooldown / PARRY_COOLDOWN : 0;
     hs.parryCooldownSeconds = this.parryCooldown;
@@ -2646,23 +2705,167 @@ export class Engine {
     return true;
   }
 
-  /** Radiant Burst: heal, stun + damage nearby enemies, flare the post-process. */
-  private tryRadiantBurst(): void {
-    if (this.radiantCooldown > 0) return;
-    if (this.progression.virtue < 25) return;
-    if (!this.stats.spendStamina(RADIANT_STAMINA)) return;
-
-    this.radiantCooldown = RADIANT_COOLDOWN;
-    this.stats.heal(RADIANT_HEAL);
-    this.enemies.radiantBurst(
-      this.playerPos.x,
-      this.playerPos.y,
-      RADIANT_RADIUS,
-      RADIANT_DAMAGE,
-      RADIANT_STUN_DURATION,
+  /** Sync pre-allocated 3D weapon meshes, crescent arc reach/color, and sword damage (zero allocs). */
+  private applyEquippedWeaponState(): void {
+    const spec = PLAYER_WEAPONS[this.equippedWeaponId];
+    this.weapon.equipWeapon(this.equippedWeaponId);
+    this.player3D.setEquippedWeapon(
+      this.equippedWeaponId,
+      spec.reach,
+      spec.arcHalfAngle,
+      spec.slashArcColorHex,
     );
-    this.radiantBurstTimer = RADIANT_BURST_DURATION;
-    this.hud.showToast('Radiant Burst!');
+    this.enemies.swordDamage = Math.round(
+      BASE_SWORD_DAMAGE * spec.damageMult * this.getRunDamageMultiplier(),
+    );
+  }
+
+  /**
+   * Equip one of the 3 pre-allocated main-hand player weapons (zero allocations).
+   * Selecting a 2-handed or dual-wielded weapon cleanly stows the off-hand torch.
+   */
+  public equipPlayerWeapon(id: PlayerWeaponId, preserveTorchMemory = false): void {
+    const spec = PLAYER_WEAPONS[id];
+    if (!spec.torchCompatible && this.torchActive) {
+      this.torchActive = false;
+      this.player3D.setTorchActive(false);
+      this.levelManager?.setTorchLight(0, 0, 0, 0);
+    }
+    if (!preserveTorchMemory) {
+      this.previousTwoHandedWeapon = null;
+    }
+    this.equippedWeaponId = id;
+    this.lastSyncedWeaponId = id;
+    this.applyEquippedWeaponState();
+    this.hudStateScratch.weaponId = this.equippedWeaponId;
+    this.hudStateScratch.torchActive = this.torchActive;
+    this.hud.update(this.hudStateScratch);
+  }
+
+  /**
+   * Toggle the off-hand Handheld Torch (`T` key or Loadout card).
+   * Automatically swaps from 2H/Dual weapons to `moonlit_blade` when lit, remembering
+   * `previousTwoHandedWeapon` so stowing the torch cleanly restores their prior weapon.
+   */
+  public toggleTorch(): void {
+    if (!this.torchActive) {
+      const currentSpec = PLAYER_WEAPONS[this.equippedWeaponId];
+      let swapped = false;
+      if (!currentSpec.torchCompatible) {
+        this.previousTwoHandedWeapon = this.equippedWeaponId;
+        this.equipPlayerWeapon('moonlit_blade', true);
+        swapped = true;
+      }
+      this.torchActive = true;
+      this.player3D.setTorchActive(true);
+      const gy = this.getPlayerGroundY();
+      this.player3D.torchLight.position.set(this.playerPos.x, gy + 1.38, -this.playerPos.y);
+      this.levelManager?.setTorchLight(
+        this.playerPos.x,
+        gy + 1.38,
+        -this.playerPos.y,
+        this.player3D.torchLightStrength,
+      );
+      this.hud.showToast(swapped ? 'Torch lit — Moonlit Blade drawn' : 'Handheld Torch lit');
+    } else {
+      this.torchActive = false;
+      this.player3D.setTorchActive(false);
+      this.levelManager?.setTorchLight(0, 0, 0, 0);
+      if (this.previousTwoHandedWeapon !== null) {
+        const restoreId = this.previousTwoHandedWeapon;
+        this.previousTwoHandedWeapon = null;
+        this.equipPlayerWeapon(restoreId, false);
+        this.hud.showToast(`Torch stowed — ${PLAYER_WEAPONS[restoreId].name} restored`);
+      } else {
+        this.hud.showToast('Handheld Torch stowed');
+      }
+    }
+    this.hudStateScratch.weaponId = this.equippedWeaponId;
+    this.hudStateScratch.torchActive = this.torchActive;
+    this.hud.update(this.hudStateScratch);
+  }
+
+  /** Collect human-readable active run boons for the Loadout drawer. */
+  private getClaimedBoonViews(): ClaimedBoonView[] {
+    const out: ClaimedBoonView[] = [];
+    for (let i = 0; i < LEVEL_DEFINITIONS.length; i++) {
+      const dungeon = LEVEL_DEFINITIONS[i].dungeon;
+      if (dungeon && this.claimedBoons.has(dungeon.boon)) {
+        out.push({ name: dungeon.boonName, description: dungeon.boonDescription });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Ranged Ability — Ember Lance (`Q`):
+   * Consumes 1 charge from the 3-charge meter and fires a fast solar-cyan bolt (`speed = 24`)
+   * toward mouse aim via HazardPool's friendly projectile pool (0 draw calls, 0 allocations).
+   */
+  private tryFireEmberLance(): void {
+    if (this.emberCooldown > 0) return;
+    if (this.emberCharges < 1.0) return;
+
+    this.emberCharges = Math.max(0, this.emberCharges - 1.0);
+    this.emberCooldown = EMBER_LANCE_COOLDOWN;
+    this.emberCastTimer = EMBER_LANCE_CAST_DURATION;
+
+    let dx = this.aimX;
+    let dy = this.aimY;
+    const len = Math.hypot(dx, dy);
+    if (len > 0.001) {
+      dx /= len;
+      dy /= len;
+    } else {
+      dx = Math.sin(this.weapon.aimAngle);
+      dy = Math.cos(this.weapon.aimAngle);
+    }
+
+    const damage = Math.round(EMBER_LANCE_DAMAGE * this.getRunDamageMultiplier());
+    this.hazardPool.spawnEmberLance(
+      this.playerPos.x + dx * 0.72,
+      this.playerPos.y + dy * 0.72,
+      dx * EMBER_LANCE_SPEED,
+      dy * EMBER_LANCE_SPEED,
+      damage,
+      EMBER_LANCE_POSTURE,
+      0.34,
+      1.65,
+    );
+    this.triggerCameraPunch(-dx, -dy, 0.09);
+    this.playEmberLanceSnap();
+  }
+
+  /** Crisp solar-cyan snap chime when launching an Ember Lance (Web Audio, best-effort). */
+  private playEmberLanceSnap(): void {
+    try {
+      if (!this.audioContext) {
+        const Ctor =
+          (window as { AudioContext?: typeof AudioContext }).AudioContext ??
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (!Ctor) return;
+        this.audioContext = new Ctor();
+      }
+      const ctx = this.audioContext;
+      if (ctx.state === 'suspended') void ctx.resume();
+
+      const now = ctx.currentTime;
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.exponentialRampToValueAtTime(0.18, now + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.16);
+      gain.connect(ctx.destination);
+
+      const osc = ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(1180, now);
+      osc.frequency.exponentialRampToValueAtTime(420, now + 0.15);
+      osc.connect(gain);
+      osc.start(now);
+      osc.stop(now + 0.17);
+    } catch {
+      // Audio is best-effort.
+    }
   }
 
   /** Right-click parry: open a short active guard window at a stamina cost. */
@@ -2801,7 +3004,8 @@ export class Engine {
         const isLit = lm.isCheckpointBrazierLit();
         const needsRefill =
           this.stats.health < this.stats.maxHealth - 0.5 ||
-          this.stats.potions < this.stats.maxPotions;
+          this.stats.potions < this.stats.maxPotions ||
+          this.emberCharges < EMBER_LANCE_MAX_CHARGES - 0.05;
         if (!isLit || needsRefill) {
           this.currentInteract = null;
           this.roninInteract = false;
@@ -2959,9 +3163,11 @@ export class Engine {
           this.stats.potions = this.stats.maxPotions;
           this.stats.dashCharges = this.stats.maxDashCharges;
           this.stats.dashRechargeTimer = 0;
+          this.emberCharges = EMBER_LANCE_MAX_CHARGES;
+          this.emberCooldown = 0;
           this.enemies.spawnShockwave(brazierPos.x, brazierPos.z, 1.0, 0.72, 0.28);
           this.playPotionChime();
-          this.hud.showToast('Ember Warmth — Health & Flasks Restored');
+          this.hud.showToast('Ember Warmth — Health, Flasks & Ember Restored');
         }
       }
       return;
@@ -3314,6 +3520,8 @@ export class Engine {
     this.stats.potions = this.stats.maxPotions;
     this.stats.dashCharges = this.stats.maxDashCharges;
     this.stats.dashRechargeTimer = 0;
+    this.emberCharges = EMBER_LANCE_MAX_CHARGES;
+    this.emberCooldown = 0;
 
     this.enemies.spawnShockwave(bx, bz, 1.0, 0.72, 0.28);
     this.playPotionChime();

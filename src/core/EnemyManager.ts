@@ -467,32 +467,58 @@ export class EnemyManager implements HazardEnemyBridge {
     return null;
   }
 
-  /** Called by HazardPool when a deflected gold-white cyan bolt impacts an enemy/boss. */
+  /** Called by HazardPool when a deflected cyan bolt or player Ember Lance impacts an enemy/boss. */
   public onDeflectedHazardHit(
     enemyId: string,
     damage: number,
     postureDamage: number,
     hitDirX: number,
     hitDirZ: number,
+    isEmberLance = false,
   ): void {
     const enemy = this.findEnemyById(enemyId);
     if (!enemy || enemy.hp <= 0) return;
     if (enemy.roninInvuln !== undefined && enemy.roninInvuln > 0) return;
 
+    // Preserve The Ronin's pre-fight standoff draw counter & interrupt other bosses' standoff cleanly.
+    if (enemy.assetId === 'the_ronin' && (enemy.roninPhase === 0 || enemy.bossController?.isInStandoff)) {
+      this.engine.hideBossDialogue();
+      this.roninDrawCounter(enemy, this.engine.playerPos.x, this.engine.playerPos.y);
+      return;
+    }
+    if (enemy.bossController?.isInStandoff) {
+      this.bossCtxScratch.playerX = this.engine.playerPos.x;
+      this.bossCtxScratch.playerZ = this.engine.playerPos.y;
+      this.bossCtxScratch.foundRoninShrine = this.engine.hasFoundRoninShrine();
+      enemy.bossController.interruptStandoffToCombat(enemy, this.bossCtxScratch);
+    }
+
     const dmgMult = enemy.bossController ? enemy.bossController.getIncomingDamageMultiplier() : 1.0;
     if (dmgMult <= 0) return;
 
-    enemy.hp -= Math.round(damage * dmgMult);
+    // Catching a blinking ash_caster mid-vanish punishes cleanly with bonus damage & full cast/blink cancel.
+    const caughtBlinkingMage =
+      isEmberLance && enemy.assetId === 'ash_caster' && enemy.state === 'blink_out';
+    const finalDamage = Math.round(damage * dmgMult * (caughtBlinkingMage ? 1.25 : 1.0));
+
+    enemy.hp -= finalDamage;
     enemy.hitFlashTimer = ENEMY_HIT_FLASH_DURATION;
     enemy.hitFlinchTimer = ENEMY_HIT_FLINCH_DURATION;
     enemy.hitFlinchDir = enemy.hitFlinchDir >= 0 ? -1 : 1;
-    enemy.kbx += hitDirX * ENEMY_KNOCKBACK;
-    enemy.kby += hitDirZ * ENEMY_KNOCKBACK;
+    const kb = isEmberLance ? ENEMY_KNOCKBACK * 0.68 : ENEMY_KNOCKBACK;
+    enemy.kbx += hitDirX * kb;
+    enemy.kby += hitDirZ * kb;
+
+    // Hitting the real Blind Gardener shatters active clones cleanly without spawning Blight Pools.
+    if (enemy.bossController?.def.id === 'blind_gardener' && this.hasActiveBlightClones()) {
+      this.shatterAllBlightClones(false);
+    }
 
     if (enemy.hp > 0) {
       if (enemy.bossController) {
         this.bossCtxScratch.playerX = this.engine.playerPos.x;
         this.bossCtxScratch.playerZ = this.engine.playerPos.y;
+        this.bossCtxScratch.foundRoninShrine = this.engine.hasFoundRoninShrine();
         enemy.bossController.addPostureDamage(
           postureDamage,
           enemy,
@@ -501,20 +527,91 @@ export class EnemyManager implements HazardEnemyBridge {
           this.bossCtxScratch,
         );
       } else if (enemy.assetId === 'the_ronin') {
-        enemy.staggerTimer = Math.max(enemy.staggerTimer, 0.45);
+        enemy.staggerTimer = Math.max(enemy.staggerTimer, isEmberLance ? 0.25 : 0.45);
+        enemy.vx = 0;
+        enemy.vy = 0;
+      } else if (enemy.assetId === 'ash_caster') {
+        // Ember Lance cleanly punishes & interrupts blinking or casting Ash Casters.
+        enemy.staggerTimer = Math.max(
+          enemy.staggerTimer,
+          caughtBlinkingMage ? 0.95 : isEmberLance ? 0.55 : 1.2,
+        );
+        enemy.state = 'idle';
         enemy.vx = 0;
         enemy.vy = 0;
       } else {
-        // Deflected bolts cleanly stagger regular mobs & interrupt casts.
-        enemy.staggerTimer = Math.max(enemy.staggerTimer, 1.2);
+        // Deflected bolts & Ember Lances stagger regular mobs & interrupt casts.
+        enemy.staggerTimer = Math.max(enemy.staggerTimer, isEmberLance ? 0.35 : 1.2);
         enemy.state = 'idle';
         enemy.vx = 0;
         enemy.vy = 0;
       }
     }
 
-    this.spawnClashSpark(enemy.x, enemy.y, enemy.x - hitDirX * 0.4, enemy.y - hitDirZ * 0.4);
-    this.engine.onMeleeHit(hitDirX, hitDirZ, true);
+    if (isEmberLance) {
+      this.spawnHitSparks(enemy.x, enemy.y, 1.05, hitDirX, hitDirZ, 6);
+      this.engine.onMeleeHit(hitDirX, hitDirZ, enemy.hp <= 0, false);
+    } else {
+      this.spawnClashSpark(enemy.x, enemy.y, enemy.x - hitDirX * 0.4, enemy.y - hitDirZ * 0.4);
+      this.engine.onMeleeHit(hitDirX, hitDirZ, true, false);
+    }
+  }
+
+  /**
+   * Check friendly projectiles (Ember Lance / deflected bolts) against Boss 2 Blight Clones
+   * (1-hit shatter) and Boss 4/5 Sun-Banners (damages & shatters cleanly). Zero allocations.
+   */
+  public checkFriendlyHazardSpecialHits(
+    px: number,
+    pz: number,
+    radius: number,
+    _damage: number,
+    hitDirX: number,
+    hitDirZ: number,
+    _isEmberLance: boolean,
+  ): boolean {
+    // 1. Boss 2 (Blind Gardener) Blight Clones: shatter in 1 hit!
+    for (let i = 0; i < MAX_BLIGHT_CLONES; i++) {
+      const clone = this.blightClones[i];
+      if (!clone.active) continue;
+      const dx = clone.x - px;
+      const dz = clone.y - pz;
+      const hitR = 0.92 + radius + 0.16;
+      if (dx * dx + dz * dz <= hitR * hitR) {
+        clone.active = false;
+        this.spawnHitSparks(clone.x, clone.y, 1.0, hitDirX, hitDirZ, 6);
+        this.spawnShockwave(clone.x, clone.y, 0.42, 0.88, 0.72);
+        this.engine.hazardPool.spawnBlightPool(
+          clone.x,
+          clone.y,
+          BLIGHT_POOL_RADIUS,
+          BLIGHT_POOL_DURATION,
+        );
+        this.engine.triggerCameraPunch(hitDirX, hitDirZ, 0.14);
+        this.engine.triggerShake(0.10, 0.10);
+        return true;
+      }
+    }
+
+    // 2. Boss 4/5 Destructible Sun-Banner / Crown-Banner: damages cleanly from range!
+    if (this.sunBanner.active) {
+      const dx = this.sunBanner.x - px;
+      const dz = this.sunBanner.y - pz;
+      const hitR = SUN_BANNER_HIT_RADIUS + radius + 0.14;
+      if (dx * dx + dz * dz <= hitR * hitR) {
+        this.sunBanner.hp -= 1;
+        this.sunBanner.hitFlashTimer = ENEMY_HIT_FLASH_DURATION;
+        this.spawnHitSparks(this.sunBanner.x, this.sunBanner.y, 1.25, hitDirX, hitDirZ, 6);
+        this.engine.playClang();
+        this.engine.onMeleeHit(hitDirX, hitDirZ, this.sunBanner.hp <= 0, false);
+        if (this.sunBanner.hp <= 0) {
+          this.shatterSunBanner(true);
+        }
+        return true;
+      }
+    }
+
+    return false;
   }
 
   getEnemies(): readonly Enemy[] {
@@ -2468,7 +2565,7 @@ export class EnemyManager implements HazardEnemyBridge {
         while (bDiff < -Math.PI) bDiff += Math.PI * 2;
         if (Math.abs(bDiff) <= weapon.arcHalfAngle) {
           this.sunBanner.lastHitSwingId = weapon.swingId;
-          const hitWeight = weapon.isHeavyFinisher ? 2 : 1;
+          const hitWeight = Math.max(weapon.spec.bannerHitWeight, weapon.isHeavyFinisher ? 2 : 1);
           this.sunBanner.hp -= hitWeight;
           this.sunBanner.hitFlashTimer = ENEMY_HIT_FLASH_DURATION;
           const bsx = bdist > 0.001 ? bdx / bdist : aimDirX;
@@ -2562,10 +2659,40 @@ export class EnemyManager implements HazardEnemyBridge {
           ? 2
           : 1;
       if (dmgMult <= 0) continue;
+      const weaponSpec = weapon.spec;
       enemy.hp -= Math.round(this.swordDamage * dmgMult);
       enemy.hitFlashTimer = ENEMY_HIT_FLASH_DURATION;
       enemy.hitFlinchTimer = ENEMY_HIT_FLINCH_DURATION;
       enemy.hitFlinchDir = (weapon.swingId & 1) === 0 ? 1 : -1;
+
+      // Apply weapon posture pressure to bosses (heavy Sentinel's Greatsword builds stagger swiftly).
+      if (enemy.hp > 0 && enemy.bossController && !enemy.bossController.isStaggered) {
+        this.bossCtxScratch.playerX = px;
+        this.bossCtxScratch.playerZ = py;
+        this.bossCtxScratch.foundRoninShrine = this.engine.hasFoundRoninShrine();
+        const postureGain =
+          weaponSpec.postureDamage + (weapon.isHeavyFinisher ? 4 : 0);
+        enemy.bossController.addPostureDamage(
+          postureGain,
+          enemy,
+          px,
+          py,
+          this.bossCtxScratch,
+        );
+      } else if (
+        enemy.hp > 0 &&
+        weaponSpec.heavyImpact &&
+        !enemy.bossController &&
+        enemy.assetId !== 'the_ronin'
+      ) {
+        // Heavy greatsword strikes briefly interrupt & stagger regular foes.
+        enemy.staggerTimer = Math.max(enemy.staggerTimer, 0.28);
+        if (enemy.state === 'telegraph' || enemy.state === 'chase') {
+          enemy.state = 'idle';
+          enemy.vx = 0;
+          enemy.vy = 0;
+        }
+      }
 
       // High-reward Boss 2 counterplay: hitting the REAL Gardener shatters ALL active clones (no pools) + opens punish window!
       if (
@@ -2576,10 +2703,12 @@ export class EnemyManager implements HazardEnemyBridge {
         enemy.bossController.openPunishWindow(enemy, 1.15);
       }
 
-      const isHeavyOrKill = weapon.isHeavyFinisher || dmgMult > 1 || enemy.hp <= 0;
+      const isHeavyOrKill =
+        weaponSpec.heavyImpact || weapon.isHeavyFinisher || dmgMult > 1 || enemy.hp <= 0;
       const sx = dist > 0.001 ? dx / dist : aimDirX;
       const sy = dist > 0.001 ? dy / dist : aimDirY;
-      const kbImpulse = isHeavyOrKill ? ENEMY_KNOCKBACK_HEAVY : ENEMY_KNOCKBACK;
+      const kbImpulse =
+        (isHeavyOrKill ? ENEMY_KNOCKBACK_HEAVY : ENEMY_KNOCKBACK) * weaponSpec.knockbackMult;
       enemy.kbx += sx * kbImpulse;
       enemy.kby += sy * kbImpulse;
 

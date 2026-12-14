@@ -1833,13 +1833,14 @@ body,
 }
 
 .drawer-segmented {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  display: flex;
+  flex-wrap: wrap;
   gap: 4px;
   margin-bottom: 10px;
 }
 
 .drawer-segmented__btn {
+  flex: 1 1 92px;
   font: inherit;
   font-size: 10px;
   font-weight: 700;
@@ -2037,4 +2038,294 @@ body,
 
 .hud-tutorial__item.is-done .hud-tutorial__mark {
   color: #8ec980;
+}
+
+/* --- Ember Lance 3-pip diamond bar & compact Loadout HUD strip ------------- */
+
+.hud-ability--ember.is-empty {
+  opacity: 0.52;
+}
+
+.hud-ember-pips {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding-left: 2px;
+}
+
+.hud-ember-pip {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  transform: rotate(45deg);
+  border: 1px solid #4c5864;
+  background: rgba(12, 16, 22, 0.92);
+  box-shadow: inset 1px 1px 0 #000;
+}
+
+.hud-ember-pip.is-partial {
+  border-color: #d6b66c;
+  background: linear-gradient(135deg, #ffe49e 0 52%, rgba(18, 24, 30, 0.92) 52% 100%);
+}
+
+.hud-ember-pip.is-filled {
+  border-color: #ffe49e;
+  background: linear-gradient(135deg, #9ef6ff 0 58%, #ffe49e 58% 100%);
+  box-shadow: 0 0 5px rgba(158, 246, 255, 0.55), 1px 1px 0 #000;
+}
+
+.hud-loadout {
+  margin: 0 8px;
+  padding: 6px 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  border: 2px solid;
+  border-top-color: #0e0e0e;
+  border-left-color: #0e0e0e;
+  border-bottom-color: #4c525e;
+  border-right-color: #4c525e;
+  background: rgba(8, 10, 14, 0.92);
+  box-shadow: inset 2px 2px 0 rgba(0, 0, 0, 0.72);
+}
+
+.hud-loadout__weapon {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+
+.hud-loadout__dot {
+  flex: 0 0 7px;
+  width: 7px;
+  height: 7px;
+  background: #9cecff;
+  border: 1px solid #000;
+}
+
+.hud-loadout__name {
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  color: #e8eef6;
+  text-shadow: 1px 1px 0 #000;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hud-loadout__torch {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 4px;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  color: #848a94;
+  background: rgba(14, 15, 19, 0.9);
+  border: 1px solid #2c313b;
+}
+
+.hud-loadout__torch-key {
+  color: #aeb4be;
+}
+
+.hud-loadout__torch-icon {
+  font-size: 9px;
+  line-height: 1;
+  color: #5c626d;
+}
+
+.hud-loadout__torch.is-lit {
+  color: #ffdfa0;
+  background: rgba(54, 34, 12, 0.94);
+  border-color: #d6933d;
+  box-shadow: 0 0 6px rgba(255, 174, 74, 0.35);
+}
+
+.hud-loadout__torch.is-lit .hud-loadout__torch-key {
+  color: #ffe8b8;
+}
+
+.hud-loadout__torch.is-lit .hud-loadout__torch-icon {
+  color: #ffbe5c;
+}
+
+/* --- Arsenal & Loadout cards inside the Right-Docked Drawer ---------------- */
+
+.loadout-sublabel {
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 1.4px;
+  color: #8f9cad;
+  margin-top: 2px;
+}
+
+.loadout-card-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.loadout-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 100%;
+  padding: 8px 10px;
+  font: inherit;
+  text-align: left;
+  color: #e4e8f0;
+  background: rgba(16, 19, 26, 0.94);
+  border: 2px solid;
+  border-top-color: #4a5160;
+  border-left-color: #4a5160;
+  border-bottom-color: #0b0c10;
+  border-right-color: #0b0c10;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+
+.loadout-card:hover {
+  background: rgba(28, 34, 46, 0.96);
+  border-top-color: #7c8ca8;
+  border-left-color: #7c8ca8;
+}
+
+.loadout-card.is-equipped {
+  background: rgba(20, 34, 46, 0.96);
+  border-top-color: var(--weapon-accent, #9cecff);
+  border-left-color: var(--weapon-accent, #9cecff);
+  box-shadow: inset 3px 0 0 var(--weapon-accent, #9cecff);
+}
+
+.loadout-card--torch.is-lit {
+  background: rgba(46, 30, 14, 0.95);
+  border-top-color: #ffbe5c;
+  border-left-color: #ffbe5c;
+  box-shadow: inset 3px 0 0 #ffbe5c;
+}
+
+.loadout-card--ranged {
+  cursor: default;
+  background: rgba(12, 20, 26, 0.92);
+  border-top-color: #4c7a88;
+  border-left-color: #4c7a88;
+}
+
+.loadout-card--ranged:hover {
+  background: rgba(12, 20, 26, 0.92);
+  border-top-color: #4c7a88;
+  border-left-color: #4c7a88;
+}
+
+.loadout-card__head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.loadout-card__name {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 700;
+  color: #ffffff;
+}
+
+.loadout-card__swatch {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  background: var(--weapon-accent, #9cecff);
+  border: 1px solid #000;
+}
+
+.loadout-card__swatch--torch {
+  background: #ffbe5c;
+}
+
+.loadout-card__swatch--ember {
+  background: linear-gradient(135deg, #9ef6ff 0 55%, #ffe49e 55% 100%);
+  transform: rotate(45deg);
+}
+
+.loadout-card__badge {
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.8px;
+  padding: 2px 5px;
+  color: #d6e0ee;
+  background: rgba(8, 10, 14, 0.85);
+  border: 1px solid #3c4554;
+  white-space: nowrap;
+}
+
+.loadout-card.is-equipped .loadout-card__badge {
+  color: #ffffff;
+  border-color: var(--weapon-accent, #9cecff);
+}
+
+.loadout-card--torch.is-lit .loadout-card__badge {
+  color: #ffe4a6;
+  border-color: #ffbe5c;
+}
+
+.loadout-card__ember-pips {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.loadout-card__tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.loadout-tag {
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  padding: 1px 5px;
+  color: #c8d6e8;
+  background: rgba(8, 11, 16, 0.88);
+  border: 1px solid #2b3442;
+}
+
+.loadout-card__desc {
+  font-size: 10px;
+  line-height: 1.4;
+  color: #a6b0bf;
+}
+
+.loadout-boon-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.loadout-boon-pill {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  padding: 5px 8px;
+  font-size: 10px;
+  background: rgba(14, 24, 18, 0.85);
+  border: 1px solid #3c6048;
+  color: #cde6d0;
+}
+
+.loadout-boon-pill span {
+  color: #98b49e;
+  font-size: 9px;
+  text-align: right;
 }

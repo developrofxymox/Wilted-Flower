@@ -10,6 +10,7 @@ export type RigAnimationState =
   | 'thrust'
   | 'slam'
   | 'spiral_cast'
+  | 'ember_cast'
   | 'phase_shift'
   | 'parry'
   | 'stagger'
@@ -146,6 +147,12 @@ export interface RigAnimationParams {
   comboStep?: number;
   /** True when chaining directly from a previous strike's follow-through (zero-snap interpolation). */
   isChainedSwing?: boolean;
+  /** True when carrying an active off-hand handheld torch (raises left arm forward to light the path). */
+  holdingTorch?: boolean;
+  /** True when wielding a heavy two-handed greatsword (broad weighted stance & support-hand grip). */
+  heavyWeapon?: boolean;
+  /** True when dual-wielding twin sickles (expressive left/right alternating slashes). */
+  dualWield?: boolean;
 }
 
 export interface ArticulatedRigJoints {
@@ -157,6 +164,8 @@ export interface ArticulatedRigJoints {
   leftShoulder: THREE.Group;
   leftElbow: THREE.Group;
   leftHandSocket: THREE.Group;
+  /** Child of leftHandSocket oriented symmetrically to weaponMount for dual-wielded off-hand weapons. */
+  leftWeaponMount: THREE.Group;
   rightShoulder: THREE.Group;
   rightElbow: THREE.Group;
   rightHandSocket: THREE.Group;
@@ -979,6 +988,98 @@ export function createMoonlitOdachiModel(
   return root;
 }
 
+/**
+ * Build a broad, battle-notched glacial-blue greatsword (`#66c2ff`) backed by the
+ * shared rig geometry cache. Pre-allocated once by `Weapon` for zero-alloc swapping.
+ */
+export function createSentinelGreatswordModel(
+  bladeColor = 0x66c2ff,
+  hiltColor = 0x131820,
+  guardColor = 0xb8c8dc,
+): THREE.Group {
+  const g = getSharedRigGeometries();
+  const root = new THREE.Group();
+  root.name = 'weapon_sentinel_greatsword';
+
+  const bladeMat = createVibrantBladeMaterial(bladeColor, 0.56);
+  const guardMat = new THREE.MeshStandardMaterial({
+    color: guardColor,
+    roughness: 0.36,
+    metalness: 0.42,
+    flatShading: true,
+  });
+  const hiltMat = new THREE.MeshStandardMaterial({
+    color: hiltColor,
+    roughness: 0.82,
+    metalness: 0.14,
+    flatShading: true,
+  });
+
+  const add = (
+    geo: THREE.BufferGeometry,
+    mat: THREE.Material,
+    isBlade = false,
+    sx = 1,
+    sy = 1,
+    sz = 1,
+  ): void => {
+    const m = new THREE.Mesh(geo, mat);
+    m.scale.set(sx, sy, sz);
+    m.castShadow = true;
+    m.userData.sharedGeometry = true;
+    if (isBlade) m.userData.isBlade = true;
+    root.add(m);
+  };
+
+  add(g.odachiPommel, guardMat, false, 1.24, 1.24, 1.24);
+  add(g.odachiGrip, hiltMat, false, 1.16, 1.08, 1.16);
+  add(g.notchedGreatswordGuard, guardMat);
+  add(g.notchedGreatswordBlade, bladeMat, true);
+  add(g.notchedGreatswordFuller, hiltMat);
+
+  return root;
+}
+
+/**
+ * Build a curved pale jade-silver sickle (`#88f2c4`) backed by the shared rig geometry cache.
+ * Pass `mirrored = true` for the left-hand off-hand sickle so both hooks curve symmetrically.
+ */
+export function createAshSickleModel(
+  bladeColor = 0x88f2c4,
+  hiltColor = 0x131820,
+  mirrored = false,
+): THREE.Group {
+  const g = getSharedRigGeometries();
+  const root = new THREE.Group();
+  root.name = mirrored ? 'weapon_ash_sickle_left' : 'weapon_ash_sickle_right';
+
+  const bladeMat = createVibrantBladeMaterial(bladeColor, 0.54);
+  const hiltMat = new THREE.MeshStandardMaterial({
+    color: hiltColor,
+    roughness: 0.80,
+    metalness: 0.16,
+    flatShading: true,
+  });
+
+  const handle = new THREE.Mesh(g.sickleHandle, hiltMat);
+  handle.scale.set(1.12, 1.18, 1.12);
+  handle.castShadow = true;
+  handle.userData.sharedGeometry = true;
+  root.add(handle);
+
+  const blade = new THREE.Mesh(g.sickleBlade, bladeMat);
+  blade.scale.set(1.26, 1.32, 1.18);
+  if (mirrored) {
+    blade.rotation.y = Math.PI;
+  }
+  blade.castShadow = true;
+  blade.userData.sharedGeometry = true;
+  blade.userData.isBlade = true;
+  root.add(blade);
+
+  return root;
+}
+
 // ============================================================================
 // ARTICULATED RIG CONTROLLER (ZERO PER-FRAME ALLOCATIONS)
 // ============================================================================
@@ -1428,7 +1529,11 @@ export class ArticulatedRig {
     // Base idle / run targets: blade held low and slightly angled at the right side.
     const baseHunch = this.style.hunchPitch ?? 0;
     const isHeavyGreatsword =
-      this.style.weaponStyle === 'notched_greatsword' || this.style.weaponStyle === 'greatsword';
+      params.heavyWeapon === true ||
+      this.style.weaponStyle === 'notched_greatsword' ||
+      this.style.weaponStyle === 'greatsword';
+    const isDualWield = params.dualWield === true;
+    const isHoldingTorch = params.holdingTorch === true;
     let tPitch = baseHunch + (0.04 + idleBreath * 0.025) * (1 - rb) + 0.22 * rb;
     let tYaw = -pelvisYaw - swing * 0.15 * rb;
     let tRoll = -swing * 0.04 * rb;
@@ -1439,6 +1544,26 @@ export class ArticulatedRig {
     let lsY = 0.0;
     let lsZ = 0.14 * (1 - rb) + 0.10 * rb;
     let leX = -Math.max(0, -Math.sin(this.stridePhase - 0.75)) * 0.65 * rb - 0.24;
+
+    if (isHoldingTorch) {
+      // Carry the lit torch visibly aloft in front-left, bobbing gently with stride.
+      lsX = -0.78 + swing * 0.12 * rb;
+      lsY = -0.14;
+      lsZ = 0.24;
+      leX = -0.58 - 0.08 * rb;
+    } else if (isHeavyGreatsword && params.heavyWeapon === true) {
+      // Support hand angled across front toward the heavy two-handed greatsword hilt.
+      lsX = -0.44 - swing * 0.14 * rb;
+      lsY = -0.42;
+      lsZ = -0.06;
+      leX = -0.64;
+    } else if (isDualWield) {
+      // Agile dual-wield ready stance: both curved sickles poised low & wide.
+      lsX = -0.22 + swing * 0.34 * rb;
+      lsY = 0.18;
+      lsZ = 0.24;
+      leX = -0.44 - 0.14 * rb;
+    }
 
     // Right arm carries the blade low and slightly angled forward-right in idle/run
     // (heavy greatswords rest lower & broader across the stance for unmistakable weight).
@@ -1668,6 +1793,19 @@ export class ArticulatedRig {
         lsY = lerp(-dir * 0.30, dir * 0.32, torsoU);
         lsZ = lerp(0.42, 0.34, torsoU);
         leX = lerp(-0.74, -0.28, torsoU);
+        if (isDualWield && dir < 0) {
+          // Alternating left-hand sickle sweep: snap left arm across the horizontal strike plane!
+          lsX = lerp(-1.32, -0.96, armU) - sweepPeak * 0.14;
+          lsY = lerp(0.92, -1.08, armU);
+          lsZ = lerp(0.86, -0.22, armU);
+          leX = lerp(-0.56, -0.14, armU);
+        } else if (isHoldingTorch) {
+          // Keep the lit off-hand torch steady and clear of the sweeping right-hand blade.
+          lsX = -0.64;
+          lsY = -0.22;
+          lsZ = 0.38;
+          leX = -0.52;
+        }
         cloakExtraPitch = 0.36 * sweepPeak;
         cloakExtraYaw = lerp(-dir * 0.38, dir * 0.58, torsoU);
         targetTailFlare = 0.85 * sweepPeak;
@@ -1831,6 +1969,26 @@ export class ArticulatedRig {
       cloakExtraPitch = 0.44 * raiseBlend;
       cloakExtraYaw = -sway * 0.36;
       targetTailFlare = 0.62 * raiseBlend;
+    } else if (state === 'ember_cast') {
+      // Punchy 0.12s ranged Ember Lance cast snap: thrusts casting arm forward cleanly without locking legs.
+      poseDamp = dampActive;
+      const snap = Math.sin(clamp(progress, 0, 1) * Math.PI);
+      tPitch = baseHunch + 0.16 * snap + 0.14 * rb;
+      tYaw = -pelvisYaw * 0.45 - 0.28 * snap;
+      tRoll = -0.06 * snap;
+      hYaw = 0.24 * snap;
+
+      lsX = lerp(isHoldingTorch ? -0.78 : -0.12, -1.52, snap);
+      lsY = lerp(isHoldingTorch ? -0.14 : 0.0, 0.16, snap);
+      lsZ = lerp(0.24, 0.08, snap);
+      leX = lerp(-0.52, -0.06, snap);
+
+      rsX = lerp(-0.22, 0.26, snap);
+      rsY = lerp(-0.14, -0.34, snap);
+      rsZ = lerp(-0.18, -0.32, snap);
+      reX = lerp(-0.36, -0.46, snap);
+      cloakExtraPitch = 0.24 * snap;
+      cloakExtraYaw = -0.26 * snap;
     } else if (state === 'phase_shift') {
       // Dramatic 0.85s phase transition: gather inward (0..0.35), erupt arms wide (0.35..1.0).
       poseDamp = dampMed;
@@ -2418,6 +2576,13 @@ export function createArticulatedRig(
   weaponMount.rotation.x = Math.PI;
   rightArm.handSocket.add(weaponMount);
 
+  // Symmetric left-hand weapon mount inside leftHandSocket for dual-wielded off-hand blades.
+  const leftWeaponMount = new THREE.Group();
+  leftWeaponMount.name = 'leftWeaponMount';
+  leftWeaponMount.position.set(-0.01, -0.02, 0.04);
+  leftWeaponMount.rotation.x = Math.PI;
+  leftArm.handSocket.add(leftWeaponMount);
+
   // Pre-allocated blade base/tip trail anchors riding directly with weaponMount.
   const bladeBaseAnchor = new THREE.Object3D();
   bladeBaseAnchor.position.set(0, 0, -0.44); // Base of blade in weaponMount space (points +Z in world)
@@ -2825,6 +2990,7 @@ export function createArticulatedRig(
     leftShoulder: leftArm.shoulder,
     leftElbow: leftArm.elbow,
     leftHandSocket: leftArm.handSocket,
+    leftWeaponMount,
     rightShoulder: rightArm.shoulder,
     rightElbow: rightArm.elbow,
     rightHandSocket: rightArm.handSocket,

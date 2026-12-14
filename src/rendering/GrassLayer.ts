@@ -483,6 +483,8 @@ const GRASS_FRAGMENT_SHADER = /* glsl */ `
   uniform vec3 uAmbientTintColor;
   uniform float uPlayerAuraIntensity;
   uniform float uLocalShadowLift;
+  uniform float uUnifiedFoliage;
+  uniform vec4 uTorchLight;
 
   uniform sampler2D uDirShadowMap;
   uniform mat4 uDirShadowMatrix;
@@ -529,7 +531,8 @@ const GRASS_FRAGMENT_SHADER = /* glsl */ `
   void main() {
     vec2 atlasUv = vec2((vGlyphIdx + vUv.x) / uGlyphCount, vUv.y);
     float a = texture2D(uGlyphTex, atlasUv).a;
-    if (a < 0.44) discard;
+    float discardThresh = uUnifiedFoliage > 0.5 ? 0.30 : 0.44;
+    if (a < discardThresh) discard;
 
     // Combine real directional shadow map (trees, canopies, buildings, pillars) with soft dark spots.
     // Keep directional cast shadows authoritative right up to the player's feet: cap localShadowLift
@@ -553,7 +556,16 @@ const GRASS_FRAGMENT_SHADER = /* glsl */ `
       vGustSheen * 0.16 * effectiveShadow +
       vPlayerAura * uPlayerAuraIntensity * 0.12 * auraShadowMask
     );
-    gl_FragColor = vec4(ink, 1.0);
+    if (uTorchLight.w > 0.001) {
+      float tDist = length(vWorldPos - uTorchLight.xyz);
+      float tAtten = pow(clamp(1.0 - tDist / 17.0, 0.0, 1.0), 1.65) * uTorchLight.w;
+      vec3 torchWarm = vec3(1.0, 0.68, 0.29);
+      ink += (bladeCol * 0.55 + vec3(0.24, 0.16, 0.06)) * torchWarm * (tAtten * 0.92);
+    }
+    // In Unified ASCII Foliage mode, tag grass pixels with alpha = 0.70 so AsciiPostProcess
+    // distinguishes grass from 1.0-alpha wildflowers cleanly with zero extra render passes.
+    float outAlpha = uUnifiedFoliage > 0.5 ? 0.70 : 1.0;
+    gl_FragColor = vec4(ink, outAlpha);
   }
 `;
 
@@ -721,6 +733,7 @@ const FLOWER_FRAGMENT_SHADER = /* glsl */ `
   uniform sampler2D uGlyphTex;
   uniform float uGlyphCount;
   uniform float uLocalShadowLift;
+  uniform vec4 uTorchLight;
   uniform sampler2D uDirShadowMap;
   uniform mat4 uDirShadowMatrix;
   uniform vec2 uDirShadowMapSize;
@@ -768,6 +781,11 @@ const FLOWER_FRAGMENT_SHADER = /* glsl */ `
     float effectiveShadow = min(1.0, dirShadow + (1.0 - dirShadow) * shadowLiftCap);
     float shadowMult = mix(0.45, 1.0, effectiveShadow);
     vec3 outCol = vCol * shadowMult;
+    if (uTorchLight.w > 0.001) {
+      float tDist = length(vWorldPos - uTorchLight.xyz);
+      float tAtten = pow(clamp(1.0 - tDist / 17.0, 0.0, 1.0), 1.65) * uTorchLight.w;
+      outCol += vec3(1.0, 0.68, 0.29) * (tAtten * 0.52);
+    }
     // Clamp blossom luminance safely <= 1.05 luma so flower pops read crisply without bloom blowout.
     float fLum = dot(outCol, vec3(0.299, 0.587, 0.114));
     if (fLum > 1.05) {
@@ -923,6 +941,8 @@ export class GrassLayer implements IRenderLayer {
         uPlayerAuraRadius: { value: cfg.playerAuraRadius },
         uPlayerAuraIntensity: { value: cfg.playerAuraIntensity },
         uLocalShadowLift: { value: cfg.localShadowLift },
+        uUnifiedFoliage: { value: cfg.asciiUnifiedFoliage ? 1.0 : 0.0 },
+        uTorchLight: { value: new THREE.Vector4(0, 1.38, 0, 0) },
         uDirShadowMap: { value: this.fallbackShadowTex },
         uDirShadowMatrix: { value: new THREE.Matrix4() },
         uDirShadowMapSize: { value: new THREE.Vector2(2048, 2048) },
@@ -1044,6 +1064,7 @@ export class GrassLayer implements IRenderLayer {
         uFlowerDensity: { value: flowerDensity },
         uPlayerAuraRadius: { value: cfg.playerAuraRadius },
         uLocalShadowLift: { value: cfg.localShadowLift },
+        uTorchLight: { value: new THREE.Vector4(0, 1.38, 0, 0) },
         uDirShadowMap: { value: this.fallbackShadowTex },
         uDirShadowMatrix: { value: new THREE.Matrix4() },
         uDirShadowMapSize: { value: new THREE.Vector2(2048, 2048) },
@@ -1227,6 +1248,7 @@ export class GrassLayer implements IRenderLayer {
     this.material.uniforms.uPlayerAuraRadius.value = config.playerAuraRadius;
     this.material.uniforms.uPlayerAuraIntensity.value = config.playerAuraIntensity;
     this.material.uniforms.uLocalShadowLift.value = config.localShadowLift;
+    this.material.uniforms.uUnifiedFoliage.value = config.asciiUnifiedFoliage ? 1.0 : 0.0;
 
     this.flowerMaterial.uniforms.uWindSpeed.value = config.windSpeed;
     this.flowerMaterial.uniforms.uGrassFineness.value = config.grassFineness;
@@ -1264,6 +1286,12 @@ export class GrassLayer implements IRenderLayer {
     }
     this.material.uniforms.uGrassActorCount.value = clamped;
     this.flowerMaterial.uniforms.uGrassActorCount.value = clamped;
+  }
+
+  /** Sync dynamic handheld torch world position & flicker intensity (`0` when stowed, zero allocs). */
+  public setTorchLight(wx: number, wy: number, wz: number, strength: number): void {
+    (this.material.uniforms.uTorchLight.value as THREE.Vector4).set(wx, wy, wz, strength);
+    (this.flowerMaterial.uniforms.uTorchLight.value as THREE.Vector4).set(wx, wy, wz, strength);
   }
 
   public update(ctx: FrameContext): void {

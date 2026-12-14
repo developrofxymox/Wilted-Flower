@@ -18,6 +18,11 @@ import {
   type V2RenderConfig,
   type WaterMode,
 } from '../rendering/V2RenderConfig';
+import {
+  PLAYER_WEAPON_ORDER,
+  PLAYER_WEAPONS,
+  type PlayerWeaponId,
+} from '../rendering/Weapon';
 
 export type DrawerTab = 'colors' | 'renderer' | 'levels' | 'controls';
 export type LegacyTab = 'gear' | 'quests' | 'settings' | 'assets';
@@ -54,6 +59,11 @@ export interface CustomLevelListItem {
   name: string;
 }
 
+export interface ClaimedBoonView {
+  name: string;
+  description: string;
+}
+
 export interface ModalServices {
   getTuning(): PlaytestTuning;
   setMaxHealth(v: number): void;
@@ -61,6 +71,13 @@ export interface ModalServices {
   setHealthRegen(v: number): void;
   setStaminaRegen(v: number): void;
   resetStats(): void;
+  getEquippedWeaponId(): PlayerWeaponId;
+  equipWeapon(id: PlayerWeaponId): void;
+  isTorchActive(): boolean;
+  toggleTorch(): void;
+  getEmberCharges(): number;
+  getEmberMaxCharges(): number;
+  getClaimedBoons(): ReadonlyArray<ClaimedBoonView>;
   getCustomAssets(): CustomPngAsset[];
   registerPng(asset: CustomPngAsset): void;
   deletePng(id: string): void;
@@ -120,6 +137,7 @@ const ASCII_STYLE_MODES: ReadonlyArray<{ id: AsciiStyleMode; label: string; hint
   { id: 'edge_ink', label: 'Edge Ink', hint: '3x3 Sobel directional / \\ | _ contours over lit fill' },
   { id: 'material_ramps', label: 'Materials', hint: 'Surface-routed stone, foliage, wave & character ramps' },
   { id: 'bold_terminal', label: 'Terminal', hint: 'Crisp terminal ink with edges, stepped tones & cell breathing room' },
+  { id: 'alphanumeric_ink', label: 'Alpha Ink', hint: 'Rich monospace alphanumeric ramp (rsvczdbpq8BMQ#W@) with world-locked glyph variation' },
 ];
 
 const COLOR_SECTIONS: ReadonlyArray<{ title: string; fields: ReadonlyArray<ColorFieldSpec> }> = [
@@ -188,7 +206,7 @@ export class InventoryModal {
   private readonly world: WorldBindings;
   private readonly services: ModalServices;
 
-  private activeTab: DrawerTab = 'colors';
+  private activeTab: DrawerTab = 'levels';
   private visible = false;
   private copyResetTimer: number | null = null;
   private listeningAction: KeybindAction | null = null;
@@ -301,9 +319,9 @@ export class InventoryModal {
     const tabs = document.createElement('div');
     tabs.className = 'inventory-modal__tabs';
     tabs.append(
+      this.makeTab('levels', 'Loadout'),
       this.makeTab('colors', 'Colors'),
       this.makeTab('renderer', 'Renderer'),
-      this.makeTab('levels', 'Levels'),
       this.makeTab('controls', 'Controls'),
     );
 
@@ -739,17 +757,51 @@ export class InventoryModal {
       styleSlidersGrid.appendChild(row);
     }
 
-    // Cell Scale / Density (0.85 – 1.65)
+    // Glyph Jitter (0.0 – 0.30, world-locked per-cell luminance variation for Alpha Ink)
     {
       const row = document.createElement('div');
       row.className = 'inventory-modal__stat-slider';
-      row.style.gridColumn = '1 / -1';
+      row.title = 'World-locked per-cell glyph variation (double-click to reset)';
+      const head = document.createElement('div');
+      head.className = 'inventory-modal__stat-slider-head';
+      const labelEl = document.createElement('span');
+      labelEl.className = 'inventory-modal__stat-slider-label';
+      labelEl.textContent = 'Glyph Jitter';
+      const valueEl = document.createElement('span');
+      valueEl.className = 'inventory-modal__stat-slider-value';
+      valueEl.textContent = cfg.asciiGlyphJitter.toFixed(2);
+      head.append(labelEl, valueEl);
+      const input = document.createElement('input');
+      input.type = 'range';
+      input.min = '0';
+      input.max = '0.30';
+      input.step = '0.01';
+      input.value = String(cfg.asciiGlyphJitter);
+      input.addEventListener('input', () => {
+        const next = Number(input.value);
+        valueEl.textContent = next.toFixed(2);
+        this.world.setRenderConfig({ asciiGlyphJitter: next });
+      });
+      input.addEventListener('dblclick', () => {
+        const defVal = levelDefaults.asciiGlyphJitter;
+        input.value = String(defVal);
+        valueEl.textContent = defVal.toFixed(2);
+        this.world.setRenderConfig({ asciiGlyphJitter: defVal });
+      });
+      row.append(head, input);
+      styleSlidersGrid.appendChild(row);
+    }
+
+    // Cell Scale / Density (0.85 – 1.85)
+    {
+      const row = document.createElement('div');
+      row.className = 'inventory-modal__stat-slider';
       row.title = 'Double-click slider to reset to level default';
       const head = document.createElement('div');
       head.className = 'inventory-modal__stat-slider-head';
       const labelEl = document.createElement('span');
       labelEl.className = 'inventory-modal__stat-slider-label';
-      labelEl.textContent = 'Cell Scale / Density';
+      labelEl.textContent = 'Cell Scale';
       const valueEl = document.createElement('span');
       valueEl.className = 'inventory-modal__stat-slider-value';
       valueEl.textContent = `${cfg.asciiCellScale.toFixed(2)}x`;
@@ -757,7 +809,7 @@ export class InventoryModal {
       const input = document.createElement('input');
       input.type = 'range';
       input.min = '0.85';
-      input.max = '1.65';
+      input.max = '1.85';
       input.step = '0.05';
       input.value = String(cfg.asciiCellScale);
       input.addEventListener('input', () => {
@@ -776,6 +828,31 @@ export class InventoryModal {
     }
 
     styleCard.appendChild(styleSlidersGrid);
+
+    // Unified ASCII Trees & Grass toggle (routes grass, wildflowers & spire trees through the monospace grid)
+    {
+      let unifiedOn = cfg.asciiUnifiedFoliage;
+      const toggleBtn = document.createElement('button');
+      toggleBtn.type = 'button';
+      toggleBtn.className = 'inventory-modal__toggle';
+      toggleBtn.title = 'Route grass blades, wildflowers & spire pine canopies through the unified monospace ASCII grid';
+      const labelSpan = document.createElement('span');
+      labelSpan.className = 'inventory-modal__toggle-label';
+      labelSpan.textContent = 'Unified ASCII Trees & Grass';
+      const stateSpan = document.createElement('span');
+      stateSpan.className = `inventory-modal__toggle-state ${unifiedOn ? 'is-on' : 'is-off'}`;
+      stateSpan.textContent = unifiedOn ? 'ON' : 'OFF';
+      toggleBtn.append(labelSpan, stateSpan);
+      toggleBtn.addEventListener('click', () => {
+        unifiedOn = !unifiedOn;
+        stateSpan.textContent = unifiedOn ? 'ON' : 'OFF';
+        stateSpan.classList.toggle('is-on', unifiedOn);
+        stateSpan.classList.toggle('is-off', !unifiedOn);
+        this.world.setRenderConfig({ asciiUnifiedFoliage: unifiedOn });
+      });
+      styleCard.appendChild(toggleBtn);
+    }
+
     wrap.appendChild(styleCard);
 
     // Atmosphere mode selects card
@@ -917,6 +994,119 @@ export class InventoryModal {
     const wrap = document.createElement('div');
     wrap.className = 'drawer-section';
 
+    // 0. Arsenal & Loadout (Main Hand, Off-Hand Torch, Ranged Ember Lance)
+    const loadoutCard = document.createElement('div');
+    loadoutCard.className = 'drawer-card';
+    const loadoutTitle = document.createElement('div');
+    loadoutTitle.className = 'drawer-card__title';
+    loadoutTitle.textContent = 'Arsenal & Loadout';
+    loadoutCard.appendChild(loadoutTitle);
+
+    const binds = this.settings.getKeybinds();
+    const activeWeaponId = this.services.getEquippedWeaponId();
+    const torchOn = this.services.isTorchActive();
+    const emberCharges = this.services.getEmberCharges();
+    const emberMax = this.services.getEmberMaxCharges();
+
+    // Main Hand — 3 clickable weapon cards
+    const mhLabel = document.createElement('div');
+    mhLabel.className = 'loadout-sublabel';
+    mhLabel.textContent = 'MAIN HAND';
+    loadoutCard.appendChild(mhLabel);
+
+    const weaponList = document.createElement('div');
+    weaponList.className = 'loadout-card-list';
+    for (const id of PLAYER_WEAPON_ORDER) {
+      const spec = PLAYER_WEAPONS[id];
+      const isEquipped = id === activeWeaponId;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `loadout-card${isEquipped ? ' is-equipped' : ''}`;
+      btn.style.setProperty('--weapon-accent', spec.accentCss);
+      btn.innerHTML =
+        `<div class="loadout-card__head">` +
+        `<span class="loadout-card__name"><span class="loadout-card__swatch"></span>${spec.name}</span>` +
+        `<span class="loadout-card__badge">${isEquipped ? 'EQUIPPED' : spec.gripLabel}</span>` +
+        `</div>` +
+        `<div class="loadout-card__tags">` +
+        `<span class="loadout-tag">${spec.speedTag}</span>` +
+        `<span class="loadout-tag">${spec.reachTag}</span>` +
+        `<span class="loadout-tag">${spec.damageTag}</span>` +
+        `</div>` +
+        `<div class="loadout-card__desc">${spec.description}</div>`;
+      btn.addEventListener('click', () => {
+        this.services.equipWeapon(id);
+        this.render();
+      });
+      weaponList.appendChild(btn);
+    }
+    loadoutCard.appendChild(weaponList);
+
+    // Off-Hand — Handheld Torch [T] toggle card
+    const ohLabel = document.createElement('div');
+    ohLabel.className = 'loadout-sublabel';
+    ohLabel.textContent = 'OFF-HAND';
+    loadoutCard.appendChild(ohLabel);
+
+    const torchKey = formatKeyCode(binds.torch);
+    const torchBtn = document.createElement('button');
+    torchBtn.type = 'button';
+    torchBtn.className = `loadout-card loadout-card--torch${torchOn ? ' is-lit' : ''}`;
+    torchBtn.innerHTML =
+      `<div class="loadout-card__head">` +
+      `<span class="loadout-card__name"><span class="loadout-card__swatch loadout-card__swatch--torch"></span>Handheld Torch [${torchKey}]</span>` +
+      `<span class="loadout-card__badge">${torchOn ? 'LIT · WARM LIGHT' : 'STOWED'}</span>` +
+      `</div>` +
+      `<div class="loadout-card__desc">Casts flickering amber light across ruins, grass & crypts. Auto-swaps to Moonlit Blade from 2H/Dual and restores on stow.</div>`;
+    torchBtn.addEventListener('click', () => {
+      this.services.toggleTorch();
+      this.render();
+    });
+    loadoutCard.appendChild(torchBtn);
+
+    // Ranged — Ember Lance [Q] quick-reference card
+    const rangedLabel = document.createElement('div');
+    rangedLabel.className = 'loadout-sublabel';
+    rangedLabel.textContent = 'RANGED ABILITY';
+    loadoutCard.appendChild(rangedLabel);
+
+    const lanceKey = formatKeyCode(binds.radiant);
+    const fullEmber = Math.floor(emberCharges + 1e-4);
+    let pipHtml = '';
+    for (let i = 0; i < emberMax; i++) {
+      const cls = i < fullEmber ? 'is-filled' : i === fullEmber && emberCharges - fullEmber >= 0.25 ? 'is-partial' : '';
+      pipHtml += `<span class="hud-ember-pip ${cls}"></span>`;
+    }
+    const lanceCard = document.createElement('div');
+    lanceCard.className = 'loadout-card loadout-card--ranged';
+    lanceCard.innerHTML =
+      `<div class="loadout-card__head">` +
+      `<span class="loadout-card__name"><span class="loadout-card__swatch loadout-card__swatch--ember"></span>Ember Lance [${lanceKey}]</span>` +
+      `<span class="loadout-card__ember-pips">${pipHtml}<span class="loadout-card__badge">${fullEmber}/${emberMax}</span></span>` +
+      `</div>` +
+      `<div class="loadout-card__desc">3 solar-cyan lance charges. Refills +0.35 on melee hit, +1.0 on Parry, and full at Ember Braziers. Shatters clones in 1 hit & damages Sun-Banners.</div>`;
+    loadoutCard.appendChild(lanceCard);
+
+    // Active Run Boons (if any claimed)
+    const boons = this.services.getClaimedBoons();
+    if (boons.length > 0) {
+      const boonLabel = document.createElement('div');
+      boonLabel.className = 'loadout-sublabel';
+      boonLabel.textContent = `ACTIVE RUN BOONS (${boons.length})`;
+      loadoutCard.appendChild(boonLabel);
+      const boonList = document.createElement('div');
+      boonList.className = 'loadout-boon-list';
+      for (const b of boons) {
+        const pill = document.createElement('div');
+        pill.className = 'loadout-boon-pill';
+        pill.innerHTML = `<strong>${b.name}</strong><span>${b.description}</span>`;
+        boonList.appendChild(pill);
+      }
+      loadoutCard.appendChild(boonList);
+    }
+
+    wrap.appendChild(loadoutCard);
+
     // 1. Quick 1-5 Level Jump
     const levelCard = document.createElement('div');
     levelCard.className = 'drawer-card';
@@ -971,10 +1161,11 @@ export class InventoryModal {
     gearCard.appendChild(gearTitle);
 
     const totals = this.inventory.getCombatStats();
+    const activeWeaponSpec = PLAYER_WEAPONS[activeWeaponId];
     const statsBar = document.createElement('div');
     statsBar.className = 'inventory-modal__stats';
     statsBar.append(
-      this.statCell('ATK', totals.swordDamage),
+      this.statCell('ATK', Math.round(20 * activeWeaponSpec.damageMult)),
       this.statCell('DEF', `${Math.round(totals.damageReduction * 100)}%`),
       this.statCell('HP+', totals.bonusMaxHp),
       this.statCell('STM+', totals.bonusMaxStamina),
@@ -982,10 +1173,9 @@ export class InventoryModal {
     );
     gearCard.appendChild(statsBar);
 
-    const weapon = this.inventory.equippedWeapon;
     const armor = this.inventory.equippedArmor;
     const equippedRows: ReadonlyArray<{ label: string; name: string; desc: string }> = [
-      { label: 'WEAPON', name: weapon.name, desc: weapon.description },
+      { label: 'WEAPON', name: activeWeaponSpec.name, desc: activeWeaponSpec.description },
       { label: 'ARMOR', name: armor.name, desc: armor.description },
     ];
     for (const eq of equippedRows) {

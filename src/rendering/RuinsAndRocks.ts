@@ -120,14 +120,104 @@ function configureAntialiasedNormalMap(mat: THREE.MeshStandardMaterial): void {
 /**
  * Apply the locked V2.2 tonal compression (~0.16 readable dark floor, ~0.72 highlight shoulder,
  * damped further on bright upward-facing arena floor/dais surfaces to prevent ASCII cell shudder)
- * so ruins, pillars, arena slabs, and river boulders render with crisp, steady relief.
+ * plus two-octave world-space stone-weathering variation on flat stone tops, flagstones,
+ * pillar caps, and wall parapets (matching WorldModelsLayer's shared program cache key).
  */
 function applyV2TonalCompression(mat: THREE.MeshStandardMaterial): void {
+  if (mat.userData.v2TonalPatched) return;
+  mat.userData.v2TonalPatched = true;
   const prevCompile = mat.onBeforeCompile;
   const prevKey = mat.customProgramCacheKey;
-  mat.customProgramCacheKey = () => `${prevKey.call(mat)}|v22-ruin-tonal-lod-v2`;
+  mat.customProgramCacheKey = () => `${prevKey.call(mat)}|v22-asset-tonal-lod-v3-0.72`;
   mat.onBeforeCompile = (shader, renderer) => {
     prevCompile.call(mat, shader, renderer);
+
+    if (!shader.vertexShader.includes('vV22WorldPos')) {
+      shader.vertexShader = shader.vertexShader.replace(
+        '#include <common>',
+        `#include <common>
+        varying vec3 vV22WorldPos;
+        varying vec3 vV22WorldNormal;`,
+      );
+      shader.vertexShader = shader.vertexShader.replace(
+        '#include <beginnormal_vertex>',
+        `#include <beginnormal_vertex>
+        vec3 v22TonalNormLocal = objectNormal;
+        #ifdef USE_INSTANCING
+          v22TonalNormLocal = mat3( instanceMatrix ) * v22TonalNormLocal;
+        #endif
+        vV22WorldNormal = normalize( mat3( modelMatrix ) * v22TonalNormLocal );`,
+      );
+      shader.vertexShader = shader.vertexShader.replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+        vec4 v22TonalInstPos = vec4(transformed, 1.0);
+        #ifdef USE_INSTANCING
+          v22TonalInstPos = instanceMatrix * v22TonalInstPos;
+        #endif
+        vV22WorldPos = (modelMatrix * v22TonalInstPos).xyz;`,
+      );
+    }
+
+    if (!shader.fragmentShader.includes('vV22WorldPos')) {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <common>',
+        `#include <common>
+        varying vec3 vV22WorldPos;
+        varying vec3 vV22WorldNormal;`,
+      );
+    }
+
+    if (!shader.fragmentShader.includes('v22StoneWeather')) {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <common>',
+        `#include <common>
+        float v22StoneHash(vec2 p) {
+          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+        }
+        float v22StoneNoise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(v22StoneHash(i), v22StoneHash(i + vec2(1.0, 0.0)), f.x),
+            mix(v22StoneHash(i + vec2(0.0, 1.0)), v22StoneHash(i + vec2(1.0, 1.0)), f.x),
+            f.y
+          );
+        }
+        float v22StoneWeather(vec2 xz) {
+          float o1 = v22StoneNoise(xz * 0.44 + vec2(3.7, -2.1));
+          float o2 = v22StoneNoise(xz * 1.18 + vec2(-5.3, 8.9));
+          return (o1 * 0.62 + o2 * 0.38) * 2.0 - 1.0;
+        }`,
+      );
+    }
+
+    const weatherAlbedoSnippet = `
+      {
+        float v22WeatherUp = smoothstep(0.65, 0.90, normalize(vV22WorldNormal).y);
+        float v22WeatherWeight = mix(0.35, 1.0, v22WeatherUp);
+        vec2 v22WeatherCoord = vV22WorldPos.xz + vec2(vV22WorldPos.y * 0.22, -vV22WorldPos.y * 0.17) * (1.0 - v22WeatherUp);
+        float v22WeatherN = v22StoneWeather(v22WeatherCoord);
+        diffuseColor.rgb *= (1.0 + v22WeatherN * 0.16 * v22WeatherWeight);
+        float v22AlbedoLuma = dot(diffuseColor.rgb, vec3(0.299, 0.587, 0.114));
+        if (v22AlbedoLuma > 1.05) {
+          diffuseColor.rgb *= 1.05 / max(v22AlbedoLuma, 0.0001);
+        }
+      }
+    `;
+    if (shader.fragmentShader.includes('#include <alphamap_fragment>')) {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <alphamap_fragment>',
+        `${weatherAlbedoSnippet}\n#include <alphamap_fragment>`,
+      );
+    } else if (shader.fragmentShader.includes('#include <color_fragment>')) {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <color_fragment>',
+        `#include <color_fragment>\n${weatherAlbedoSnippet}`,
+      );
+    }
+
     const snippet = `
       {
         vec3 assetCol = max(outgoingLight, vec3(0.0));
@@ -136,7 +226,10 @@ function applyV2TonalCompression(mat: THREE.MeshStandardMaterial): void {
         assetCol = max(assetCol, shadowFloor);
         assetCol = assetCol / (vec3(1.0) + assetCol * 0.55);
         float assetUpFace = smoothstep(0.75, 0.92, normalize(vV22WorldNormal).y);
-        float lumaCap = mix(0.72, 0.58, assetUpFace);
+        float capUpW = smoothstep(0.65, 0.90, normalize(vV22WorldNormal).y);
+        float capWeatherN = v22StoneWeather(vV22WorldPos.xz + vec2(vV22WorldPos.y * 0.22, -vV22WorldPos.y * 0.17) * (1.0 - capUpW));
+        float capWeatherMul = 1.0 + capWeatherN * 0.14 * mix(0.35, 1.0, capUpW);
+        float lumaCap = min(1.05, mix(0.72, 0.58, assetUpFace) * capWeatherMul);
         float assetLuma = dot(assetCol, vec3(0.299, 0.587, 0.114));
         if (assetLuma > lumaCap) {
           assetCol *= lumaCap / max(assetLuma, 0.001);

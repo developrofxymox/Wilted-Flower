@@ -3,13 +3,20 @@ import { getLevelDefinition } from '../world/LevelDefinitions';
 export type FogMode = 'micro-ascii' | 'fine-ascii' | 'smooth';
 export type GridLockMode = 'entity-world' | 'screen';
 export type WaterMode = 'true-ascii' | 'hybrid';
-export type AsciiStyleMode = 'classic_fine' | 'edge_ink' | 'material_ramps' | 'bold_terminal';
+export type AsciiStyleMode =
+  | 'classic_fine'
+  | 'edge_ink'
+  | 'material_ramps'
+  | 'bold_terminal'
+  | 'alphanumeric_ink';
 
 export interface V2RenderConfig {
   asciiStyleMode: AsciiStyleMode;
   asciiEdgeStrength: number;
   asciiToneSteps: number;
   asciiCellScale: number;
+  asciiGlyphJitter: number;
+  asciiUnifiedFoliage: boolean;
   worldCellSize: number;
   charDensity: number;
   groundDensity: number;
@@ -56,6 +63,8 @@ export const V2_RENDER_DEFAULTS: Readonly<V2RenderConfig> = {
   asciiEdgeStrength: 0.55,
   asciiToneSteps: 0,
   asciiCellScale: 1.0,
+  asciiGlyphJitter: 0.12,
+  asciiUnifiedFoliage: false,
   worldCellSize: 4,
   charDensity: 2,
   groundDensity: 1.5,

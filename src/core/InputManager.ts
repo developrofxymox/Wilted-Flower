@@ -44,6 +44,7 @@ export class InputManager implements IInputManager {
   private dashQueued = false;
   private interactQueued = false;
   private lightAbilityQueued = false;
+  private torchQueued = false;
   private cancelQueued = false;
   private inventoryQueued = false;
   private healQueued = false;
@@ -94,6 +95,10 @@ export class InputManager implements IInputManager {
     }
     if (code === b.radiant) {
       this.lightAbilityQueued = true;
+      matched = true;
+    }
+    if (code === b.torch) {
+      this.torchQueued = true;
       matched = true;
     }
     if (code === b.heal) {
@@ -312,10 +317,17 @@ export class InputManager implements IInputManager {
     return value;
   }
 
-  /** True once per light-ability press (default Q), then cleared. */
+  /** True once per Ember Lance press (default Q), then cleared. */
   consumeLightAbility(): boolean {
     const value = this.lightAbilityQueued;
     this.lightAbilityQueued = false;
+    return value;
+  }
+
+  /** True once per handheld torch toggle press (default T), then cleared. */
+  consumeTorch(): boolean {
+    const value = this.torchQueued;
+    this.torchQueued = false;
     return value;
   }
 

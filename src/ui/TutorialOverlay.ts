@@ -45,7 +45,7 @@ const STEPS: ReadonlyArray<TutorialStepSpec> = [
     id: 'ascend',
     title: 'Restore & Ascend',
     hint: (b) =>
-      `Use [${formatKeyCode(b.heal)}] Flask or [${formatKeyCode(b.radiant)}] Radiant Burst, then step into the Sun Seal Portal north.`,
+      `Use [${formatKeyCode(b.heal)}] Flask, [${formatKeyCode(b.radiant)}] Ember Lance, or [${formatKeyCode(b.torch)}] Torch, then step into the Sun Seal Portal north.`,
   },
 ];
 

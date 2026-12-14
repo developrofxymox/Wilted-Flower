@@ -95,6 +95,7 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
   uniform vec2 uWorldAnchorPx;
   uniform vec2 uWorldOriginPx;
   uniform vec2 uCharAnchorPx;
+  uniform vec2 uCharOriginPx;
   uniform vec2 uGroundOriginXZ;
   uniform vec2 uGroundDxXZ;
   uniform vec2 uGroundDyXZ;
@@ -113,9 +114,13 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
   uniform float uParryFlash;
   uniform int uWaterMode; // 1: true-ascii, 0: hybrid smooth
   uniform int uFogMode;   // 0/1: smooth mist + static 8px overlay, 2: smooth mist only
-  uniform int uAsciiStyleMode; // 0: classic_fine, 1: edge_ink, 2: material_ramps, 3: bold_terminal
+  uniform int uAsciiStyleMode; // 0: classic_fine, 1: edge_ink, 2: material_ramps, 3: bold_terminal, 4: alphanumeric_ink
   uniform float uAsciiEdgeStrength;
   uniform float uAsciiToneSteps;
+  uniform float uAsciiGlyphJitter;
+  uniform float uUnifiedFoliage;
+  uniform float uTime;
+  uniform float uWindSpeed;
 
   const vec3 LUMA = vec3(0.299, 0.587, 0.114);
 
@@ -311,6 +316,24 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
     return mix(a0, a1, blend);
   }
 
+  // Sample curated unified ASCII foliage & canopy subset (Row 10, cols 0..22: . , ' ; / \ | v r J L T Y F).
+  float sampleFoliageGlyph(float mappedLuma, vec2 cellUv, vec2 cellSize, float smoothing) {
+    float colF = clamp(mappedLuma, 0.0, 1.0) * 22.0;
+    float c0 = floor(colF);
+    float c1 = min(22.0, c0 + 1.0);
+    float blend = smoothstep(0.40, 0.60, fract(colF)) * clamp(smoothing, 0.0, 1.0);
+    float a0 = sampleGlyphAASmooth(10.0, c0, cellUv, cellSize, smoothing);
+    if (blend < 0.01) return a0;
+    float a1 = sampleGlyphAASmooth(10.0, c1, cellUv, cellSize, smoothing);
+    return mix(a0, a1, blend);
+  }
+
+  // Sample crisp wildflower glyphs (Row 10, cols 23..25: o, +, *).
+  float sampleFlowerGlyph(float flowerPick, vec2 cellUv, vec2 cellSize, float smoothing) {
+    float colIdx = 23.0 + clamp(floor(flowerPick * 3.0), 0.0, 2.0);
+    return sampleGlyphAASmooth(10.0, colIdx, cellUv, cellSize, smoothing);
+  }
+
   void main() {
     float activeToneSteps = (uAsciiStyleMode == 3 && uAsciiToneSteps < 2.0) ? 6.0 : uAsciiToneSteps;
     bool useEdgeOutline = (uAsciiStyleMode == 1 || uAsciiStyleMode == 3) && (uAsciiEdgeStrength > 0.01);
@@ -391,7 +414,11 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
           wMapped = quantizeTone(wMapped, activeToneSteps);
           float waGlyph;
           if (isHighDetailWater) {
-            waGlyph = sampleGlyph(1.0, wMapped, waCellUv, waCellSize);
+            if (uAsciiStyleMode == 4) {
+              waGlyph = sampleGlyphSmooth(9.0, wMapped, waCellUv, waCellSize, uGlyphSmoothing * 0.28, 0.42, 0.58);
+            } else {
+              waGlyph = sampleGlyph(1.0, wMapped, waCellUv, waCellSize);
+            }
           } else if (uAsciiStyleMode == 2) {
             // Material Ramps: dedicated horizontal wave glyphs (_, -, ~, =) on Row 8.
             waGlyph = sampleGlyphSmooth(8.0, wMapped, waCellUv, waCellSize, uGlyphSmoothing * 0.45, 0.38, 0.62);
@@ -422,43 +449,125 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
 
     // ------------------------------------------------------------
     // 3. FINE TYPOGRAPHIC GRASS & FLOWERS (\ | / ' , o * ·)
+    //    When uUnifiedFoliage > 0.5, route grass & wildflowers strictly through the
+    //    locked monospace uWorldCell grid using Row 10 foliage/flower glyphs.
     // ------------------------------------------------------------
-    vec4 grassSample = texture2D(uGrassTex, vUv);
-    vec3 bg = mix(baseCol, grassSample.rgb, grassSample.a);
-    if ((uAsciiStyleMode == 2 || uAsciiStyleMode == 3) && !isWaterPixel) {
-      vec2 gCellSize = quantizeCell(uWorldCell);
-      vec2 gCellUv;
-      vec2 gBase;
-      evalLockedGrid(uWorldAnchorPx, gCellSize, gCellUv, gBase);
-      vec2 gOff = gCellSize * 0.24;
-      vec4 gS0 = texture2D(uGrassTex, clampPx(gBase + vec2(-gOff.x, -gOff.y)));
-      vec4 gS1 = texture2D(uGrassTex, clampPx(gBase + vec2( gOff.x, -gOff.y)));
-      vec4 gS2 = texture2D(uGrassTex, clampPx(gBase + vec2(-gOff.x,  gOff.y)));
-      vec4 gS3 = texture2D(uGrassTex, clampPx(gBase + vec2( gOff.x,  gOff.y)));
-      float gAlphaSum = gS0.a + gS1.a + gS2.a + gS3.a;
-      if (gAlphaSum > 0.35) {
-        vec3 gAvg = (gS0.rgb * gS0.a + gS1.rgb * gS1.a + gS2.rgb * gS2.a + gS3.rgb * gS3.a) / gAlphaSum;
-        // Preserve crisp wildflower blooms if any tap in the cell is a bright floral pop.
-        vec3 gPeak = max(max(gS0.rgb, gS1.rgb), max(gS2.rgb, gS3.rgb));
-        float peakL = dot(gPeak, LUMA);
-        float avgL = dot(gAvg, LUMA);
-        bool isFlowerCell = (peakL > avgL * 1.48 && peakL > 0.36);
-        vec3 foliageCol = isFlowerCell ? gPeak : gAvg;
-        float fL = dot(foliageCol, LUMA);
-        float fMapped = quantizeTone(clamp((fL - uBlackPoint * 0.5) / max(0.08, 0.85 - uBlackPoint * 0.5), 0.08, 1.0), activeToneSteps);
-        float fGlyph;
-        if (uAsciiStyleMode == 2) {
-          // Material Ramps: organic foliage strokes (, ' ; " v *) on Row 7.
-          fGlyph = sampleGlyphSmooth(7.0, isFlowerCell ? 0.96 : fMapped, gCellUv, gCellSize, uGlyphSmoothing * 0.35, 0.38, 0.62);
-        } else {
-          // Bold Terminal: crisp padded organic/terminal ink strokes.
-          float fInBounds;
-          vec2 fPadUv = applyTerminalPad(gCellUv, fInBounds);
-          fGlyph = fInBounds * sampleGlyphSmooth(7.0, isFlowerCell ? 0.96 : fMapped, fPadUv, gCellSize, uGlyphSmoothing * 0.20, 0.42, 0.58);
+    vec3 bg = baseCol;
+    if (uUnifiedFoliage > 0.5) {
+      if (!isWaterPixel) {
+        vec2 gCellSize = quantizeCell(uWorldCell);
+        vec2 gCellUv;
+        vec2 gBase;
+        evalLockedGrid(uWorldAnchorPx, gCellSize, gCellUv, gBase);
+        vec2 gOff = gCellSize * 0.24;
+
+        // 5-tap cell sample (4 corners + center) so pinpoint wildflowers never slip between taps.
+        vec4 gSC = texture2D(uGrassTex, clampPx(gBase));
+        vec4 gS0 = texture2D(uGrassTex, clampPx(gBase + vec2(-gOff.x, -gOff.y)));
+        vec4 gS1 = texture2D(uGrassTex, clampPx(gBase + vec2( gOff.x, -gOff.y)));
+        vec4 gS2 = texture2D(uGrassTex, clampPx(gBase + vec2(-gOff.x,  gOff.y)));
+        vec4 gS3 = texture2D(uGrassTex, clampPx(gBase + vec2( gOff.x,  gOff.y)));
+
+        // GrassLayer tags flowers with alpha = 1.0 (> 0.88) and grass blades with alpha = 0.70.
+        float flBestL = -1.0;
+        vec3 flCol = vec3(0.0);
+        if (gSC.a > 0.88) { float l = dot(gSC.rgb, LUMA); if (l > flBestL) { flBestL = l; flCol = gSC.rgb; } }
+        if (gS0.a > 0.88) { float l = dot(gS0.rgb, LUMA); if (l > flBestL) { flBestL = l; flCol = gS0.rgb; } }
+        if (gS1.a > 0.88) { float l = dot(gS1.rgb, LUMA); if (l > flBestL) { flBestL = l; flCol = gS1.rgb; } }
+        if (gS2.a > 0.88) { float l = dot(gS2.rgb, LUMA); if (l > flBestL) { flBestL = l; flCol = gS2.rgb; } }
+        if (gS3.a > 0.88) { float l = dot(gS3.rgb, LUMA); if (l > flBestL) { flBestL = l; flCol = gS3.rgb; } }
+
+        float gWeightC = gSC.a > 0.15 ? 1.0 : 0.0;
+        float gWeight0 = gS0.a > 0.15 ? 1.0 : 0.0;
+        float gWeight1 = gS1.a > 0.15 ? 1.0 : 0.0;
+        float gWeight2 = gS2.a > 0.15 ? 1.0 : 0.0;
+        float gWeight3 = gS3.a > 0.15 ? 1.0 : 0.0;
+        float gWeightSum = gWeightC + gWeight0 + gWeight1 + gWeight2 + gWeight3;
+
+        if (flBestL >= 0.0 || gWeightSum >= 1.0) {
+          vec2 gCellId = floor((gBase - uWorldOriginPx) / gCellSize);
+          float gCellHash = staticHash(gCellId);
+          vec2 gGlyphUv = gCellUv;
+          float gPadMask = 1.0;
+          if (uAsciiStyleMode == 3) {
+            gGlyphUv = applyTerminalPad(gCellUv, gPadMask);
+          }
+
+          if (flBestL >= 0.0) {
+            // Crisp high-contrast wildflower glyph (*, +, o) with vivid wildflower tint preserved.
+            float flGlyph = gPadMask * sampleFlowerGlyph(gCellHash, gGlyphUv, gCellSize, uGlyphSmoothing * 0.22);
+            vec3 flInk = flCol * 1.18;
+            float flInkL = dot(flInk, LUMA);
+            if (flInkL > 1.08) flInk *= 1.08 / max(flInkL, 0.0001);
+            vec3 flBacking = mix(baseCol, groundSmoothOut * 0.72, 0.45);
+            bg = mix(flBacking, flInk, flGlyph);
+          } else {
+            vec3 gAvg = (
+              gSC.rgb * gWeightC +
+              gS0.rgb * gWeight0 +
+              gS1.rgb * gWeight1 +
+              gS2.rgb * gWeight2 +
+              gS3.rgb * gWeight3
+            ) / max(gWeightSum, 1.0);
+            float gCov = gWeightSum * 0.20;
+            float fL = dot(gAvg, LUMA);
+            float windWave = sin(
+              uTime * max(0.25, uWindSpeed) * 2.35 +
+              gCellId.x * 0.21 +
+              gCellId.y * 0.16 +
+              gCellHash * 6.28318
+            );
+            float baseMapped = clamp((fL - uBlackPoint * 0.45) / max(0.08, 0.62 - uBlackPoint * 0.45), 0.04, 0.96);
+            float jitterAmt = (uAsciiStyleMode == 4) ? max(0.14, uAsciiGlyphJitter) : 0.14;
+            float fMapped = clamp(baseMapped + windWave * 0.085 + (gCellHash - 0.5) * jitterAmt, 0.02, 1.0);
+            fMapped = quantizeTone(fMapped, activeToneSteps);
+
+            float fGlyph = gPadMask * sampleFoliageGlyph(fMapped, gGlyphUv, gCellSize, uGlyphSmoothing * 0.28);
+            vec3 fInk = gAvg * (1.14 + max(0.0, windWave) * 0.08);
+            vec3 gBacking = mix(baseCol * 0.74, groundSmoothOut * 0.58, 0.45);
+            vec3 grassCellCol = mix(gBacking, fInk, fGlyph);
+            bg = mix(baseCol, grassCellCol, clamp(gCov * 1.35, 0.0, 1.0));
+          }
         }
-        vec3 fInk = isFlowerCell ? foliageCol * 1.12 : foliageCol * (uAsciiStyleMode == 3 ? 1.16 : 1.06);
-        vec3 grassCellCol = mix(groundSmoothOut * 0.78, fInk, fGlyph);
-        bg = mix(baseCol, grassCellCol, clamp(gAlphaSum * 0.35, 0.0, 1.0));
+      }
+    } else {
+      vec4 grassSample = texture2D(uGrassTex, vUv);
+      bg = mix(baseCol, grassSample.rgb, grassSample.a);
+      if ((uAsciiStyleMode == 2 || uAsciiStyleMode == 3) && !isWaterPixel) {
+        vec2 gCellSize = quantizeCell(uWorldCell);
+        vec2 gCellUv;
+        vec2 gBase;
+        evalLockedGrid(uWorldAnchorPx, gCellSize, gCellUv, gBase);
+        vec2 gOff = gCellSize * 0.24;
+        vec4 gS0 = texture2D(uGrassTex, clampPx(gBase + vec2(-gOff.x, -gOff.y)));
+        vec4 gS1 = texture2D(uGrassTex, clampPx(gBase + vec2( gOff.x, -gOff.y)));
+        vec4 gS2 = texture2D(uGrassTex, clampPx(gBase + vec2(-gOff.x,  gOff.y)));
+        vec4 gS3 = texture2D(uGrassTex, clampPx(gBase + vec2( gOff.x,  gOff.y)));
+        float gAlphaSum = gS0.a + gS1.a + gS2.a + gS3.a;
+        if (gAlphaSum > 0.35) {
+          vec3 gAvg = (gS0.rgb * gS0.a + gS1.rgb * gS1.a + gS2.rgb * gS2.a + gS3.rgb * gS3.a) / gAlphaSum;
+          // Preserve crisp wildflower blooms if any tap in the cell is a bright floral pop.
+          vec3 gPeak = max(max(gS0.rgb, gS1.rgb), max(gS2.rgb, gS3.rgb));
+          float peakL = dot(gPeak, LUMA);
+          float avgL = dot(gAvg, LUMA);
+          bool isFlowerCell = (peakL > avgL * 1.48 && peakL > 0.36);
+          vec3 foliageCol = isFlowerCell ? gPeak : gAvg;
+          float fL = dot(foliageCol, LUMA);
+          float fMapped = quantizeTone(clamp((fL - uBlackPoint * 0.5) / max(0.08, 0.85 - uBlackPoint * 0.5), 0.08, 1.0), activeToneSteps);
+          float fGlyph;
+          if (uAsciiStyleMode == 2) {
+            // Material Ramps: organic foliage strokes (, ' ; " v *) on Row 7.
+            fGlyph = sampleGlyphSmooth(7.0, isFlowerCell ? 0.96 : fMapped, gCellUv, gCellSize, uGlyphSmoothing * 0.35, 0.38, 0.62);
+          } else {
+            // Bold Terminal: crisp padded organic/terminal ink strokes.
+            float fInBounds;
+            vec2 fPadUv = applyTerminalPad(gCellUv, fInBounds);
+            fGlyph = fInBounds * sampleGlyphSmooth(7.0, isFlowerCell ? 0.96 : fMapped, fPadUv, gCellSize, uGlyphSmoothing * 0.20, 0.42, 0.58);
+          }
+          vec3 fInk = isFlowerCell ? foliageCol * 1.12 : foliageCol * (uAsciiStyleMode == 3 ? 1.16 : 1.06);
+          vec3 grassCellCol = mix(groundSmoothOut * 0.78, fInk, fGlyph);
+          bg = mix(baseCol, grassCellCol, clamp(gAlphaSum * 0.35, 0.0, 1.0));
+        }
       }
     }
 
@@ -533,6 +642,12 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
 
       if (wL >= uBlackPoint || wEdgeHit) {
         float wLGlyph = worldGlyphShoulder(wL);
+        if (uAsciiStyleMode == 4 && uAsciiGlyphJitter > 0.0005) {
+          // World-anchored per-cell deterministic hash (zero swimming during camera motion).
+          vec2 wCellId = floor((wBase - uWorldOriginPx) / wCellSize);
+          float wJitter = (staticHash(wCellId) - 0.5) * uAsciiGlyphJitter;
+          wLGlyph = clamp(wLGlyph + wJitter, uBlackPoint + 0.01, 0.86);
+        }
         float mapped = clamp((wLGlyph - uBlackPoint) / max(0.05, 0.86 - uBlackPoint), 0.0, 1.0);
         mapped = quantizeTone(mapped, activeToneSteps);
         // Increase glyphSmoothing specifically in the top luminance band (wL > 0.65) so bright
@@ -557,12 +672,15 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
         } else if (uAsciiStyleMode == 3) {
           // Bold Terminal: stepped ink bands + crisp cell border breathing room.
           gAlpha = sampleBoldTerminal(mapped, wCellUv, wCellSize, uGlyphSmoothing * 0.22);
+        } else if (uAsciiStyleMode == 4) {
+          // Alphanumeric Ink: crisp luminance-ordered monospace letterforms on Row 9.
+          gAlpha = sampleGlyphSmooth(9.0, mapped, wCellUv, wCellSize, uGlyphSmoothing * 0.28, 0.42, 0.58);
         } else {
           gAlpha = sampleGlyphSmooth(0.0, mapped, wCellUv, wCellSize, worldSmooth, bandLo, bandHi);
         }
 
         vec3 chroma = wTn / max(max(wTn.r, max(wTn.g, wTn.b)), 0.001);
-        vec3 fg = mix(wTn, chroma, uAsciiStyleMode == 3 ? 0.42 : 0.34);
+        vec3 fg = mix(wTn, chroma, uAsciiStyleMode == 3 ? 0.42 : (uAsciiStyleMode == 4 ? 0.38 : 0.34));
         fg = mix(fg, vec3(0.96, 0.98, 1.0), smoothstep(0.75, 0.96, wL));
         float gain = mix(0.24, 1.14, pow(mapped, 1.12));
         if (wEdgeHit) {
@@ -570,6 +688,8 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
           gain = max(gain, mix(0.55, 1.08, clamp(uAsciiEdgeStrength, 0.0, 1.0)));
         } else if (uAsciiStyleMode == 3) {
           gain = mix(0.32, 1.18, pow(mapped, 1.0));
+        } else if (uAsciiStyleMode == 4) {
+          gain = mix(0.28, 1.18, pow(mapped, 1.06));
         }
         fg *= gain;
         worldAsciiOut = mix(cellBacking, fg, gAlpha);
@@ -671,6 +791,12 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
 
       if (cL >= cBP || cEdgeHit) {
         float cLGlyph = glyphShoulder(cL);
+        if (uAsciiStyleMode == 4 && uAsciiGlyphJitter > 0.0005) {
+          vec2 cOrigin = isPlayerChar ? uCharOriginPx : uWorldOriginPx;
+          vec2 cCellId = floor((cBase - cOrigin) / cCellSize);
+          float cJitter = (staticHash(cCellId) - 0.5) * uAsciiGlyphJitter * 0.70;
+          cLGlyph = clamp(cLGlyph + cJitter, cBP + 0.01, 0.74);
+        }
         float mapped = clamp((cLGlyph - cBP) / max(0.05, 0.74 - cBP), 0.0, 1.0);
         mapped = quantizeTone(mapped, activeToneSteps);
 
@@ -689,18 +815,23 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
         } else if (uAsciiStyleMode == 3) {
           // Bold Terminal: crisp padded character ink.
           gAlpha = sampleBoldTerminal(mapped, cCellUv, cCellSize, uGlyphSmoothing * 0.20);
+        } else if (uAsciiStyleMode == 4) {
+          // Alphanumeric Ink: crisp monospace alphanumeric character ink on Row 9.
+          gAlpha = sampleGlyphSmooth(9.0, mapped, cCellUv, cCellSize, uGlyphSmoothing * 0.24, 0.40, 0.60);
         } else {
           gAlpha = sampleGlyphSmooth(1.0, mapped, cCellUv, cCellSize, charSmooth, 0.22, 0.78);
         }
 
         vec3 chroma = cTn / max(max(cTn.r, max(cTn.g, cTn.b)), 0.001);
-        vec3 fg = mix(cTn, chroma, uAsciiStyleMode == 2 || uAsciiStyleMode == 3 ? 0.38 : 0.28);
+        vec3 fg = mix(cTn, chroma, uAsciiStyleMode == 2 || uAsciiStyleMode == 3 ? 0.38 : (uAsciiStyleMode == 4 ? 0.36 : 0.28));
         fg = mix(fg, vec3(1.0), smoothstep(isPlayerChar ? 0.68 : 0.74, 0.96, cL));
         float cGain = mix(0.28, 1.24, pow(mapped, 1.06));
         if (cEdgeHit) {
           cGain = max(cGain, mix(0.65, 1.18, clamp(uAsciiEdgeStrength, 0.0, 1.0)));
         } else if (uAsciiStyleMode == 2 || uAsciiStyleMode == 3) {
           cGain = mix(0.36, 1.26, pow(mapped, 1.0));
+        } else if (uAsciiStyleMode == 4) {
+          cGain = mix(0.32, 1.24, pow(mapped, 1.02));
         }
         fg *= cGain;
         comp = mix(inkBg, fg, gAlpha);
@@ -716,19 +847,79 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
       float mapped = quantizeTone(clamp(glyphShoulder(vfxL) / 0.80, 0.0, 1.0), activeToneSteps);
       float gAlpha = (uAsciiStyleMode == 3)
         ? sampleBoldTerminal(mapped, cCellUv, cCellSize, uGlyphSmoothing * 0.25)
-        : sampleGlyphSmooth(1.0, mapped, cCellUv, cCellSize, charSmooth, 0.22, 0.78);
+        : (uAsciiStyleMode == 4
+            ? sampleGlyphSmooth(9.0, mapped, cCellUv, cCellSize, uGlyphSmoothing * 0.26, 0.40, 0.60)
+            : sampleGlyphSmooth(1.0, mapped, cCellUv, cCellSize, charSmooth, 0.22, 0.78));
       vec3 vfxBlend = mix(comp * 0.22 + vfxTn * 1.10, vfxTn * 1.14, clamp(cAlpha * 1.15, 0.0, 1.0));
       comp = mix(comp, vfxBlend, clamp(cAlpha * (0.58 + 0.42 * gAlpha), 0.0, 0.96));
     }
 
     // ------------------------------------------------------------
     // 6B. TYPOGRAPHIC \ | / SPIRE TREE CANOPY (Level 1 depth-tested over world & chars)
+    //     When uUnifiedFoliage > 0.5, quantize spire canopies into the locked monospace
+    //     uWorldCell grid using Row 10 cascading foliage letters with subtle wind flicker.
     // ------------------------------------------------------------
     float canopyAlpha = 0.0;
     if (uHasCanopy > 0.5) {
-      vec4 canopySample = texture2D(uCanopyTex, vUv);
-      canopyAlpha = canopySample.a;
-      comp = mix(comp, canopySample.rgb, canopyAlpha);
+      if (uUnifiedFoliage > 0.5) {
+        vec2 tOff = wCellSize * 0.24;
+        vec4 tSC = texture2D(uCanopyTex, clampPx(wBase));
+        vec4 tS0 = texture2D(uCanopyTex, clampPx(wBase + vec2(-tOff.x, -tOff.y)));
+        vec4 tS1 = texture2D(uCanopyTex, clampPx(wBase + vec2( tOff.x, -tOff.y)));
+        vec4 tS2 = texture2D(uCanopyTex, clampPx(wBase + vec2(-tOff.x,  tOff.y)));
+        vec4 tS3 = texture2D(uCanopyTex, clampPx(wBase + vec2( tOff.x,  tOff.y)));
+        float tAlphaSum = tSC.a + tS0.a + tS1.a + tS2.a + tS3.a;
+        float tCov = tAlphaSum * 0.20;
+        if (tCov > 0.07) {
+          vec3 tAvg = (
+            tSC.rgb * tSC.a +
+            tS0.rgb * tS0.a +
+            tS1.rgb * tS1.a +
+            tS2.rgb * tS2.a +
+            tS3.rgb * tS3.a
+          ) / max(tAlphaSum, 0.0001);
+          float tL = dot(tAvg, LUMA);
+          // Smooth density-and-luminance gradient: moonlit canopy ridges -> F Y T L J,
+          // mid boughs -> r v | \ /, deep shadow & soft outer edges -> ; ' , .
+          float tEdgeGrad = smoothstep(0.07, 0.62, tCov);
+          float tBaseMapped = pow(clamp(tL / 0.54, 0.0, 1.0), 0.62) * (0.28 + 0.72 * tEdgeGrad);
+
+          vec2 tCellId = floor((wBase - uWorldOriginPx) / wCellSize);
+          float tHash = staticHash(tCellId);
+          float tWind = sin(
+            uTime * max(0.25, uWindSpeed) * 1.85 +
+            tCellId.x * 0.19 -
+            tCellId.y * 0.27 +
+            tHash * 6.28318
+          );
+          float tJitterAmt = (uAsciiStyleMode == 4) ? max(0.12, uAsciiGlyphJitter) : 0.12;
+          float tMapped = clamp(tBaseMapped + tWind * 0.07 + (tHash - 0.5) * tJitterAmt, 0.0, 1.0);
+          tMapped = quantizeTone(tMapped, activeToneSteps);
+
+          vec2 tGlyphUv = wCellUv;
+          float tPadMask = 1.0;
+          if (uAsciiStyleMode == 3) {
+            tGlyphUv = applyTerminalPad(wCellUv, tPadMask);
+          }
+          float tGlyph = tPadMask * sampleFoliageGlyph(tMapped, tGlyphUv, wCellSize, uGlyphSmoothing * 0.28);
+
+          vec3 canopyBacking = mix(vec3(0.006, 0.011, 0.010), uBgColor * 0.70, 0.45);
+          vec3 tInk = max(
+            tAvg * (1.36 + max(0.0, tWind) * 0.08),
+            vec3(0.032, 0.052, 0.044) * smoothstep(0.02, 0.26, tMapped)
+          );
+          float tInkL = dot(tInk, LUMA);
+          if (tInkL > 0.88) tInk *= 0.88 / max(tInkL, 0.0001);
+
+          vec3 canopyCellCol = mix(canopyBacking, tInk, tGlyph);
+          canopyAlpha = smoothstep(0.07, 0.40, tCov);
+          comp = mix(comp, canopyCellCol, canopyAlpha);
+        }
+      } else {
+        vec4 canopySample = texture2D(uCanopyTex, vUv);
+        canopyAlpha = canopySample.a;
+        comp = mix(comp, canopySample.rgb, canopyAlpha);
+      }
     }
 
     // ------------------------------------------------------------
@@ -856,6 +1047,8 @@ export interface AsciiPostRenderParams {
   weatherScene: THREE.Scene | null;
   overlayScene: THREE.Scene | null;
   playerPos: THREE.Vector2;
+  /** Elapsed simulation seconds for wind-synced unified ASCII foliage flicker (zero allocations). */
+  elapsed?: number;
 }
 
 export class AsciiPostProcess {
@@ -1036,6 +1229,7 @@ export class AsciiPostProcess {
         uWorldAnchorPx: { value: new THREE.Vector2(0, 0) },
         uWorldOriginPx: { value: new THREE.Vector2(0, 0) },
         uCharAnchorPx: { value: new THREE.Vector2(0, 0) },
+        uCharOriginPx: { value: new THREE.Vector2(0, 0) },
         uGroundOriginXZ: { value: new THREE.Vector2(0, 0) },
         uGroundDxXZ: { value: new THREE.Vector2(1, 0) },
         uGroundDyXZ: { value: new THREE.Vector2(0, 1) },
@@ -1056,6 +1250,10 @@ export class AsciiPostProcess {
         uAsciiStyleMode: { value: this.asciiStyleModeToInt(this.config.asciiStyleMode) },
         uAsciiEdgeStrength: { value: this.config.asciiEdgeStrength },
         uAsciiToneSteps: { value: this.config.asciiToneSteps },
+        uAsciiGlyphJitter: { value: this.config.asciiGlyphJitter },
+        uUnifiedFoliage: { value: this.config.asciiUnifiedFoliage ? 1.0 : 0.0 },
+        uTime: { value: 0.0 },
+        uWindSpeed: { value: this.config.windSpeed },
       },
       depthTest: false,
       depthWrite: false,
@@ -1128,6 +1326,7 @@ export class AsciiPostProcess {
     if (mode === 'edge_ink') return 1;
     if (mode === 'material_ramps') return 2;
     if (mode === 'bold_terminal') return 3;
+    if (mode === 'alphanumeric_ink') return 4;
     return 0;
   }
 
@@ -1144,6 +1343,9 @@ export class AsciiPostProcess {
     u.uAsciiStyleMode.value = this.asciiStyleModeToInt(config.asciiStyleMode);
     u.uAsciiEdgeStrength.value = config.asciiEdgeStrength;
     u.uAsciiToneSteps.value = config.asciiToneSteps;
+    u.uAsciiGlyphJitter.value = config.asciiGlyphJitter;
+    u.uUnifiedFoliage.value = config.asciiUnifiedFoliage ? 1.0 : 0.0;
+    u.uWindSpeed.value = config.windSpeed;
 
     this.whiteBrightMaterial.uniforms.uThreshold.value = config.whiteBloomThreshold;
     this.finalMaterial.uniforms.uWhiteBloomStrength.value = config.whiteBloomStrength;
@@ -1151,7 +1353,7 @@ export class AsciiPostProcess {
 
     if (renderer) {
       const dpr = renderer.getPixelRatio();
-      const cellScale = THREE.MathUtils.clamp(config.asciiCellScale ?? 1.0, 0.85, 1.65);
+      const cellScale = THREE.MathUtils.clamp(config.asciiCellScale ?? 1.0, 0.85, 1.85);
       if (
         dpr !== this.lastCellDpr ||
         config.worldCellSize !== this.lastWorldCellSize ||
@@ -1199,7 +1401,7 @@ export class AsciiPostProcess {
 
   private updateCellSizes(dpr: number): void {
     const c = this.config;
-    const cellScale = THREE.MathUtils.clamp(c.asciiCellScale ?? 1.0, 0.85, 1.65);
+    const cellScale = THREE.MathUtils.clamp(c.asciiCellScale ?? 1.0, 0.85, 1.85);
     this.lastCellDpr = dpr;
     this.lastWorldCellSize = c.worldCellSize;
     this.lastCharDensity = c.charDensity;
@@ -1373,6 +1575,7 @@ export class AsciiPostProcess {
       (u.uWorldAnchorPx.value as THREE.Vector2).set(0, 0);
       (u.uWorldOriginPx.value as THREE.Vector2).set(0, 0);
       (u.uCharAnchorPx.value as THREE.Vector2).set(0, 0);
+      (u.uCharOriginPx.value as THREE.Vector2).set(0, 0);
       return;
     }
 
@@ -1397,6 +1600,7 @@ export class AsciiPostProcess {
     this.projVec.set(playerPos.x, playerY + 0.9, -playerPos.y).project(worldCamera);
     const cPx = Math.floor((this.projVec.x * 0.5 + 0.5) * width + 0.5);
     const cPy = Math.floor((this.projVec.y * 0.5 + 0.5) * height + 0.5);
+    (u.uCharOriginPx.value as THREE.Vector2).set(cPx, cPy);
     (u.uCharAnchorPx.value as THREE.Vector2).set(
       AsciiPostProcess.posIntMod(cPx, cc.x),
       AsciiPostProcess.posIntMod(cPy, cc.y),
@@ -1625,7 +1829,12 @@ export class AsciiPostProcess {
       weatherScene,
       overlayScene,
       playerPos,
+      elapsed,
     } = params;
+
+    if (elapsed !== undefined) {
+      this.compositeMaterial.uniforms.uTime.value = elapsed;
+    }
 
     // Guarantee all offscreen RTs and uResolution uniforms match the exact WebGL drawing buffer
     // dimensions (critical on DPR != 1 displays so half/quarter-res targets never offset or clip).

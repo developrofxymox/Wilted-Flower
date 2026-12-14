@@ -429,6 +429,7 @@ const SPIRE_FRAGMENT_SHADER = /* glsl */ `
   uniform float uPlayerAuraIntensity;
   uniform float uSilverTreeContour;
   uniform vec3 uTreeFoliageColor;
+  uniform float uUnifiedFoliage;
 
   varying vec2 vUv;
   varying float vHeightNorm;
@@ -443,7 +444,8 @@ const SPIRE_FRAGMENT_SHADER = /* glsl */ `
   void main() {
     vec2 atlasUv = vec2((vGlyphIdx + vUv.x) / uGlyphCount, vUv.y);
     float a = texture2D(uSpireAtlas, atlasUv).a;
-    if (a < 0.36) discard;
+    float alphaThresh = uUnifiedFoliage > 0.5 ? 0.14 : 0.36;
+    if (a < alphaThresh) discard;
 
     // Deep forest interior, mid-layer canopy, and moonlit contour rim driven live by uTreeFoliageColor.
     vec3 colMid      = uTreeFoliageColor;
@@ -476,7 +478,17 @@ const SPIRE_FRAGMENT_SHADER = /* glsl */ `
       col *= 0.75 / max(lum, 0.0001);
     }
 
-    gl_FragColor = vec4(col, 1.0);
+    if (uUnifiedFoliage > 0.5) {
+      // Soft-edged canopy silhouette so unified ASCII quantization steps smoothly
+      // from moonlit ridges (F Y T L J \ /) down to sparse dots (.) in deep shadow.
+      float strokeSoft = smoothstep(0.14, 0.68, a);
+      float uvMargin = min(min(vUv.x, 1.0 - vUv.x), min(vUv.y, 1.0 - vUv.y));
+      float uvFeather = smoothstep(0.0, 0.16, uvMargin);
+      float softAlpha = clamp(strokeSoft * (0.58 + 0.42 * uvFeather), 0.16, 1.0);
+      gl_FragColor = vec4(col, softAlpha);
+    } else {
+      gl_FragColor = vec4(col, 1.0);
+    }
   }
 `;
 
@@ -636,6 +648,7 @@ export class ForestLayer implements IRenderLayer {
         uPlayerAuraIntensity: { value: config.playerAuraIntensity },
         uSilverTreeContour: { value: config.silverTreeContour },
         uTreeFoliageColor: { value: new THREE.Color('#2c5c3e') },
+        uUnifiedFoliage: { value: config.asciiUnifiedFoliage ? 1.0 : 0.0 },
       },
       side: THREE.DoubleSide,
       transparent: false,
@@ -664,6 +677,7 @@ export class ForestLayer implements IRenderLayer {
     this.canopyMaterial.uniforms.uPlayerAuraRadius.value = config.playerAuraRadius;
     this.canopyMaterial.uniforms.uPlayerAuraIntensity.value = config.playerAuraIntensity;
     this.canopyMaterial.uniforms.uSilverTreeContour.value = config.silverTreeContour;
+    this.canopyMaterial.uniforms.uUnifiedFoliage.value = config.asciiUnifiedFoliage ? 1.0 : 0.0;
   }
 
   public setKeyLightDir(dir: THREE.Vector3): void {

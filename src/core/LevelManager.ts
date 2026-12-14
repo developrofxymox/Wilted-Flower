@@ -713,6 +713,11 @@ export class LevelManager {
     this.water?.triggerSplash(x, y, dirX, dirY);
   }
 
+  /** Forward dynamic handheld torch world position & flicker intensity into GrassLayer (zero allocs). */
+  public setTorchLight(wx: number, wy: number, wz: number, strength: number): void {
+    this.grass?.setTorchLight(wx, wy, wz, strength);
+  }
+
   /** Character roots owned by this level (NPC models for ASCII isolation). */
   public getCharacterObjects(): readonly THREE.Object3D[] {
     return this.worldModels?.getNpcModels() ?? [];

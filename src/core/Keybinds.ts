@@ -8,6 +8,7 @@ export type KeybindAction =
   | 'parry'
   | 'dash'
   | 'radiant'
+  | 'torch'
   | 'heal'
   | 'interact'
   | 'inventory';
@@ -31,10 +32,11 @@ export const KEYBIND_SPECS: ReadonlyArray<KeybindSpec> = [
   { action: 'attack', label: 'Light / Heavy Strike', defaultCode: 'Mouse0' },
   { action: 'parry', label: 'Deflect / Parry', defaultCode: 'Mouse2' },
   { action: 'dash', label: 'Double Dash', defaultCode: 'Space' },
-  { action: 'radiant', label: 'Radiant Burst', defaultCode: 'KeyQ' },
+  { action: 'radiant', label: 'Ember Lance', defaultCode: 'KeyQ' },
+  { action: 'torch', label: 'Toggle Torch', defaultCode: 'KeyT' },
   { action: 'heal', label: 'Healing Flask', defaultCode: 'KeyR' },
   { action: 'interact', label: 'Interact / Talk', defaultCode: 'KeyE' },
-  { action: 'inventory', label: 'Tuning Drawer', defaultCode: 'KeyI' },
+  { action: 'inventory', label: 'Loadout & Tuning', defaultCode: 'KeyI' },
 ];
 
 export const DEFAULT_KEYBINDS: Readonly<KeybindMap> = {
@@ -47,6 +49,7 @@ export const DEFAULT_KEYBINDS: Readonly<KeybindMap> = {
   parry: 'Mouse2',
   dash: 'Space',
   radiant: 'KeyQ',
+  torch: 'KeyT',
   heal: 'KeyR',
   interact: 'KeyE',
   inventory: 'KeyI',
