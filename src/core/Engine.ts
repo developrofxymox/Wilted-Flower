@@ -212,7 +212,10 @@ export class Engine {
   // Level theme + live palette (5-level midnight-to-noon boss-rush arc).
   private activeTheme: LevelTheme = getLevelTheme('act1_hollow');
   private activePalette: PaletteConfig = clonePalette(getLevelTheme('act1_hollow').palette);
+  private readonly keyLightDirScratch = new THREE.Vector3();
   private readonly sunOffset = new THREE.Vector3(-16, 28, 16);
+  private lastLightAzimuth = NaN;
+  private lastLightElevation = NaN;
 
   // Reusable vectors for light-view-space shadow-map texel snapping (zero shadow crawl).
   private readonly shadowFwd = new THREE.Vector3();
@@ -509,11 +512,12 @@ export class Engine {
 
     // Cool silver-slate sky fill with readable dark-slate ground bounce so
     // shadowed faces of cottages, piers, and castle walls keep legible relief.
-    this.ambientLight = new THREE.AmbientLight(0x506782, 0.16);
+    this.ambientLight = new THREE.AmbientLight(0x5c7898, 0.24);
     this.scene.add(this.ambientLight);
 
-    this.hemiLight = new THREE.HemisphereLight(0x6d88a8, 0x1c2a33, 0.68);
+    this.hemiLight = new THREE.HemisphereLight(0x6d88a8, 0x1c2b38, 0.78);
     this.scene.add(this.hemiLight);
+    this.updateSunOffsetFromConfig();
 
     // Decoupled local player hip lantern (castShadow = false so walking never shifts world shadows).
     this.lanternLight = new THREE.PointLight(0xff9900, 1.0, 5.5, 2);
@@ -1321,10 +1325,8 @@ export class Engine {
   public applyTheme(theme: LevelTheme): void {
     this.activeTheme = theme;
     this.activePalette = clonePalette(theme.palette);
-    this.sunOffset.set(theme.sunPosition.x, theme.sunPosition.y, theme.sunPosition.z);
-    this.moonLight.intensity = theme.sunIntensity;
-    this.hemiLight.intensity = theme.skyFillIntensity;
     Object.assign(this.renderConfig, getLevelV2Defaults(theme.id));
+    this.hemiLight.intensity = theme.skyFillIntensity;
     this.applyRenderConfig();
     this.syncPalette();
     this.updateKeyLightShadowCamera();
@@ -1335,9 +1337,19 @@ export class Engine {
     return { ...this.renderConfig };
   }
 
+  /** Zero-allocation live normalized 3D directional moonlight vector (world space). */
+  public getKeyLightDir(): THREE.Vector3 {
+    return this.keyLightDirScratch;
+  }
+
   /** Live-update one or more Renderer V2.2 lookdev settings. */
   public setRenderConfig(patch: Partial<V2RenderConfig>): void {
     Object.assign(this.renderConfig, patch);
+    if (patch.keyLightAzimuth !== undefined && patch.keyLightAngle === undefined) {
+      this.renderConfig.keyLightAngle = patch.keyLightAzimuth;
+    } else if (patch.keyLightAngle !== undefined && patch.keyLightAzimuth === undefined) {
+      this.renderConfig.keyLightAzimuth = patch.keyLightAngle;
+    }
     this.applyRenderConfig();
   }
 
@@ -1347,10 +1359,39 @@ export class Engine {
     this.applyRenderConfig();
   }
 
+  /** Recompute normalized spherical moonlight direction & offset in-place (zero allocations). */
+  private updateSunOffsetFromConfig(): void {
+    const elDeg = THREE.MathUtils.clamp(this.renderConfig.keyLightElevation, 14, 75);
+    const azDeg = ((this.renderConfig.keyLightAzimuth % 360) + 360) % 360;
+    this.renderConfig.keyLightAzimuth = azDeg;
+    this.renderConfig.keyLightAngle = azDeg;
+    const elevRad = THREE.MathUtils.degToRad(elDeg);
+    const azimRad = THREE.MathUtils.degToRad(azDeg);
+    this.keyLightDirScratch
+      .set(
+        Math.cos(elevRad) * Math.sin(azimRad),
+        Math.sin(elevRad),
+        Math.cos(elevRad) * Math.cos(azimRad),
+      )
+      .normalize();
+    this.sunOffset.copy(this.keyLightDirScratch).multiplyScalar(34);
+  }
+
   private applyRenderConfig(): void {
+    this.updateSunOffsetFromConfig();
+    if (!this.inDungeon) {
+      this.moonLight.intensity = this.renderConfig.keyLightIntensity;
+    }
     this.postProcess.setConfig(this.renderConfig, this.renderer);
     this.levelManager?.setRenderConfig(this.renderConfig);
+    this.levelManager?.setKeyLightDir(this.keyLightDirScratch);
     syncV2SurfaceConfig(this.renderConfig);
+    syncV2SurfaceLighting(this.moonLight.color, this.ambientLight.color, this.keyLightDirScratch);
+    // Refresh directional light position, shadow camera matrices & shadow map immediately (including while paused).
+    this.updateKeyLightShadowCamera();
+    if (!this.inDungeon) {
+      this.syncGrassDirectionalShadow();
+    }
   }
 
   /** Live-edit one palette channel (HSV colour wheel / Palette Studio). */
@@ -1396,15 +1437,19 @@ export class Engine {
       this.hemiLight.groundColor.copy(dungeonAmb).multiplyScalar(0.35);
       this.moonLight.color.copy(sunColor).lerp(dungeonAmb, 0.55);
       this.postProcess.setBgColor(this.cryptVoidColorScratch);
-      syncV2SurfaceLighting(this.moonLight.color, dungeonAmb, this.sunOffset);
+      syncV2SurfaceLighting(this.moonLight.color, dungeonAmb, this.keyLightDirScratch);
     } else {
+      const isDarkAct =
+        this.activeTheme.id === 'act1_hollow' || this.activeTheme.id === 'act2_orchard';
       this.moonLight.color.copy(sunColor);
       this.ambientLight.color.copy(ambientColor);
-      this.ambientLight.intensity = 0.16;
+      // Restrained omnidirectional fill so directional moonlight & cast shadows carry clear chiaroscuro punch.
+      this.ambientLight.intensity = isDarkAct ? 0.14 : 0.16;
       this.hemiLight.color.copy(skyFillColor);
       this.hemiLight.groundColor.copy(hemiGroundColor);
+      this.hemiLight.intensity = this.activeTheme.skyFillIntensity * (isDarkAct ? 0.62 : 0.78);
       this.postProcess.setBgColor(hexToColor(p.asciiVoidColor));
-      syncV2SurfaceLighting(sunColor, ambientColor, this.sunOffset);
+      syncV2SurfaceLighting(sunColor, ambientColor, this.keyLightDirScratch);
     }
 
     this.postProcess.setGroundColor(groundColor);
@@ -1417,7 +1462,7 @@ export class Engine {
     this.levelManager?.setTreeColors(p.treeFoliageColor, p.treeBarkColor);
     this.levelManager?.setLightingColors(sunColor, ambientColor);
     this.levelManager?.setFogAndWeatherColors(fogColor, weatherTintColor);
-    this.levelManager?.setKeyLightDir(this.sunOffset);
+    this.levelManager?.setKeyLightDir(this.keyLightDirScratch);
     this.levelManager?.setGroundColor(groundColor);
     this.levelManager?.setPathColor(pathColor);
     this.levelManager?.setWaterColors(p.waterColor, p.waterDeepColor);
@@ -3110,17 +3155,31 @@ export class Engine {
     const shadowCam = this.moonLight.shadow.camera;
     const texelSizeX = (shadowCam.right - shadowCam.left) / this.moonLight.shadow.mapSize.x;
     const texelSizeY = (shadowCam.top - shadowCam.bottom) / this.moonLight.shadow.mapSize.y;
+    const curAz = this.renderConfig.keyLightAzimuth;
+    const curEl = this.renderConfig.keyLightElevation;
+    const angleChanged = curAz !== this.lastLightAzimuth || curEl !== this.lastLightElevation;
     const sunChanged =
+      angleChanged ||
       this.sunOffset.x !== this.lastShadowSunX ||
       this.sunOffset.y !== this.lastShadowSunY ||
       this.sunOffset.z !== this.lastShadowSunZ;
     if (sunChanged) {
+      this.lastLightAzimuth = curAz;
+      this.lastLightElevation = curEl;
       this.lastShadowSunX = this.sunOffset.x;
       this.lastShadowSunY = this.sunOffset.y;
       this.lastShadowSunZ = this.sunOffset.z;
       this.shadowFwd.copy(this.sunOffset).normalize();
-      this.shadowRight.crossVectors(this.worldUp, this.shadowFwd).normalize();
+      if (Math.abs(this.shadowFwd.y) > 0.998) {
+        this.shadowRight.set(1, 0, 0);
+      } else {
+        this.shadowRight.crossVectors(this.worldUp, this.shadowFwd).normalize();
+      }
       this.shadowUp.crossVectors(this.shadowFwd, this.shadowRight).normalize();
+      // Invalidate cached texel snap so rotating Moon Azimuth/Elevation immediately sweeps shadows even while paused.
+      this.lastShadowRSnap = NaN;
+      this.lastShadowUSnap = NaN;
+      this.lastShadowFSnap = NaN;
     }
 
     this.shadowCenter.set(centerX, 0, -centerY);
@@ -3149,9 +3208,13 @@ export class Engine {
     this.moonLight.position
       .copy(this.moonLight.target.position)
       .addScaledVector(this.shadowFwd, 52);
+    shadowCam.updateProjectionMatrix();
     this.moonLight.target.updateMatrixWorld(true);
     this.moonLight.updateMatrixWorld(true);
     this.moonLight.shadow.updateMatrices(this.moonLight);
+    if (sunChanged) {
+      this.renderer.shadowMap.needsUpdate = true;
+    }
   }
 
   /** Pack the player, NPCs, enemies, bosses, and active clones into GrassLayer's displacement buffer (zero allocs). */
@@ -4001,7 +4064,7 @@ export class Engine {
       this.savedOutdoorRenderConfig = null;
     }
 
-    this.moonLight.intensity = this.activeTheme.sunIntensity;
+    this.moonLight.intensity = this.renderConfig.keyLightIntensity;
     this.hemiLight.intensity = this.activeTheme.skyFillIntensity;
     this.lanternLight.intensity = 1.0;
     this.lanternLight.distance = 5.5;

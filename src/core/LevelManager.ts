@@ -673,10 +673,12 @@ export class LevelManager {
     this.ground?.setPathColor(color);
   }
 
-  /** Live-update directional & ambient light tints across ground, foliage & fog. */
+  /** Live-update directional & ambient light tints across ground, foliage, forest, water & fog. */
   public setLightingColors(overall: THREE.Color, ambient: THREE.Color): void {
     this.ground?.setLightingColors(overall, ambient);
     this.grass?.setLightingColors(overall, ambient);
+    this.forest?.setLightingColors(overall);
+    this.water?.setLightingColors(overall);
     this.weather?.setLightingColors(overall, ambient);
   }
 
@@ -691,10 +693,12 @@ export class LevelManager {
     this.forest?.setTreeColors(foliageHex, barkHex);
   }
 
-  /** Keep ground & typographic spire contour lighting aligned with the key light. */
+  /** Keep ground, grass tip-glints, forest silver contours & water reflections aligned with live moon direction. */
   public setKeyLightDir(dir: THREE.Vector3): void {
     this.ground?.setKeyLightDir(dir);
+    this.grass?.setKeyLightDir(dir);
     this.forest?.setKeyLightDir(dir);
+    this.water?.setKeyLightDir(dir);
   }
 
   /** Live-update water surface/shallow and deep/edge tints. */
@@ -850,6 +854,7 @@ export class LevelManager {
     this.engine.waterObject = this.water.object3D;
     this.water.setLights(this.collectWaterLights());
     this.water.setRocks(this.collectWaterRocks());
+    this.water.setKeyLightDir(this.engine.getKeyLightDir());
   }
 
   private rebuildWeather(): void {
@@ -936,9 +941,7 @@ export class LevelManager {
     this.ground.setGroundColor(hexToColor(palette.groundColor));
     this.ground.setPathColor(hexToColor(palette.pathColor));
     this.ground.setLightingColors(sunColor, ambientColor);
-    this.ground.setKeyLightDir(
-      new THREE.Vector3(this.theme.sunPosition.x, this.theme.sunPosition.y, this.theme.sunPosition.z),
-    );
+    this.ground.setKeyLightDir(this.engine.getKeyLightDir());
 
     this.grass = new GrassLayer(this.terrain, {
       foliageBase: hexToColor(palette.foliageBase),
@@ -963,6 +966,7 @@ export class LevelManager {
     this.engine.addGrassLayer(this.grass);
     this.grass.setDarkSpots(this.collectGrassDarkSpots());
     this.grass.setBuildingExclusions(this.collectBuildingExclusions());
+    this.grass.setKeyLightDir(this.engine.getKeyLightDir());
   }
 
   /** Warm light sources (buildings, shrines, nodes) reflected on the water. */
@@ -1092,9 +1096,7 @@ export class LevelManager {
       this.forest = new ForestLayer(placements, this.engine.renderConfig);
       this.engine.addLayer(this.forest);
     }
-    this.forest.setKeyLightDir(
-      new THREE.Vector3(this.theme.sunPosition.x, this.theme.sunPosition.y, this.theme.sunPosition.z),
-    );
+    this.forest.setKeyLightDir(this.engine.getKeyLightDir());
   }
 
   private rebuildBuilding(): void {

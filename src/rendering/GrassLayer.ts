@@ -50,9 +50,9 @@ const MAX_EXCLUSIONS = 32;
 export const MAX_GRASS_ACTORS = 24;
 const GRASS_RING = 36;
 const MAX_FLOWER_INSTANCES = 1600;
-// 126 x 126 jittered uniform grid = 15,876 quads (~14,817 active at default packing 2.8),
-// each carrying 4-6 evenly spaced straight blades for a dense wall-to-wall carpet.
-const GRASS_GRID_SIDE = 126;
+// 156 x 156 jittered + FBM-clumped grid = 24,336 7-blade interlocking tufts (single draw call),
+// scaling smoothly across grassPacking 1.0..8.0 with clip-space frustum culling skipping off-screen tufts.
+const GRASS_GRID_SIDE = 156;
 const MAX_GRASS_BLADES = GRASS_GRID_SIDE * GRASS_GRID_SIDE;
 
 interface BladeStroke {
@@ -178,6 +178,140 @@ function createFallbackShadowTexture(): THREE.DataTexture {
   return tex;
 }
 
+interface TuftBladeSpec {
+  offsetX: number;
+  offsetZ: number;
+  leanDeg: number;
+  heightMul: number;
+  widthMul: number;
+}
+
+// 7 staggered, overlapping slender vertical blades (-22°, -13°, -5°, 0°, +6°, +14°, +23°) across a
+// wider interlocking footprint (±0.42u) with varied heights (0.62x..1.18x) — 7x density per instance.
+const TUFT_BLADES: readonly TuftBladeSpec[] = [
+  { offsetX: -0.39, offsetZ: -0.18, leanDeg: -22, heightMul: 0.74, widthMul: 0.92 },
+  { offsetX: -0.24, offsetZ: 0.31, leanDeg: -13, heightMul: 0.96, widthMul: 0.98 },
+  { offsetX: -0.10, offsetZ: -0.34, leanDeg: -5, heightMul: 1.14, widthMul: 1.02 },
+  { offsetX: 0.02, offsetZ: 0.06, leanDeg: 0, heightMul: 1.18, widthMul: 1.04 },
+  { offsetX: 0.14, offsetZ: -0.26, leanDeg: 6, heightMul: 0.90, widthMul: 0.98 },
+  { offsetX: 0.28, offsetZ: 0.34, leanDeg: 14, heightMul: 0.82, widthMul: 0.95 },
+  { offsetX: 0.41, offsetZ: -0.11, leanDeg: 23, heightMul: 0.62, widthMul: 0.90 },
+];
+
+/**
+ * Build a 4-blade staggered grass tuft BufferGeometry with 2 vertical segments per blade
+ * (24 vertices, 16 triangles) so tips bend smoothly in the wind with zero extra draw calls.
+ */
+function buildStaggeredTuftGeometry(): THREE.BufferGeometry {
+  const segsY = 2;
+  const rowsPerBlade = segsY + 1;
+  const vertsPerBlade = rowsPerBlade * 2;
+  const bladeCount = TUFT_BLADES.length;
+  const totalVerts = bladeCount * vertsPerBlade;
+  const totalIndices = bladeCount * segsY * 6;
+
+  const positions = new Float32Array(totalVerts * 3);
+  const uvs = new Float32Array(totalVerts * 2);
+  const bladeMeta = new Float32Array(totalVerts * 4);
+  const indices = new Uint16Array(totalIndices);
+
+  const baseHalfW = 0.024;
+  const baseH = 0.38;
+  const rowWidths: readonly number[] = [1.0, 0.94, 0.74];
+
+  let vCursor = 0;
+  let iCursor = 0;
+
+  for (let b = 0; b < bladeCount; b++) {
+    const spec = TUFT_BLADES[b];
+    const leanRad = (spec.leanDeg * Math.PI) / 180;
+    const h = baseH * spec.heightMul;
+    const halfW = baseHalfW * spec.widthMul;
+    const baseVertex = vCursor;
+
+    for (let r = 0; r <= segsY; r++) {
+      const t = r / segsY;
+      const y = t * h;
+      const w = halfW * rowWidths[r];
+
+      // Left edge vertex
+      positions[vCursor * 3 + 0] = -w;
+      positions[vCursor * 3 + 1] = y;
+      positions[vCursor * 3 + 2] = 0;
+      uvs[vCursor * 2 + 0] = 0;
+      uvs[vCursor * 2 + 1] = t;
+      bladeMeta[vCursor * 4 + 0] = spec.offsetX;
+      bladeMeta[vCursor * 4 + 1] = spec.offsetZ;
+      bladeMeta[vCursor * 4 + 2] = leanRad;
+      bladeMeta[vCursor * 4 + 3] = b;
+      vCursor++;
+
+      // Right edge vertex
+      positions[vCursor * 3 + 0] = w;
+      positions[vCursor * 3 + 1] = y;
+      positions[vCursor * 3 + 2] = 0;
+      uvs[vCursor * 2 + 0] = 1;
+      uvs[vCursor * 2 + 1] = t;
+      bladeMeta[vCursor * 4 + 0] = spec.offsetX;
+      bladeMeta[vCursor * 4 + 1] = spec.offsetZ;
+      bladeMeta[vCursor * 4 + 2] = leanRad;
+      bladeMeta[vCursor * 4 + 3] = b;
+      vCursor++;
+    }
+
+    for (let s = 0; s < segsY; s++) {
+      const bl = baseVertex + s * 2;
+      const br = bl + 1;
+      const tl = bl + 2;
+      const tr = bl + 3;
+      indices[iCursor++] = bl;
+      indices[iCursor++] = br;
+      indices[iCursor++] = tr;
+      indices[iCursor++] = bl;
+      indices[iCursor++] = tr;
+      indices[iCursor++] = tl;
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  geo.setAttribute('aBladeMeta', new THREE.BufferAttribute(bladeMeta, 4));
+  geo.setIndex(new THREE.BufferAttribute(indices, 1));
+  return geo;
+}
+
+/** Deterministic 2D value noise for CPU-side FBM grass tuft clumping (zero per-frame allocs). */
+function cpuHash2(ix: number, iy: number): number {
+  const s = Math.sin(ix * 127.1 + iy * 311.7) * 43758.5453123;
+  return s - Math.floor(s);
+}
+
+function cpuFbm2(x: number, y: number): number {
+  let sum = 0;
+  let amp = 0.65;
+  let fx = x;
+  let fy = y;
+  for (let o = 0; o < 2; o++) {
+    const ix = Math.floor(fx);
+    const iy = Math.floor(fy);
+    const tx = fx - ix;
+    const ty = fy - iy;
+    const ux = tx * tx * (3 - 2 * tx);
+    const uy = ty * ty * (3 - 2 * ty);
+    const a = cpuHash2(ix, iy);
+    const b = cpuHash2(ix + 1, iy);
+    const c = cpuHash2(ix, iy + 1);
+    const d = cpuHash2(ix + 1, iy + 1);
+    const n = a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+    sum += n * amp;
+    fx = fx * 2.03 + 13.7;
+    fy = fy * 2.03 + 7.3;
+    amp *= 0.35;
+  }
+  return sum;
+}
+
 const VORONOI_WIND_GLSL = /* glsl */ `
   float gHash(vec2 p) {
     return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
@@ -259,6 +393,7 @@ const VORONOI_WIND_GLSL = /* glsl */ `
 `;
 
 const GRASS_VERTEX_SHADER = /* glsl */ `
+  attribute vec4 aBladeMeta;
   attribute vec3 aOffset;
   attribute float aScale;
   attribute float aVariety;
@@ -290,21 +425,26 @@ const GRASS_VERTEX_SHADER = /* glsl */ `
   uniform float uGrassFineness;
   uniform float uGrassPacking;
   uniform float uPlayerAuraRadius;
+  uniform float uGrassStyleMode;
 
   varying vec2 vUv;
   varying float vGlyphIdx;
   varying float vGlyphVar;
+  varying float vBladeId;
   varying float vSpotShadow;
   varying float vPlayerAura;
   varying float vGustSheen;
   varying vec3 vWorldPos;
+  varying vec3 vBladeNormal;
 
   ${VORONOI_WIND_GLSL}
 
   void main() {
     vUv = uv;
+    vBladeId = aBladeMeta.w;
+    vBladeNormal = vec3(0.0, 1.0, 0.0);
 
-    // Wrap/tile the quad into a 36x36 ring centered on the player so it stays
+    // Wrap/tile the tuft into a 36x36 ring centered on the player so it stays
     // anchored in world space without sliding, and budget never scales with map size.
     vec2 basePos2D = vec2(aOffset.x, -aOffset.z);
     vec2 rel = mod(basePos2D - uPlayerPos + uRing * 0.5, uRing) - uRing * 0.5;
@@ -316,9 +456,9 @@ const GRASS_VERTEX_SHADER = /* glsl */ `
       ? mix(uHeightMin, uHeightMax, texture2D(uHeightMap, terrainUv).r)
       : 0.0;
 
-    // Fast clip-space frustum cull before terrain/dark-spot/wind work so off-screen quads cost near zero.
+    // Fast clip-space frustum cull before terrain/dark-spot/wind work so off-screen tufts cost near zero.
     vec4 anchorClip = projectionMatrix * viewMatrix * vec4(wrapped.x, groundH, -wrapped.y, 1.0);
-    if (abs(anchorClip.x) > anchorClip.w * 1.12 || abs(anchorClip.y) > anchorClip.w * 1.16) {
+    if (abs(anchorClip.x) > anchorClip.w * 1.14 || abs(anchorClip.y) > anchorClip.w * 1.18) {
       vGlyphIdx = 0.0;
       vGlyphVar = 1.0;
       vSpotShadow = 1.0;
@@ -329,7 +469,9 @@ const GRASS_VERTEX_SHADER = /* glsl */ `
       return;
     }
 
-    // Hide quads inside water, below wet riverbank level, on dirt footpaths, inside buildings, or in Level 2's clearing.
+    // Hide tufts inside water, below wet riverbank level, inside buildings, or in Level 3's clearing.
+    // Along dirt/stone paths, modulate exclusion with world-space noise (+/-0.9u) so grass encroaches
+    // organically along the border and stray tufts poke up between worn flagstones.
     vec4 t = texture2D(uTerrainMap, terrainUv);
     float edgeDist = (t.r * 255.0 - 128.0) / 128.0 * uSdfRange;
     float underwater = (edgeDist < 0.35 || (uHasElevation > 0.5 && groundH < 0.14)) ? 1.0 : 0.0;
@@ -344,17 +486,20 @@ const GRASS_VERTEX_SHADER = /* glsl */ `
       if (grassOff > 0.5) {
         hide = 1.0;
       } else if (grassOn < 0.5) {
-        if (uHasElevation > 0.5) {
-          // Level 1 frayed dirt path shoulders: thin density smoothly and shorten edge blades.
-          if (t.b > 0.74) {
-            hide = 1.0;
-          } else if (t.b > 0.14) {
-            float thinProb = smoothstep(0.14, 0.72, t.b);
-            if (aVariety < thinProb * 0.92) hide = 1.0;
-            pathHeightMul = 1.0 - 0.52 * thinProb;
-          }
-        } else if (t.b > 0.55) {
-          hide = 1.0;
+        vec2 featherShift = vec2(
+          gFbm(wrapped * 0.42 + vec2(3.7, -5.1)) - 0.5,
+          gFbm(wrapped * 0.42 + vec2(-8.3, 6.4)) - 0.5
+        ) * 1.8;
+        vec2 featheredUv = clamp((wrapped + featherShift + uWorldSize * 0.5) / uWorldSize, vec2(0.0), vec2(1.0));
+        float featheredPath = texture2D(uTerrainMap, featheredUv).b;
+        float pathBlend = mix(t.b, featheredPath, 0.68);
+        float edgeJitter = (gNoise(wrapped * 1.45) - 0.5) * 0.24;
+        float effPath = clamp(pathBlend + edgeJitter, 0.0, 1.0);
+        if (effPath > 0.10) {
+          float thinProb = smoothstep(0.10, 0.86, effPath);
+          float maxThin = effPath > 0.84 ? 0.955 : 0.92;
+          if (aVariety < thinProb * maxThin) hide = 1.0;
+          pathHeightMul = 1.0 - 0.42 * thinProb;
         }
       }
     }
@@ -393,13 +538,23 @@ const GRASS_VERTEX_SHADER = /* glsl */ `
       return;
     }
 
-    // Domain-warped 2D Voronoi cellular wind blobs: blades inside the same organic cell
-    // lean and ripple in unison, with subtle transitions at cell seams.
-    vec2 worldXZ = vec2(wrapped.x, -wrapped.y);
-    float blobTilt = evalVoronoiBlobWind(worldXZ, uTime, uWindSpeed);
-    float windAngle = blobTilt * 0.25 * mix(0.85, uSwayAmp, 0.45);
+    // Rotate the 4 staggered blades of this tuft around Y per instance so zero stencil repeats appear.
+    float tuftYaw = aVariety * 6.2831853 + aScale * 3.7;
+    float cy = cos(tuftYaw);
+    float sy = sin(tuftYaw);
+    vec2 bladeLocalXZ = vec2(
+      aBladeMeta.x * cy - aBladeMeta.y * sy,
+      aBladeMeta.x * sy + aBladeMeta.y * cy
+    );
+    vec2 bladePos2D = wrapped + bladeLocalXZ;
 
-    // Distribute evenly across the 5 densely-packed straight-stroke carpet cells (0..4).
+    // Domain-warped 2D Voronoi cellular wind blobs: blades inside the same organic cell
+    // sway and ripple in unison, with subtle transitions at cell seams.
+    vec2 worldXZ = vec2(bladePos2D.x, -bladePos2D.y);
+    float blobTilt = evalVoronoiBlobWind(worldXZ, uTime, uWindSpeed);
+    float windAmpMul = mix(1.0, 0.58, uGrassStyleMode);
+    float windAngle = blobTilt * 0.24 * mix(0.85, uSwayAmp, 0.45) * windAmpMul;
+
     vGlyphIdx = min(4.0, floor(aVariety * 5.0));
 
     // Tree / building dark-spot shadow footprints (combined with live directional shadow map in fragment shader).
@@ -407,65 +562,91 @@ const GRASS_VERTEX_SHADER = /* glsl */ `
     for (int i = 0; i < ${MAX_DARK_SPOTS}; i++) {
       if (float(i) >= uDarkCount) break;
       vec4 s = uDarkSpots[i];
-      float d = distance(wrapped, s.xy);
+      float d = distance(bladePos2D, s.xy);
       spotShadow *= 1.0 - s.w * (1.0 - smoothstep(0.0, s.z, d));
     }
 
     float pAura = 1.0 - smoothstep(0.45, max(1.3, uPlayerAuraRadius), distP);
     pAura *= pAura;
 
-    // Part, lean, and compress grass around the player, NPCs, enemies, bosses, and clones.
+    // Tight, subtle grass parting around player, NPCs, enemies, bosses, and clones.
     vec2 totalPush = vec2(0.0);
     float totalFlatten = 0.0;
+    float actorRadiusMul = mix(1.0, 0.65, uGrassStyleMode);
+    float actorStrengthMul = mix(1.0, 0.55, uGrassStyleMode);
     for (int i = 0; i < ${MAX_GRASS_ACTORS}; i++) {
       if (float(i) >= uGrassActorCount) break;
       vec4 actor = uGrassActors[i];
-      vec2 toBladeA = wrapped - actor.xy;
+      vec2 toBladeA = bladePos2D - actor.xy;
       float dA = length(toBladeA);
-      if (dA < actor.z) {
-        float m = 1.0 - smoothstep(0.10, actor.z, dA);
+      float effRadius = actor.z * actorRadiusMul;
+      if (dA < effRadius) {
+        float m = 1.0 - smoothstep(0.08, effRadius, dA);
         vec2 dirA = dA > 0.001 ? toBladeA / dA : vec2(1.0, 0.0);
-        totalPush += dirA * (m * actor.w);
-        totalFlatten = max(totalFlatten, m * clamp(actor.w * 1.45, 0.0, 1.0));
+        float effW = actor.w * actorStrengthMul;
+        totalPush += dirA * (m * effW);
+        totalFlatten = max(totalFlatten, m * clamp(effW * 1.35, 0.0, 1.0));
       }
     }
+    float maxPush = mix(0.92, 0.46, uGrassStyleMode);
     float pushLen = length(totalPush);
-    if (pushLen > 0.92) {
-      totalPush *= 0.92 / pushLen;
+    if (pushLen > maxPush) {
+      totalPush *= maxPush / pushLen;
     }
     vec2 push2D = totalPush * uv.y;
 
     vec3 camRight = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
     vec3 camUp    = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
     vec3 pushWorld = vec3(totalPush.x, 0.0, -totalPush.y);
-    float actorLean = clamp(dot(pushWorld, camRight) * 0.65, -0.58, 0.58);
-    float rotAngle = aLean + windAngle + actorLean;
+    float actorLean = clamp(
+      dot(pushWorld, camRight) * mix(0.65, 0.34, uGrassStyleMode),
+      -mix(0.58, 0.28, uGrassStyleMode),
+      mix(0.58, 0.28, uGrassStyleMode)
+    );
+    // Combine each blade's staggered lean (-18°, -4°, +5°, +19°) with gentle tuft variance, wind & parting.
+    float bladeLean = aBladeMeta.z + aLean * 0.55 + windAngle + actorLean;
 
-    // Camera-aligned root-pivoted lean rotation + cohesive blob tip shear + boot flatten.
-    float packWidth = mix(0.95, 1.12, clamp((uGrassPacking - 0.5) / 3.0, 0.0, 1.0));
+    // Lush meadow proportions (~0.78x..0.92x original 3D height) with slender crisp stroke width.
+    float packWidth = mix(0.95, 1.08, clamp((uGrassPacking - 0.5) / 7.5, 0.0, 1.0));
     float fineScale = (aScale * packWidth) / max(0.5, uGrassFineness);
     float totalHeightScale = uHeightScale * uGrassHeightScale;
     float wheatWidthBoost = mix(1.0, 1.20, clamp((totalHeightScale - 1.0) * 0.65, 0.0, 1.0));
-    float flattenHeight = mix(1.0, 0.56, totalFlatten);
-    float scaleX = fineScale * aSizeVar.x * wheatWidthBoost * visibleScale;
-    float scaleY = fineScale * aSizeVar.y * totalHeightScale * pathHeightMul * flattenHeight * visibleScale;
+    float flattenHeight = mix(1.0, mix(0.56, 0.78, uGrassStyleMode), totalFlatten);
+    float lushHeightMul = mix(1.0, 0.78 + 0.14 * fract(aVariety * 5.7 + aBladeMeta.w * 0.31), uGrassStyleMode);
+    float strokeWidthMul = mix(1.45, 1.0, uGrassStyleMode);
+    float scaleX = fineScale * aSizeVar.x * wheatWidthBoost * strokeWidthMul * visibleScale;
+    float scaleY = fineScale * aSizeVar.y * totalHeightScale * pathHeightMul * flattenHeight * lushHeightMul * visibleScale;
 
-    float ca = cos(rotAngle);
-    float sa = sin(rotAngle);
+    // 2-segment curved vertical blade: root rises upright while mid & tip curve smoothly with lean & wind.
+    float tSeg = clamp(uv.y, 0.0, 1.0);
     float lx = position.x * scaleX;
     float ly = position.y * scaleY;
-    float tipSway = blobTilt * 0.085 * (uv.y * uv.y) * scaleY;
-    float rx = lx * ca + ly * sa + tipSway;
-    float ry = -lx * sa + ly * ca;
+    float curveFrac = tSeg * (0.42 + 0.58 * tSeg);
+    float tipSway = blobTilt * 0.070 * windAmpMul * (tSeg * tSeg) * scaleY;
+    float rx = lx + sin(bladeLean) * (ly * curveFrac) + tipSway;
+    float ry = ly * (1.0 - 0.16 * (1.0 - cos(bladeLean)) * tSeg);
 
-    vec3 anchor = vec3(wrapped.x + push2D.x, groundH, -(wrapped.y + push2D.y));
+    vec3 anchor = vec3(bladePos2D.x + push2D.x, groundH, -(bladePos2D.y + push2D.y));
     vec3 worldPos = anchor + camRight * rx + camUp * ry;
+
+    // World-space blade normal fanned outward around each 7-blade tuft + wind tilt so
+    // directional moonlight tip-glints sweep organically across the meadow with Moon Azimuth.
+    vec2 radialXZ = vec2(bladeLocalXZ.x, -bladeLocalXZ.y);
+    float radLen = length(radialXZ);
+    vec2 radialDir = radLen > 0.001 ? radialXZ / radLen : vec2(cy, sy);
+    float tiltHoriz = mix(0.42, 0.88, tSeg);
+    vec3 bladeNorm = normalize(vec3(
+      radialDir.x * tiltHoriz + sin(bladeLean) * 0.32,
+      0.56 + 0.24 * (1.0 - tSeg),
+      radialDir.y * tiltHoriz + cos(bladeLean) * 0.12 * sy
+    ));
 
     vGlyphVar = 0.86 + 0.28 * aVariety;
     vSpotShadow = spotShadow;
     vPlayerAura = pAura;
-    vGustSheen = smoothstep(-0.15, 0.95, blobTilt) * 0.18;
+    vGustSheen = smoothstep(-0.15, 0.95, blobTilt) * 0.16;
     vWorldPos = worldPos;
+    vBladeNormal = bladeNorm;
 
     gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
   }
@@ -481,9 +662,12 @@ const GRASS_FRAGMENT_SHADER = /* glsl */ `
   uniform vec3 uGrassTipColor;
   uniform vec3 uOverallLightColor;
   uniform vec3 uAmbientTintColor;
+  uniform vec3 uLightDir;
+  uniform float uKeyLightIntensity;
   uniform float uPlayerAuraIntensity;
   uniform float uLocalShadowLift;
   uniform float uUnifiedFoliage;
+  uniform float uGrassStyleMode;
   uniform vec4 uTorchLight;
 
   uniform sampler2D uDirShadowMap;
@@ -495,10 +679,12 @@ const GRASS_FRAGMENT_SHADER = /* glsl */ `
   varying vec2 vUv;
   varying float vGlyphIdx;
   varying float vGlyphVar;
+  varying float vBladeId;
   varying float vSpotShadow;
   varying float vPlayerAura;
   varying float vGustSheen;
   varying vec3 vWorldPos;
+  varying vec3 vBladeNormal;
 
   // 4-tap PCF lookup against the primary directional light's shadow map.
   // Explicitly rejects UV outside [0.02, 0.98] or depth > 1.0 and smoothly fades
@@ -529,32 +715,66 @@ const GRASS_FRAGMENT_SHADER = /* glsl */ `
   }
 
   void main() {
-    vec2 atlasUv = vec2((vGlyphIdx + vUv.x) / uGlyphCount, vUv.y);
-    float a = texture2D(uGlyphTex, atlasUv).a;
-    float discardThresh = uUnifiedFoliage > 0.5 ? 0.30 : 0.44;
-    if (a < discardThresh) discard;
+    float yNorm = clamp(vUv.y, 0.0, 1.0);
+    // In blades_3d fallback mode, taper the upper tip cleanly for classic 3D leaf silhouette.
+    if (uGrassStyleMode < 0.5) {
+      float edgeDist = abs(vUv.x - 0.5) * 2.0;
+      float maxHalf = mix(1.0, 0.14, yNorm * yNorm);
+      if (edgeDist > maxHalf) discard;
+    }
 
     // Combine real directional shadow map (trees, canopies, buildings, pillars) with soft dark spots.
-    // Keep directional cast shadows authoritative right up to the player's feet: cap localShadowLift
-    // on shadowed grass to a subtle floor (<= 0.08) and mask playerAura brightening by shadowFactor.
+    // Shadowed grass drops cleanly to ~0.14 luminance while lit grass stays lush and vibrant.
     float dirShadow = sampleDirectionalShadow(vWorldPos);
-    float shadowFactor = min(vSpotShadow, dirShadow);
-    float shadowLiftCap = min(uLocalShadowLift, 0.08) * vPlayerAura;
+    float sharpDirShadow = uGrassStyleMode > 0.5
+      ? smoothstep(0.14, 0.86, dirShadow)
+      : dirShadow;
+    float shadowFactor = min(vSpotShadow, sharpDirShadow);
+    float liftMax = uGrassStyleMode > 0.5 ? 0.05 : 0.08;
+    float shadowLiftCap = min(uLocalShadowLift, liftMax) * vPlayerAura;
     float effectiveShadow = min(1.0, shadowFactor + (1.0 - shadowFactor) * shadowLiftCap);
-    float shadowMult = mix(0.24, 1.0, effectiveShadow);
+    float shadowFloor = uGrassStyleMode > 0.5 ? 0.14 : 0.24;
+    float shadowMult = mix(shadowFloor, 1.0, effectiveShadow);
 
-    // Inverted vertical gradient (brighter base -> darker tip on Level 1; golden wheat on Level 2).
-    float vBladeY = clamp(vUv.y, 0.0, 1.0);
     vec3 lightMul = mix(vec3(1.0), uOverallLightColor, 0.42);
-    vec3 baseCol = uGrassBaseColor * lightMul;
-    vec3 tipCol  = mix(uGrassTipColor * lightMul, uAmbientTintColor * 0.22, 0.08);
-    vec3 bladeCol = mix(baseCol, tipCol, vBladeY) * vGlyphVar;
+    // Dark-root -> bright-tip depth gradient: bottom 30% darkens steeply toward #030805
+    // so bright upper blade tips pop crisply in front of dark roots behind them.
+    float baseLum = dot(uGrassBaseColor, vec3(0.299, 0.587, 0.114));
+    float tipLum  = dot(uGrassTipColor,  vec3(0.299, 0.587, 0.114));
+    vec3 darkCol   = baseLum <= tipLum ? uGrassBaseColor : uGrassTipColor;
+    vec3 brightCol = baseLum <= tipLum ? uGrassTipColor  : uGrassBaseColor;
 
-    vec3 ink = bladeCol * shadowMult;
-    float auraShadowMask = mix(0.30, 1.0, shadowFactor);
+    vec3 bladeCol;
+    if (uGrassStyleMode > 0.5) {
+      vec3 rootBlack = min(darkCol * 0.35, vec3(0.008, 0.020, 0.012));
+      float rootRise = smoothstep(0.0, 0.30, yNorm);
+      float tipRise = smoothstep(0.26, 0.96, yNorm);
+      vec3 midCol = mix(darkCol * 1.25, brightCol * 0.84, 0.48) * lightMul;
+      vec3 tipCol = brightCol * 1.24 * lightMul;
+      vec3 gradCol = mix(rootBlack, mix(midCol, tipCol, tipRise), rootRise);
+      // Subtle per-blade brightness variance (0.82..1.18) so individual strokes read clearly in dense carpets.
+      float bladeHash = fract(vGlyphVar * 17.31 + vBladeId * 0.381966 + vGlyphIdx * 0.19);
+      float bladeVar = 0.82 + 0.36 * bladeHash;
+      bladeCol = gradCol * bladeVar;
+    } else {
+      vec3 baseCol = uGrassBaseColor * lightMul;
+      vec3 tipCol  = mix(uGrassTipColor * lightMul, uAmbientTintColor * 0.22, 0.08);
+      bladeCol = mix(baseCol, tipCol, yNorm) * vGlyphVar;
+    }
+
+    // Directional moonlight shading & crisp moonlight tip-glint obeying directional shadows.
+    vec3 moonDir = normalize(uLightDir);
+    float moonDot = max(dot(normalize(vBladeNormal), moonDir), 0.0);
+    float keyStrength = clamp(uKeyLightIntensity / 2.7, 0.35, 1.85);
+    float dirShade = mix(0.76, 1.16, moonDot);
+    vec3 ink = bladeCol * dirShade * shadowMult;
+    float tipGlint = pow(moonDot, 3.0) * smoothstep(0.38, 0.98, yNorm) * effectiveShadow * keyStrength;
+    ink += uOverallLightColor * tipGlint * (uGrassStyleMode > 0.5 ? 0.36 : 0.26);
+
+    float auraShadowMask = mix(uGrassStyleMode > 0.5 ? 0.12 : 0.30, 1.0, shadowFactor);
     ink += uOverallLightColor * (
-      vGustSheen * 0.16 * effectiveShadow +
-      vPlayerAura * uPlayerAuraIntensity * 0.12 * auraShadowMask
+      vGustSheen * (uGrassStyleMode > 0.5 ? 0.12 : 0.16) * effectiveShadow * smoothstep(0.25, 0.9, yNorm) +
+      vPlayerAura * uPlayerAuraIntensity * (uGrassStyleMode > 0.5 ? 0.09 : 0.12) * auraShadowMask * smoothstep(0.15, 0.85, yNorm)
     );
     if (uTorchLight.w > 0.001) {
       float tDist = length(vWorldPos - uTorchLight.xyz);
@@ -602,9 +822,11 @@ const FLOWER_VERTEX_SHADER = /* glsl */ `
   uniform float uFlowerScale;
   uniform float uFlowerDensity;
   uniform float uPlayerAuraRadius;
+  uniform float uGrassStyleMode;
 
   varying vec2 vUv;
   varying float vGlyph;
+  varying float vFlowerKind;
   varying vec3 vCol;
   varying vec3 vWorldPos;
   varying float vPlayerAura;
@@ -614,6 +836,7 @@ const FLOWER_VERTEX_SHADER = /* glsl */ `
   void main() {
     vUv = uv;
     vGlyph = aGlyph;
+    vFlowerKind = fract(aBright * 37.13 + aGlyph * 0.317);
 
     vec2 basePos2D = vec2(aOffset.x, -aOffset.z);
     vec2 rel = mod(basePos2D - uPlayerPos + uRing * 0.5, uRing) - uRing * 0.5;
@@ -646,8 +869,19 @@ const FLOWER_VERTEX_SHADER = /* glsl */ `
       float grassOn = t.a > 0.72 ? 1.0 : 0.0;
       if (grassOff > 0.5) {
         hide = 1.0;
-      } else if (grassOn < 0.5 && t.b > (uHasElevation > 0.5 ? 0.34 : 0.55)) {
-        hide = 1.0;
+      } else if (grassOn < 0.5) {
+        // Match the grass feathered path border (+/-0.9u noise feather) so flowers nestle naturally along edges.
+        vec2 featherShift = vec2(
+          gFbm(wrapped * 0.42 + vec2(3.7, -5.1)) - 0.5,
+          gFbm(wrapped * 0.42 + vec2(-8.3, 6.4)) - 0.5
+        ) * 1.8;
+        vec2 featheredUv = clamp((wrapped + featherShift + uWorldSize * 0.5) / uWorldSize, vec2(0.0), vec2(1.0));
+        float pathBlend = mix(t.b, texture2D(uTerrainMap, featheredUv).b, 0.68);
+        float pathLimit = uHasElevation > 0.5 ? 0.32 : 0.52;
+        if (pathBlend > pathLimit) {
+          float thinProb = smoothstep(pathLimit, 0.78, pathBlend);
+          if (vFlowerKind < thinProb * 0.96) hide = 1.0;
+        }
       }
     }
 
@@ -678,10 +912,26 @@ const FLOWER_VERTEX_SHADER = /* glsl */ `
     }
 
     vec2 worldXZ = vec2(wrapped.x, -wrapped.y);
+    // In typographic_strokes mode, organically cluster micro-blossom pockets across lit meadows.
+    if (uGrassStyleMode > 0.5) {
+      float clusterMask = gFbm(worldXZ * 0.32 + vec2(5.1, -2.7));
+      if (clusterMask < 0.41) {
+        vCol = vec3(0.0);
+        vWorldPos = vec3(0.0);
+        vPlayerAura = 0.0;
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        return;
+      }
+    }
+
     float blobTilt = evalVoronoiBlobWind(worldXZ, uTime, uWindSpeed);
-    float sway = blobTilt * 0.075 * mix(0.85, uSwayAmp, 0.45);
+    float sway = blobTilt * 0.075 * mix(0.85, uSwayAmp, 0.45) * mix(1.0, 0.55, uGrassStyleMode);
     float tw = 0.88 + 0.16 * sin(wrapped.x * 3.7 - wrapped.y * 2.9 + uTime * 2.1);
     vec3 baseCol = mix(uFlowerColor, uFlowerAccentColor, aIsAccent);
+    // In typographic_strokes mode, keep crisp pale dew/blossom contrast while respecting live color pickers.
+    if (uGrassStyleMode > 0.5) {
+      baseCol = mix(baseCol, vec3(0.90, 0.96, 1.0), 0.24) * 0.96;
+    }
     // Keep live-edited uFlowerColor / uFlowerAccentColor faithful across all biomes.
     float bloomLift = mix(0.92, 1.12, clamp((uFlowerDensity - 0.30) / 0.95, 0.0, 1.0));
     vCol = baseCol * aBright * tw * bloomLift;
@@ -693,30 +943,37 @@ const FLOWER_VERTEX_SHADER = /* glsl */ `
     // Part & dip wildflowers cleanly around the player, NPCs, enemies, bosses, and clones.
     vec2 fPush = vec2(0.0);
     float fFlatten = 0.0;
+    float fRadiusMul = mix(1.0, 0.65, uGrassStyleMode);
+    float fStrengthMul = mix(1.0, 0.55, uGrassStyleMode);
     for (int i = 0; i < ${MAX_GRASS_ACTORS}; i++) {
       if (float(i) >= uGrassActorCount) break;
       vec4 actor = uGrassActors[i];
       vec2 toFlower = wrapped - actor.xy;
       float dA = length(toFlower);
-      if (dA < actor.z) {
-        float m = 1.0 - smoothstep(0.10, actor.z, dA);
+      float effRadius = actor.z * fRadiusMul;
+      if (dA < effRadius) {
+        float m = 1.0 - smoothstep(0.08, effRadius, dA);
         vec2 dirA = dA > 0.001 ? toFlower / dA : vec2(1.0, 0.0);
-        fPush += dirA * (m * actor.w * 0.85);
-        fFlatten = max(fFlatten, m * clamp(actor.w * 1.35, 0.0, 1.0));
+        float effW = actor.w * fStrengthMul;
+        fPush += dirA * (m * effW * 0.85);
+        fFlatten = max(fFlatten, m * clamp(effW * 1.25, 0.0, 1.0));
       }
     }
     float fPushLen = length(fPush);
-    if (fPushLen > 0.80) {
-      fPush *= 0.80 / fPushLen;
+    float fMaxPush = mix(0.80, 0.42, uGrassStyleMode);
+    if (fPushLen > fMaxPush) {
+      fPush *= fMaxPush / fPushLen;
     }
 
-    // Lift blossom cleanly +0.12 to +0.22 units above surrounding grass blade tips
-    // so wildflowers read crisply in classic_fine and all directional/material ASCII modes.
+    // Place micro-blossoms at mid-to-upper grass height (0.75x..1.05x lush tuft height).
     float flowerHeightScale = uHeightScale * uGrassHeightScale;
-    float avgGrassTipH = (0.38 / max(0.75, uGrassFineness)) * flowerHeightScale;
-    float tipClearance = mix(0.12, 0.22, clamp((aBright - 0.86) / 0.34, 0.0, 1.0));
-    float liftH = (avgGrassTipH + tipClearance) * mix(1.0, 0.42, fFlatten);
-    float sc = (uFlowerScale / max(0.75, uGrassFineness * 0.72)) * visibleScale;
+    float avgTuftH = (0.38 * 0.88 / max(0.75, uGrassFineness)) * flowerHeightScale;
+    float heightHash = clamp((aBright - 0.86) / 0.34, 0.0, 1.0);
+    float liftH = uGrassStyleMode > 0.5
+      ? avgTuftH * mix(0.75, 1.05, heightHash) * mix(1.0, 0.60, fFlatten)
+      : ((0.38 / max(0.75, uGrassFineness)) * flowerHeightScale + mix(0.12, 0.22, heightHash)) * mix(1.0, 0.55, fFlatten);
+    float styleSc = mix(1.0, 0.56, uGrassStyleMode);
+    float sc = (uFlowerScale * styleSc / max(0.75, uGrassFineness * 0.72)) * visibleScale;
     vec3 camRight = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
     vec3 camUp    = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
     vec3 anchor = vec3(wrapped.x + fPush.x, groundH + liftH, -(wrapped.y + fPush.y));
@@ -733,6 +990,7 @@ const FLOWER_FRAGMENT_SHADER = /* glsl */ `
   uniform sampler2D uGlyphTex;
   uniform float uGlyphCount;
   uniform float uLocalShadowLift;
+  uniform float uGrassStyleMode;
   uniform vec4 uTorchLight;
   uniform sampler2D uDirShadowMap;
   uniform mat4 uDirShadowMatrix;
@@ -742,6 +1000,7 @@ const FLOWER_FRAGMENT_SHADER = /* glsl */ `
 
   varying vec2 vUv;
   varying float vGlyph;
+  varying float vFlowerKind;
   varying vec3 vCol;
   varying vec3 vWorldPos;
   varying float vPlayerAura;
@@ -772,14 +1031,27 @@ const FLOWER_FRAGMENT_SHADER = /* glsl */ `
   }
 
   void main() {
-    vec2 atlasUv = vec2((vGlyph + vUv.x) / uGlyphCount, vUv.y);
-    float a = texture2D(uGlyphTex, atlasUv).a;
-    if (a < 0.32) discard;
+    if (uGrassStyleMode > 0.5) {
+      // Procedural SDF micro-blossoms: ~60% crisp hollow 'o' ring, ~40% crisp '·' pinpoint dot.
+      float dist = length(vUv - vec2(0.5));
+      if (vFlowerKind < 0.60) {
+        if (abs(dist - 0.34) > 0.12) discard;
+      } else {
+        if (dist > 0.22) discard;
+      }
+    } else {
+      vec2 atlasUv = vec2((vGlyph + vUv.x) / uGlyphCount, vUv.y);
+      float a = texture2D(uGlyphTex, atlasUv).a;
+      if (a < 0.32) discard;
+    }
 
     float dirShadow = sampleDirectionalShadow(vWorldPos);
-    float shadowLiftCap = min(uLocalShadowLift, 0.14) * vPlayerAura;
-    float effectiveShadow = min(1.0, dirShadow + (1.0 - dirShadow) * shadowLiftCap);
-    float shadowMult = mix(0.45, 1.0, effectiveShadow);
+    float sharpDirShadow = uGrassStyleMode > 0.5
+      ? smoothstep(0.14, 0.86, dirShadow)
+      : dirShadow;
+    float shadowLiftCap = min(uLocalShadowLift, 0.10) * vPlayerAura;
+    float effectiveShadow = min(1.0, sharpDirShadow + (1.0 - sharpDirShadow) * shadowLiftCap);
+    float shadowMult = mix(uGrassStyleMode > 0.5 ? 0.14 : 0.45, 1.0, effectiveShadow);
     vec3 outCol = vCol * shadowMult;
     if (uTorchLight.w > 0.001) {
       float tDist = length(vWorldPos - uTorchLight.xyz);
@@ -832,13 +1104,13 @@ export class GrassLayer implements IRenderLayer {
     // Keep performant 126x126 uniform grid budget (~14,817 active quads at packing 2.8, up to 15,876).
     const totalBlades = Math.min(MAX_GRASS_BLADES, Math.max(count, MAX_GRASS_BLADES));
 
-    // 1. Wall-to-wall densely packed typographic grass strip quads (4-6 evenly spaced straight blades each)
-    const baseQuad = new THREE.PlaneGeometry(0.68, 0.40);
-    baseQuad.translate(0, 0.19, 0);
+    // 1. 4-blade staggered curved grass tufts (4x visual density at the same instance count)
+    const tuftGeo = buildStaggeredTuftGeometry();
     this.grassGeo = new THREE.InstancedBufferGeometry();
-    this.grassGeo.index = baseQuad.index;
-    this.grassGeo.attributes.position = baseQuad.attributes.position;
-    this.grassGeo.attributes.uv = baseQuad.attributes.uv;
+    this.grassGeo.index = tuftGeo.index;
+    this.grassGeo.attributes.position = tuftGeo.attributes.position;
+    this.grassGeo.attributes.uv = tuftGeo.attributes.uv;
+    this.grassGeo.attributes.aBladeMeta = tuftGeo.attributes.aBladeMeta;
 
     const offsets = new Float32Array(totalBlades * 3);
     const scales = new Float32Array(totalBlades);
@@ -852,8 +1124,14 @@ export class GrassLayer implements IRenderLayer {
       return (seed - 1) / 2147483646;
     };
 
-    // Build jittered uniform grid indices and Fisher-Yates shuffle them so any instanceCount
-    // slice (e.g. grassPacking < 3.0) covers the entire ring evenly with zero bald stripes.
+    const halfArea = areaSize * 0.5;
+    const wrapCoord = (v: number): number => {
+      const r = (((v + halfArea) % areaSize) + areaSize) % areaSize;
+      return r - halfArea;
+    };
+
+    // Build strongly jittered + FBM-clumped scatter indices and Fisher-Yates shuffle them so any
+    // instanceCount slice covers the entire ring evenly with zero horizontal or vertical grid rows.
     const gridSide = Math.ceil(Math.sqrt(totalBlades));
     const cellStep = areaSize / gridSide;
     const order = new Uint32Array(totalBlades);
@@ -870,8 +1148,12 @@ export class GrassLayer implements IRenderLayer {
       const cell = order[idx];
       const gxi = cell % gridSide;
       const gyi = Math.floor(cell / gridSide);
-      const gx = -areaSize * 0.5 + (gxi + 0.15 + rand() * 0.70) * cellStep;
-      const gy = -areaSize * 0.5 + (gyi + 0.15 + rand() * 0.70) * cellStep;
+      const baseX = -halfArea + (gxi + 0.5 + (rand() - 0.5) * 0.96) * cellStep;
+      const baseY = -halfArea + (gyi + 0.5 + (rand() - 0.5) * 0.96) * cellStep;
+      const clumpDx = (cpuFbm2(baseX * 0.19 + 4.1, baseY * 0.19 - 2.3) - 0.5) * cellStep * 1.15;
+      const clumpDy = (cpuFbm2(baseX * 0.19 - 6.7, baseY * 0.19 + 5.9) - 0.5) * cellStep * 1.15;
+      const gx = wrapCoord(baseX + clumpDx);
+      const gy = wrapCoord(baseY + clumpDy);
 
       offsets[idx * 3 + 0] = gx;
       offsets[idx * 3 + 1] = 0.0;
@@ -928,6 +1210,16 @@ export class GrassLayer implements IRenderLayer {
         uAmbientTintColor: {
           value: options.ambientTintColor?.clone() ?? new THREE.Color(cfg.ambientTintColor),
         },
+        uLightDir: {
+          value: new THREE.Vector3(
+            Math.cos(THREE.MathUtils.degToRad(cfg.keyLightElevation)) *
+              Math.sin(THREE.MathUtils.degToRad(cfg.keyLightAzimuth)),
+            Math.sin(THREE.MathUtils.degToRad(cfg.keyLightElevation)),
+            Math.cos(THREE.MathUtils.degToRad(cfg.keyLightElevation)) *
+              Math.cos(THREE.MathUtils.degToRad(cfg.keyLightAzimuth)),
+          ).normalize(),
+        },
+        uKeyLightIntensity: { value: cfg.keyLightIntensity },
         uHeightScale: { value: options.heightScale ?? 1.0 },
         uGrassHeightScale: { value: options.grassHeightScale ?? 1.0 },
         uSwayAmp: { value: options.swayAmp ?? 1.0 },
@@ -942,6 +1234,7 @@ export class GrassLayer implements IRenderLayer {
         uPlayerAuraIntensity: { value: cfg.playerAuraIntensity },
         uLocalShadowLift: { value: cfg.localShadowLift },
         uUnifiedFoliage: { value: cfg.asciiUnifiedFoliage ? 1.0 : 0.0 },
+        uGrassStyleMode: { value: cfg.grassStyleMode === 'typographic_strokes' ? 1.0 : 0.0 },
         uTorchLight: { value: new THREE.Vector4(0, 1.38, 0, 0) },
         uDirShadowMap: { value: this.fallbackShadowTex },
         uDirShadowMatrix: { value: new THREE.Matrix4() },
@@ -951,20 +1244,19 @@ export class GrassLayer implements IRenderLayer {
       },
       transparent: false,
       depthTest: true,
-      depthWrite: false,
+      depthWrite: true,
     });
 
     this.mesh = new THREE.Mesh(this.grassGeo, this.material);
     this.mesh.frustumCulled = false;
     this.object3D.add(this.mesh);
 
-    // 2. Tiny Pinpoint Wildflowers & Dewdrops (o, *, ·) — fixed Fisher-Yates shuffled pool
-    //    so flowerDensity / flowerScale / flowerTint update smoothly with zero geometry rebuilds.
+    // 2. Tiny Pinpoint Wildflowers & Dewdrops (o · o) — fixed Fisher-Yates shuffled pool
+    //    with subtle pairing/clumping so micro-blossoms scatter naturally across lit meadows.
     const flowerDensity = options.flowerDensity ?? 1.0;
     const flowerScale = options.flowerScale ?? 1.0;
     const flowerCount = MAX_FLOWER_INSTANCES;
-    const fQuad = new THREE.PlaneGeometry(0.30, 0.24);
-    fQuad.translate(0, 0.08, 0);
+    const fQuad = new THREE.PlaneGeometry(0.24, 0.24);
     this.flowerGeo = new THREE.InstancedBufferGeometry();
     this.flowerGeo.index = fQuad.index;
     this.flowerGeo.attributes.position = fQuad.attributes.position;
@@ -989,12 +1281,28 @@ export class GrassLayer implements IRenderLayer {
       fOrder[j] = tmp;
     }
 
+    let prevFx = 0;
+    let prevFy = 0;
     for (let idx = 0; idx < flowerCount; idx++) {
-      const cell = fOrder[idx];
-      const gxi = cell % fGridSide;
-      const gyi = Math.floor(cell / fGridSide);
-      const fx = -areaSize * 0.5 + (gxi + 0.18 + rand() * 0.64) * fCellStep;
-      const fy = -areaSize * 0.5 + (gyi + 0.18 + rand() * 0.64) * fCellStep;
+      let fx: number;
+      let fy: number;
+      if (idx > 0 && rand() < 0.45) {
+        // Pair/clump cleanly beside the previous blossom (o · o clusters).
+        const ang = rand() * Math.PI * 2;
+        const rad = 0.28 + rand() * 0.50;
+        fx = wrapCoord(prevFx + Math.cos(ang) * rad);
+        fy = wrapCoord(prevFy + Math.sin(ang) * rad);
+      } else {
+        const cell = fOrder[idx];
+        const gxi = cell % fGridSide;
+        const gyi = Math.floor(cell / fGridSide);
+        const fBaseX = -halfArea + (gxi + 0.5 + (rand() - 0.5) * 0.96) * fCellStep;
+        const fBaseY = -halfArea + (gyi + 0.5 + (rand() - 0.5) * 0.96) * fCellStep;
+        fx = wrapCoord(fBaseX);
+        fy = wrapCoord(fBaseY);
+      }
+      prevFx = fx;
+      prevFy = fy;
 
       fOffsets[idx * 3 + 0] = fx;
       fOffsets[idx * 3 + 1] = 0.03;
@@ -1064,6 +1372,7 @@ export class GrassLayer implements IRenderLayer {
         uFlowerDensity: { value: flowerDensity },
         uPlayerAuraRadius: { value: cfg.playerAuraRadius },
         uLocalShadowLift: { value: cfg.localShadowLift },
+        uGrassStyleMode: { value: cfg.grassStyleMode === 'typographic_strokes' ? 1.0 : 0.0 },
         uTorchLight: { value: new THREE.Vector4(0, 1.38, 0, 0) },
         uDirShadowMap: { value: this.fallbackShadowTex },
         uDirShadowMatrix: { value: new THREE.Matrix4() },
@@ -1224,9 +1533,15 @@ export class GrassLayer implements IRenderLayer {
     (this.material.uniforms.uAmbientTintColor.value as THREE.Color).copy(ambient);
   }
 
+  /** Live-update normalized directional moonlight vector for grass-tip glints (zero allocations). */
+  public setKeyLightDir(dir: THREE.Vector3): void {
+    (this.material.uniforms.uLightDir.value as THREE.Vector3).copy(dir).normalize();
+  }
+
   private computeInstanceCount(packing: number): number {
-    const t = THREE.MathUtils.clamp(packing / 3.0, 0.15, 1.0);
-    return Math.min(this.maxPlaced, Math.max(1000, Math.floor(this.maxPlaced * t)));
+    const norm = THREE.MathUtils.clamp(packing / 8.0, 0.08, 1.0);
+    const t = Math.pow(norm, 0.86);
+    return Math.min(this.maxPlaced, Math.max(1200, Math.floor(this.maxPlaced * t)));
   }
 
   private computeFlowerCount(density: number): number {
@@ -1245,15 +1560,19 @@ export class GrassLayer implements IRenderLayer {
     this.material.uniforms.uWindSpeed.value = config.windSpeed;
     this.material.uniforms.uGrassFineness.value = config.grassFineness;
     this.material.uniforms.uGrassPacking.value = config.grassPacking;
+    this.material.uniforms.uKeyLightIntensity.value = config.keyLightIntensity;
     this.material.uniforms.uPlayerAuraRadius.value = config.playerAuraRadius;
     this.material.uniforms.uPlayerAuraIntensity.value = config.playerAuraIntensity;
     this.material.uniforms.uLocalShadowLift.value = config.localShadowLift;
     this.material.uniforms.uUnifiedFoliage.value = config.asciiUnifiedFoliage ? 1.0 : 0.0;
+    const isTypoStrokes = config.grassStyleMode === 'typographic_strokes' ? 1.0 : 0.0;
+    this.material.uniforms.uGrassStyleMode.value = isTypoStrokes;
 
     this.flowerMaterial.uniforms.uWindSpeed.value = config.windSpeed;
     this.flowerMaterial.uniforms.uGrassFineness.value = config.grassFineness;
     this.flowerMaterial.uniforms.uPlayerAuraRadius.value = config.playerAuraRadius;
     this.flowerMaterial.uniforms.uLocalShadowLift.value = config.localShadowLift;
+    this.flowerMaterial.uniforms.uGrassStyleMode.value = isTypoStrokes;
     (this.flowerMaterial.uniforms.uFlowerColor.value as THREE.Color).set(config.flowerColor);
     (this.flowerMaterial.uniforms.uFlowerAccentColor.value as THREE.Color).set(config.flowerAccentColor);
 

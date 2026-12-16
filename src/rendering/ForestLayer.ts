@@ -498,6 +498,8 @@ const SPIRE_FRAGMENT_SHADER = /* glsl */ `
   uniform sampler2D uSpireAtlas;
   uniform float uGlyphCount;
   uniform vec3 uKeyLightDir;
+  uniform vec3 uOverallLightColor;
+  uniform float uKeyLightIntensity;
   uniform vec3 uPlayerPos;
   uniform float uPlayerAuraRadius;
   uniform float uPlayerAuraIntensity;
@@ -521,38 +523,46 @@ const SPIRE_FRAGMENT_SHADER = /* glsl */ `
     float alphaThresh = uUnifiedFoliage > 0.5 ? 0.16 : 0.44;
     if (a < alphaThresh) discard;
 
-    // 3-plane woodcut value hierarchy:
+    // 3-plane woodcut value hierarchy driven live by Moon Azimuth / Elevation & Moonlight color:
     //   Plane 1: Deep cool ink-pine interior core (carves silhouette cleanly against mist)
-    //   Plane 2: Sculpted mid-crown with soft 3-step woodblock lighting & dappled leaf tone
-    //   Plane 3: Calligraphic moonlit silver-teal crescent rim strictly on windward apex edges
-    vec3 colMid      = uTreeFoliageColor * 1.06;
-    vec3 colInterior = mix(uTreeFoliageColor * 0.12, vec3(0.014, 0.022, 0.030), 0.45);
-    vec3 colShadow   = mix(uTreeFoliageColor * 0.46, vec3(0.030, 0.052, 0.064), 0.30);
-    vec3 colRim      = mix(uTreeFoliageColor * 2.05 + vec3(0.14), vec3(0.64, 0.80, 0.76), 0.34);
+    //   Plane 2: Sculpted mid-crown with strong directional moonlit vs shadow-side contrast
+    //   Plane 3: Calligraphic moonlit silver-blue crescent rim wrapping strictly around the moon-facing side
+    float keyStrength = clamp(uKeyLightIntensity / 2.7, 0.42, 1.65);
+    vec3 colMid      = uTreeFoliageColor * mix(vec3(1.0), uOverallLightColor, 0.24) * 1.08;
+    vec3 colInterior = mix(uTreeFoliageColor * 0.09, vec3(0.010, 0.016, 0.024), 0.52);
+    vec3 colShadow   = mix(uTreeFoliageColor * 0.36, vec3(0.022, 0.040, 0.052), 0.34);
+    vec3 colRim      = mix(uTreeFoliageColor * 1.85 + vec3(0.12), uOverallLightColor * 0.94, 0.52);
 
     vec3 outDir = normalize(vOutwardDir);
     vec3 moonDir = normalize(uKeyLightDir);
-    float rawLight = clamp(dot(outDir, moonDir) * 0.5 + 0.5, 0.0, 1.0);
+    // Combine full 3D dot with horizontal azimuth alignment so rotating Moon Azimuth
+    // visibly sweeps light and silver crescent rims 360° around every tree crown.
+    vec2 outHoriz = normalize(outDir.xz + vec2(0.0001, 0.0));
+    vec2 moonHoriz = normalize(moonDir.xz + vec2(0.0001, 0.0));
+    float horizAlign = dot(outHoriz, moonHoriz);
+    float fullDot = dot(outDir, moonDir);
+    float dirMix = mix(fullDot, horizAlign, 0.45);
+    float rawLight = smoothstep(-0.48, 0.85, dirMix);
     // Gentle 4-step woodblock value banding keeps crowns sculpted & painterly rather than smooth plastic.
-    float steppedLight = mix(rawLight, floor(rawLight * 3.5 + 0.5) / 3.5, 0.55);
+    float steppedLight = mix(rawLight, floor(rawLight * 3.5 + 0.5) / 3.5, 0.52);
 
     float radialMix = smoothstep(0.14, 0.90, vRadialNorm);
     float heightBand = smoothstep(0.04, 0.88, vHeightNorm);
     float strokeCore = smoothstep(alphaThresh, 0.88, a);
 
-    // Underside shadow occlusion drops lower inner boughs into crisp woodcut ink depth.
-    float shadeField = clamp(radialMix * (0.34 + 0.66 * steppedLight) * (0.58 + 0.48 * heightBand), 0.0, 1.0);
-    vec3 col = mix(colInterior, colShadow, smoothstep(0.08, 0.44, shadeField));
-    col = mix(col, colMid, smoothstep(0.38, 0.82, shadeField));
+    // Shadow-side drops into deep woodcut ink while moonlit side pops crisply.
+    float shadeField = clamp(radialMix * (0.20 + 0.84 * steppedLight) * (0.52 + 0.54 * heightBand), 0.0, 1.0);
+    vec3 col = mix(colInterior, colShadow, smoothstep(0.06, 0.40, shadeField));
+    col = mix(col, colMid, smoothstep(0.36, 0.80, shadeField));
     col *= mix(0.84, 1.12, strokeCore) * mix(0.88, 1.06, vUv.y) * vShadeVar;
 
-    // Crisp calligraphic moonlit crown rim along the windward outer silhouette.
-    float moonFace = smoothstep(0.16, 0.88, dot(outDir, moonDir));
-    float contourWeight = pow(moonFace, 1.45)
-      * smoothstep(0.46, 0.96, vRadialNorm)
-      * (0.38 + 0.62 * heightBand)
-      * clamp(uSilverTreeContour * 1.18, 0.38, 1.22);
-    col = mix(col, colRim, clamp(contourWeight * 0.90, 0.0, 0.90));
+    // Crisp calligraphic moonlit crown crescent rim tracking live Moon Azimuth & Elevation.
+    float moonFace = smoothstep(0.12, 0.86, dirMix);
+    float contourWeight = pow(moonFace, 1.38)
+      * smoothstep(0.42, 0.94, vRadialNorm)
+      * (0.36 + 0.64 * heightBand)
+      * clamp(uSilverTreeContour * 1.24 * keyStrength, 0.0, 1.38);
+    col = mix(col, colRim, clamp(contourWeight * 0.92, 0.0, 0.92));
 
     // Subtle local player proximity lift on lower skirts when standing near a tree.
     float distP = length(vWorldPos.xz - uPlayerPos.xz);
@@ -609,10 +619,11 @@ function createBlightDeadwoodMaterial(): THREE.MeshStandardMaterial {
     const blightSnippet = `
       {
         vec3 barkCol = max(outgoingLight, vec3(0.0));
-        // Subtle silver moonlight grazing rim along crooked branch silhouettes.
+        // Moon-facing silver moonlight grazing rim along crooked branch silhouettes.
         float blightNdotV = clamp(abs(dot(normalize(nonPerturbedNormal), geometryViewDir)), 0.0, 1.0);
-        float silverRim = pow(1.0 - blightNdotV, 2.35) * 0.16;
-        barkCol += vec3(0.68, 0.78, 0.88) * silverRim;
+        float blightMoonFace = smoothstep(-0.12, 0.82, dot(normalize(vV22WorldNormal), normalize(uKeyLightDir)));
+        float silverRim = pow(1.0 - blightNdotV, 2.2) * (0.04 + 0.24 * blightMoonFace);
+        barkCol += mix(vec3(0.68, 0.78, 0.88), uOverallLightColor, 0.5) * silverRim;
         // Readable dark-slate shadow floor + strict highlight shoulder cap (<= 0.65 linear luma).
         barkCol = max(barkCol, vec3(0.011, 0.013, 0.016));
         barkCol = barkCol / (vec3(1.0) + barkCol * 0.68);
@@ -725,11 +736,12 @@ export class ForestLayer implements IRenderLayer {
 
     this.blightMat = createBlightDeadwoodMaterial();
 
-    const keyRad = (config.keyLightAngle * Math.PI) / 180;
+    const elevRad = THREE.MathUtils.degToRad(config.keyLightElevation);
+    const azimRad = THREE.MathUtils.degToRad(config.keyLightAzimuth);
     const keyDir = new THREE.Vector3(
-      Math.sin(keyRad) * 24,
-      20,
-      Math.cos(keyRad) * 24,
+      Math.cos(elevRad) * Math.sin(azimRad),
+      Math.sin(elevRad),
+      Math.cos(elevRad) * Math.cos(azimRad),
     ).normalize();
 
     this.canopyMaterial = new THREE.ShaderMaterial({
@@ -741,6 +753,8 @@ export class ForestLayer implements IRenderLayer {
         uTime: { value: 0 },
         uWindSpeed: { value: config.windSpeed },
         uKeyLightDir: { value: keyDir },
+        uOverallLightColor: { value: new THREE.Color(config.overallLightColor) },
+        uKeyLightIntensity: { value: config.keyLightIntensity },
         uPlayerPos: { value: new THREE.Vector3(0, 0, 0) },
         uPlayerAuraRadius: { value: config.playerAuraRadius },
         uPlayerAuraIntensity: { value: config.playerAuraIntensity },
@@ -772,10 +786,15 @@ export class ForestLayer implements IRenderLayer {
 
   public setConfig(config: Readonly<V2RenderConfig>): void {
     this.canopyMaterial.uniforms.uWindSpeed.value = config.windSpeed;
+    this.canopyMaterial.uniforms.uKeyLightIntensity.value = config.keyLightIntensity;
     this.canopyMaterial.uniforms.uPlayerAuraRadius.value = config.playerAuraRadius;
     this.canopyMaterial.uniforms.uPlayerAuraIntensity.value = config.playerAuraIntensity;
     this.canopyMaterial.uniforms.uSilverTreeContour.value = config.silverTreeContour;
     this.canopyMaterial.uniforms.uUnifiedFoliage.value = config.asciiUnifiedFoliage ? 1.0 : 0.0;
+  }
+
+  public setLightingColors(overall: THREE.Color): void {
+    (this.canopyMaterial.uniforms.uOverallLightColor.value as THREE.Color).copy(overall);
   }
 
   public setKeyLightDir(dir: THREE.Vector3): void {

@@ -65,6 +65,9 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
   uniform vec2 uScreenResolution;
   uniform vec3 uWaterColor;
   uniform vec3 uWaterDeepColor;
+  uniform vec3 uLightDir;
+  uniform vec3 uOverallLightColor;
+  uniform float uKeyLightIntensity;
   uniform float uFlowSpeed;
   uniform float uWakeStrength;
   uniform int uWaterMode; // 1 = true-ascii, 0 = hybrid smooth
@@ -406,16 +409,38 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
       refContrib = min(tintedRef * 0.56, vec3(0.46)) * refVis;
     }
 
-    // Crisp cratered lunar disc positioned with subtle orthographic reflection parallax (still unless waked).
-    vec2 moonCenter = uPlayerPos * 0.88 + vec2(5.4, -1.8);
+    // Crisp cratered lunar disc + directional moonlight specular reflection streaks
+    // aligned live with Moon Azimuth & Elevation (uLightDir).
+    vec3 moonDirN = normalize(uLightDir);
+    // Convert world-space (x, z) light direction to gameplay 2D water coords (x, -z).
+    vec2 moonHorizRaw = vec2(moonDirN.x, -moonDirN.z);
+    float moonHorizLen = length(moonHorizRaw);
+    vec2 moonHoriz = moonHorizLen > 0.001 ? moonHorizRaw / moonHorizLen : vec2(0.55, 0.83);
+    vec2 moonPerp = vec2(-moonHoriz.y, moonHoriz.x);
+    float moonElev = clamp(moonDirN.y, 0.22, 0.96);
+    float moonDist = mix(6.8, 1.8, (moonElev - 0.22) / 0.74);
+    vec2 moonCenter = uPlayerPos * 0.88 + moonHoriz * moonDist;
     vec2 md = vWorld - moonCenter;
     // Compensate for 3/4 camera pitch foreshortening so the lunar disc reads circular on screen.
     md.y *= 0.72;
     md.x += waveRip * 0.11 * max(0.35, uWakeStrength * 1.8);
     float moonClip = 1.0 - smoothstep(-0.65, -0.16, edgeDist);
     float moonCrater = evaluateMoonCraterPattern(md, 1.85, wFwMax) * moonClip * (1.0 - bankShadow * 0.88);
+    float keyStrength = clamp(uKeyLightIntensity / 2.7, 0.40, 1.65);
     // Slightly tightened peak luminance keeps crater glyphs crisp without blowing out white bloom.
-    float moonLum = moonCrater * 0.64;
+    float moonLum = moonCrater * 0.64 * clamp(0.75 + 0.25 * keyStrength, 0.65, 1.15);
+
+    // Directional moonlight specular shimmer corridor aligned along the moon azimuth across water ripples.
+    vec2 relFromMoon = vWorld - moonCenter;
+    float acrossStreak = abs(dot(relFromMoon, moonPerp));
+    float alongStreak = dot(relFromMoon, -moonHoriz);
+    float corridorMask = (1.0 - smoothstep(0.6, 4.6, acrossStreak))
+                       * smoothstep(-2.4, 0.8, alongStreak)
+                       * (1.0 - smoothstep(6.5, 16.5, alongStreak));
+    float rippleCoord = dot(vWorld, moonHoriz) * 1.45 - uTime * (0.28 + uFlowSpeed * 1.2) + waveRip * 2.4;
+    float glintBand = smoothstep(0.58, 0.94, 0.5 + 0.5 * sin(rippleCoord * 3.1 + slowInk * 5.2));
+    float moonSheen = corridorMask * glintBand * moonClip * (1.0 - bankShadow * 0.82) * 0.26 * keyStrength;
+    vec3 moonSheenCol = mix(vec3(0.46, 0.68, 0.94), uOverallLightColor, 0.55) * moonSheen;
 
     float outAlpha = 1.0;
 
@@ -446,9 +471,10 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
       vec3 wakeBright = vec3(0.92, 0.97, 1.0);
       vec3 foamCol = inkMid * sparseCalm
                    + mix(wakeLow, wakeBright, clamp(brightFoamEnergy * 0.85, 0.0, 1.0))
-                     * clamp(brightFoamEnergy, 0.0, 1.18);
+                     * clamp(brightFoamEnergy, 0.0, 1.18)
+                   + moonSheenCol;
 
-      vec3 moonCol = mix(vec3(0.22, 0.34, 0.50), vec3(0.76, 0.84, 0.94), moonCrater) * moonLum;
+      vec3 moonCol = mix(vec3(0.22, 0.34, 0.50), mix(vec3(0.76, 0.84, 0.94), uOverallLightColor, 0.45), moonCrater) * moonLum;
 
       col = col + foamCol + refContrib;
       if (moonLum > 0.05) {
@@ -488,9 +514,9 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
       }
     } else {
       // Hybrid Smooth + ASCII comparison mode.
-      vec3 moonCol = mix(vec3(0.20, 0.32, 0.48), vec3(0.74, 0.82, 0.92), moonCrater) * moonLum;
+      vec3 moonCol = mix(vec3(0.20, 0.32, 0.48), mix(vec3(0.74, 0.82, 0.92), uOverallLightColor, 0.45), moonCrater) * moonLum;
       float moonHalo = (1.0 - smoothstep(1.3, 2.7, length(md))) * moonClip * (1.0 - bankShadow * 0.88);
-      col += vec3(0.025, 0.040, 0.060) * moonHalo;
+      col += vec3(0.025, 0.040, 0.060) * moonHalo + moonSheenCol * 0.75;
       col = mix(col, max(col, moonCol), smoothstep(0.04, 0.14, moonLum));
       col += refContrib * 0.84;
 
@@ -585,6 +611,17 @@ export class WaterLayer implements IRenderLayer {
         uScreenResolution: { value: new THREE.Vector2(1, 1) },
         uWaterColor: { value: WaterLayer.hexToSrgb('#122233') },
         uWaterDeepColor: { value: WaterLayer.hexToSrgb('#060e18') },
+        uLightDir: {
+          value: new THREE.Vector3(
+            Math.cos(THREE.MathUtils.degToRad(config.keyLightElevation)) *
+              Math.sin(THREE.MathUtils.degToRad(config.keyLightAzimuth)),
+            Math.sin(THREE.MathUtils.degToRad(config.keyLightElevation)),
+            Math.cos(THREE.MathUtils.degToRad(config.keyLightElevation)) *
+              Math.cos(THREE.MathUtils.degToRad(config.keyLightAzimuth)),
+          ).normalize(),
+        },
+        uOverallLightColor: { value: new THREE.Color(config.overallLightColor) },
+        uKeyLightIntensity: { value: config.keyLightIntensity },
         uFlowSpeed: { value: config.waterFlowSpeed },
         uWakeStrength: { value: config.wakeStrength },
         uWaterMode: { value: config.waterMode === 'true-ascii' ? 1 : 0 },
@@ -616,6 +653,17 @@ export class WaterLayer implements IRenderLayer {
     this.material.uniforms.uFlowSpeed.value = config.waterFlowSpeed;
     this.material.uniforms.uWakeStrength.value = config.wakeStrength;
     this.material.uniforms.uWaterMode.value = config.waterMode === 'true-ascii' ? 1 : 0;
+    this.material.uniforms.uKeyLightIntensity.value = config.keyLightIntensity;
+  }
+
+  /** Live-update normalized directional moonlight vector for lunar disc & shimmer alignment (zero allocs). */
+  public setKeyLightDir(dir: THREE.Vector3): void {
+    (this.material.uniforms.uLightDir.value as THREE.Vector3).copy(dir).normalize();
+  }
+
+  /** Live-update moonlight tint on water reflections and specular shimmer (zero allocs). */
+  public setLightingColors(overall: THREE.Color): void {
+    (this.material.uniforms.uOverallLightColor.value as THREE.Color).copy(overall);
   }
 
   /** Parse a `#rrggbb` hex into raw sRGB 0..1 components (no linearisation). */

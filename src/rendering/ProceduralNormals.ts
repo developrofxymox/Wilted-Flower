@@ -38,7 +38,8 @@ let cachedNormals: ProceduralNormalMaps | null = null;
 let currentBumpStrength = V2_RENDER_DEFAULTS.normalBumpStrength;
 const trackedMaterials = new Set<PatchableMaterial>();
 
-const defaultKeyRad = (V2_RENDER_DEFAULTS.keyLightAngle * Math.PI) / 180;
+const defaultElevRad = THREE.MathUtils.degToRad(V2_RENDER_DEFAULTS.keyLightElevation);
+const defaultAzimRad = THREE.MathUtils.degToRad(V2_RENDER_DEFAULTS.keyLightAzimuth);
 
 /** Shared V2.2 uniform bank bound into every patched world & character material. */
 export const V2_SURFACE_UNIFORMS: V2SurfaceUniforms = {
@@ -53,9 +54,9 @@ export const V2_SURFACE_UNIFORMS: V2SurfaceUniforms = {
   uSilverTreeContour: { value: V2_RENDER_DEFAULTS.silverTreeContour },
   uKeyLightDir: {
     value: new THREE.Vector3(
-      Math.sin(defaultKeyRad) * 17.5,
-      14.5,
-      Math.cos(defaultKeyRad) * 17.5,
+      Math.cos(defaultElevRad) * Math.sin(defaultAzimRad),
+      Math.sin(defaultElevRad),
+      Math.cos(defaultElevRad) * Math.cos(defaultAzimRad),
     ).normalize(),
   },
   uOverallLightColor: { value: new THREE.Color(V2_RENDER_DEFAULTS.overallLightColor) },
@@ -469,11 +470,17 @@ export function applyV2SurfacePatch(
         float edgeFloor = mix(0.28, 0.22, smoothstep(1.3, 1.9, uOuterEdgeDarkening));
         edgeMask = max(edgeFloor, edgeMask);
 
-        // Subtle moonlit sky-bounce lift on shadowed backsides (sculpted by normal map).
+        // Restrained directional sky-bounce lift (tighter on shadow sides, respecting uLocalShadowLift)
+        // so directional moonlight carves dramatic chiaroscuro across ruins, cliffs & pillars.
+        vec3 v22WorldN = normalize(vV22WorldNormal);
+        vec3 v22MoonDir = normalize(uKeyLightDir);
+        float v22MoonHemi = clamp(dot(v22WorldN, v22MoonDir) * 0.5 + 0.5, 0.0, 1.0);
         float normalUp = clamp(normal.y * 0.5 + 0.5, 0.0, 1.0);
+        float backScale = mix(0.24, 0.72, v22MoonHemi) + uLocalShadowLift * 0.35;
         vec3 backBounce = diffuseColor.rgb
-          * (uAmbientTintColor * 0.62 + vec3(0.055, 0.072, 0.095))
-          * (0.48 + 0.52 * normalUp);
+          * (uAmbientTintColor * 0.52 + vec3(0.036, 0.048, 0.068))
+          * (0.42 + 0.58 * normalUp)
+          * backScale;
 
         // Keep base moonlight shading consistent across the entire viewport; use v22ProxReveal
         // strictly for local normal-map masonry contrast (above) and a subtle +0.18 lantern rim lift.
@@ -491,6 +498,13 @@ export function applyV2SurfacePatch(
 
         outgoingLight = (outgoingLight + backBounce + localLight) * edgeMask;
 
+        // Cool-silver grazing rim on upward/moon-facing ruin, rock & pillar edges (strictly <= 1.10 luma).
+        float v22MoonFace = max(dot(v22WorldN, v22MoonDir), 0.0);
+        float v22UpMask = 0.42 + 0.58 * smoothstep(0.15, 0.85, v22WorldN.y);
+        float v22MoonGrazing = pow(v22MoonFace, 1.65) * pow(1.0 - v22GeoNdotV, 2.05) * v22UpMask;
+        vec3 v22SilverRim = mix(vec3(0.76, 0.86, 0.98), uOverallLightColor, 0.55) * v22MoonGrazing * 0.46;
+        outgoingLight += v22SilverRim;
+
         // Typographic silver-moonlight contour rim for pine & oak canopies.
         if (uIsTreeCanopy > 0.5) {
           vec3 keyDirView = normalize((viewMatrix * vec4(uKeyLightDir, 0.0)).xyz);
@@ -498,6 +512,10 @@ export function applyV2SurfacePatch(
           float cRim = pow(1.0 - v22GeoNdotV, 1.55);
           float silverEdge = smoothstep(0.30, 0.80, cNdotL) * (0.48 + 0.98 * cRim) * uSilverTreeContour;
           outgoingLight += uOverallLightColor * 1.08 * silverEdge * 0.85;
+        }
+        float v22OutLuma = dot(outgoingLight, vec3(0.299, 0.587, 0.114));
+        if (v22OutLuma > 1.10) {
+          outgoingLight *= 1.10 / max(v22OutLuma, 0.0001);
         }
       } else {
         // Glossy dark-steel Fresnel rim tinted by overall scene light + gentle backside fill.

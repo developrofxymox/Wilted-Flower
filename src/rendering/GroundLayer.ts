@@ -17,6 +17,7 @@ interface GroundUniforms {
   uPathColor: { value: THREE.Color };
   uGroundDetail: { value: number };
   uKeyLightDir: { value: THREE.Vector3 };
+  uKeyLightIntensity: { value: number };
   uOverallLightColor: { value: THREE.Color };
   uAmbientTintColor: { value: THREE.Color };
   uPlayerPos: { value: THREE.Vector3 };
@@ -33,11 +34,12 @@ export class GroundLayer implements IRenderLayer {
 
   constructor(terrain: TerrainGrid, areaSize?: number, config: Readonly<V2RenderConfig> = V2_RENDER_DEFAULTS) {
     this.terrain = terrain;
-    const keyRad = (config.keyLightAngle * Math.PI) / 180;
+    const elevRad = THREE.MathUtils.degToRad(config.keyLightElevation);
+    const azimRad = THREE.MathUtils.degToRad(config.keyLightAzimuth);
     const keyDir = new THREE.Vector3(
-      Math.sin(keyRad) * 17.5,
-      14.5,
-      Math.cos(keyRad) * 17.5,
+      Math.cos(elevRad) * Math.sin(azimRad),
+      Math.sin(elevRad),
+      Math.cos(elevRad) * Math.cos(azimRad),
     ).normalize();
 
     this.uniforms = {
@@ -50,9 +52,10 @@ export class GroundLayer implements IRenderLayer {
       uSdfRange: { value: SDF_RANGE },
       uBaseTint: { value: new THREE.Color(1, 1, 1) },
       uGroundColor: { value: new THREE.Color(config.groundColor) },
-      uPathColor: { value: new THREE.Color('#36322c') },
+      uPathColor: { value: new THREE.Color('#667486') },
       uGroundDetail: { value: config.groundDetail },
       uKeyLightDir: { value: keyDir },
+      uKeyLightIntensity: { value: config.keyLightIntensity },
       uOverallLightColor: { value: new THREE.Color(config.overallLightColor) },
       uAmbientTintColor: { value: new THREE.Color(config.ambientTintColor) },
       uPlayerPos: { value: new THREE.Vector3(0, 0, 0) },
@@ -82,6 +85,7 @@ export class GroundLayer implements IRenderLayer {
       shader.uniforms.uPathColor = this.uniforms.uPathColor;
       shader.uniforms.uGroundDetail = this.uniforms.uGroundDetail;
       shader.uniforms.uKeyLightDir = this.uniforms.uKeyLightDir;
+      shader.uniforms.uKeyLightIntensity = this.uniforms.uKeyLightIntensity;
       shader.uniforms.uOverallLightColor = this.uniforms.uOverallLightColor;
       shader.uniforms.uAmbientTintColor = this.uniforms.uAmbientTintColor;
       shader.uniforms.uPlayerPos = this.uniforms.uPlayerPos;
@@ -119,6 +123,7 @@ export class GroundLayer implements IRenderLayer {
         uniform vec3 uPathColor;
         uniform float uGroundDetail;
         uniform vec3 uKeyLightDir;
+        uniform float uKeyLightIntensity;
         uniform vec3 uOverallLightColor;
         uniform vec3 uAmbientTintColor;
         uniform vec3 uPlayerPos;
@@ -203,41 +208,46 @@ export class GroundLayer implements IRenderLayer {
           // Guided valley rolling hills (Levels 1, 2, 4, 5): woodcut-styled floor with
           // stepped elevation contours, dappled moss pockets, and weathered stone trail pavers.
           float elev = mix(uHeightMin, uHeightMax, texture2D(uHeightMap, terrainUv).r);
-          vec3 meadowFloor = max(vec3(0.0020, 0.0028, 0.0026), uGroundColor * 1.85);
+          vec3 meadowFloor = max(vec3(0.0040, 0.0056, 0.0068), uGroundColor * 2.25);
           vec3 wN = normalize(vGWorldNormal);
-          float hillLight = clamp(dot(wN, normalize(uKeyLightDir)), 0.0, 1.0);
+          vec3 moonDir = normalize(uKeyLightDir);
+          float hillLight = clamp(dot(wN, moonDir), 0.0, 1.0);
+          float keyScale = clamp(uKeyLightIntensity / 2.7, 0.45, 1.75);
           float slope = 1.0 - clamp(wN.y, 0.0, 1.0);
 
-          // Soft 3-step woodcut hill-shading + delicate topographic elevation contour lines.
-          float steppedHill = mix(hillLight, floor(hillLight * 4.0 + 0.5) / 4.0, 0.45);
+          // Crisp woodcut hill-shading + directional moonlit vs shadow-side slope contrast.
+          float steppedHill = mix(hillLight, floor(hillLight * 4.0 + 0.5) / 4.0, 0.42);
+          float slopeContrast = mix(0.36, 1.38, pow(steppedHill, 1.15)) * mix(0.85, 1.15, clamp((keyScale - 0.5) * 0.8, 0.0, 1.0));
           float contourFrac = fract(elev * 2.15 + macroSoil * 0.18);
           float contourLine = 1.0 - smoothstep(0.0, 0.075, min(contourFrac, 1.0 - contourFrac));
           float contourMask = contourLine * smoothstep(0.03, 0.24, slope) * smoothstep(0.28, 0.72, elev);
 
-          float crestBoost = smoothstep(0.45, 3.2, elev) * 0.42;
-          vec3 lightBias = mix(vec3(1.0), uOverallLightColor, 0.38);
+          float crestBoost = smoothstep(0.45, 3.2, elev) * (0.18 + 0.36 * steppedHill);
+          vec3 lightBias = mix(vec3(1.0), uOverallLightColor, 0.45);
           // Dappled moss vs dark loam pockets break up large open meadows rhythmically.
           float mossPatch = smoothstep(0.44, 0.76, macroSoil * 0.65 + midMoss * 0.35);
           vec3 loamFloor = meadowFloor * vec3(0.88, 0.84, 0.80);
           vec3 mossFloor = meadowFloor * vec3(0.92, 1.18, 1.02);
           meadowFloor = mix(loamFloor, mossFloor, mossPatch);
-          meadowFloor *= lightBias * (0.82 + steppedHill * 0.50 + crestBoost);
+          meadowFloor *= lightBias * (slopeContrast + crestBoost);
           meadowFloor *= mix(1.0, stippleGrain, 0.36 * detailAmt);
-          // Subtle ink-etched topographic contour accent (bright rim on sunlit slopes, ink crease in shade).
-          vec3 contourTint = mix(meadowFloor * 0.48, meadowFloor * 1.38 + uOverallLightColor * 0.008, steppedHill);
-          meadowFloor = mix(meadowFloor, contourTint, contourMask * 0.58 * detailAmt);
+          // Subtle ink-etched topographic contour accent (bright rim on moonlit slopes, ink crease in shade).
+          vec3 contourTint = mix(meadowFloor * 0.42, meadowFloor * 1.44 + uOverallLightColor * 0.012, steppedHill);
+          meadowFloor = mix(meadowFloor, contourTint, contourMask * 0.62 * detailAmt);
 
-          // Frayed ancient stone-and-earth trail: recessed mortar + weathered stepping flagstones.
+          // Frayed ancient stone-and-earth trail: recessed mortar + moon-sculpted slate flagstones.
           float shoulderMask = smoothstep(0.14, 0.58, pathVal);
           float coreMask = smoothstep(0.48, 0.90, pathVal);
-          vec3 pathShoulder = uPathColor * mix(0.34, 0.50, warmScene) * mix(0.82, 1.22, stippleCell);
-          vec3 pathMortar = uPathColor * mix(0.30, 0.44, warmScene);
-          vec3 pathStone = uPathColor * mix(0.74, 1.08, warmScene) * flagInfo.y;
+          float flagBevel = 0.78 + 0.44 * clamp(dot(normalize(wN + vec3(flagInfo.y - 0.95, 0.0, (stippleCell - 0.5) * 0.35)), moonDir), 0.0, 1.0);
+          float pathSlopeShade = mix(0.48, 1.24, steppedHill);
+          vec3 pathShoulder = uPathColor * mix(0.62, 0.68, warmScene) * mix(0.84, 1.22, stippleCell) * pathSlopeShade;
+          vec3 pathMortar = uPathColor * mix(0.56, 0.62, warmScene) * pathSlopeShade;
+          vec3 pathStone = uPathColor * mix(0.98, 1.16, warmScene) * flagInfo.y * flagBevel * pathSlopeShade;
           vec3 pathCore = mix(pathMortar, pathStone, flagInfo.x * (0.68 + 0.32 * coreMask));
           // Crushed-pebble stipple dusting along trail shoulders.
           float pebble = step(0.82, gHash(floor(gameplayPos * 7.5))) * shoulderMask * (1.0 - coreMask * 0.6);
           vec3 pathDirt = mix(pathShoulder, pathCore, coreMask);
-          pathDirt += uOverallLightColor * pebble * 0.016 * detailAmt;
+          pathDirt += uOverallLightColor * pebble * 0.024 * detailAmt * (0.45 + 0.75 * steppedHill);
           surf = mix(meadowFloor, pathDirt, shoulderMask);
 
           // Damp wet eroded riverbank band with subtle dark wet pebbles & moon-glint rim.
@@ -256,13 +266,13 @@ export class GroundLayer implements IRenderLayer {
           float trailMask = smoothstep(0.36, 0.90, pathVal);
           float bankEdge = 1.0 - smoothstep(0.0, 1.35, edgeDist);
           vec3 baseEarth = mix(
-            max(vec3(0.0026, 0.0065, 0.0052), uGroundColor * 0.55),
+            max(vec3(0.0036, 0.0065, 0.0072), uGroundColor * 0.72),
             max(vec3(0.042, 0.036, 0.030), uGroundColor * 0.14),
             warmScene
           );
           baseEarth *= mix(0.86, 1.16, macroSoil * 0.6 + stippleCell * 0.4);
-          vec3 mortarEarth = mix(uPathColor * 0.34, uPathColor * 0.58, warmScene);
-          vec3 stoneEarth = mix(uPathColor * 0.62, uPathColor * 1.05, warmScene) * flagInfo.y;
+          vec3 mortarEarth = mix(uPathColor * 0.56, uPathColor * 0.64, warmScene);
+          vec3 stoneEarth = mix(uPathColor * 0.92, uPathColor * 1.12, warmScene) * flagInfo.y;
           vec3 trailEarth = mix(mortarEarth, stoneEarth, flagInfo.x * 0.72);
           vec3 bankEarth = mix(baseEarth * 1.32, trailEarth * 0.82, 0.50);
 
@@ -276,13 +286,14 @@ export class GroundLayer implements IRenderLayer {
 
       shader.fragmentShader = shader.fragmentShader.replace(
         '#include <opaque_fragment>',
-        `// Subtle non-shadowing player aura lifts shadowed floor gently around player boots.
+        `// Subtle non-shadowing player aura lifts shadowed floor gently around player boots
+        // while keeping directional cast shadows deep enough to black-crush cleanly.
         float distP = length(vGPos.xz - uPlayerPos.xz);
         float pLift = 1.0 - smoothstep(0.45, max(1.4, uPlayerAuraRadius), distP);
         pLift *= pLift;
         float warmLift = smoothstep(0.05, 0.35, uAmbientTintColor.r - uAmbientTintColor.b);
         vec3 liftTint = mix(vec3(1.0), uOverallLightColor, 0.55);
-        outgoingLight += diffuseColor.rgb * liftTint * (mix(0.18, 0.42, warmLift) + pLift * (0.75 * uLocalShadowLift + 0.32 * uPlayerAuraIntensity));
+        outgoingLight += diffuseColor.rgb * liftTint * (mix(0.045, 0.14, warmLift) + pLift * (0.58 * uLocalShadowLift + 0.24 * uPlayerAuraIntensity));
         #include <opaque_fragment>`,
       );
     };
@@ -342,6 +353,7 @@ export class GroundLayer implements IRenderLayer {
 
   public setConfig(config: Readonly<V2RenderConfig>): void {
     this.uniforms.uGroundDetail.value = config.groundDetail;
+    this.uniforms.uKeyLightIntensity.value = config.keyLightIntensity;
     this.uniforms.uPlayerAuraRadius.value = config.playerAuraRadius;
     this.uniforms.uPlayerAuraIntensity.value = config.playerAuraIntensity;
     this.uniforms.uLocalShadowLift.value = config.localShadowLift;

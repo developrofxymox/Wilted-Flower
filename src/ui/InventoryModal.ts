@@ -15,6 +15,7 @@ import {
   getLevelV2Defaults,
   type AsciiStyleMode,
   type FogMode,
+  type GrassStyleMode,
   type V2RenderConfig,
   type WaterMode,
 } from '../rendering/V2RenderConfig';
@@ -114,17 +115,16 @@ interface V2SliderSpec {
 }
 
 const V2_SLIDERS: ReadonlyArray<V2SliderSpec> = [
-  { key: 'keyLightIntensity', label: 'Sun Intensity', min: 0.5, max: 6.0, step: 0.1, digits: 2, group: 'lighting' },
-  { key: 'keyLightAngle', label: 'Light Angle', min: 0, max: 360, step: 2, digits: 0, group: 'lighting' },
+  { key: 'keyLightIntensity', label: 'Sun Intensity', min: 0.5, max: 9.0, step: 0.1, digits: 2, group: 'lighting' },
   { key: 'localShadowLift', label: 'Shadow Lift', min: 0.0, max: 0.6, step: 0.02, digits: 2, group: 'lighting' },
   { key: 'contrastBlackPoint', label: 'Black Point', min: 0.0, max: 0.25, step: 0.005, digits: 3, group: 'lighting' },
   { key: 'playerAuraRadius', label: 'Aura Radius', min: 0.5, max: 6.0, step: 0.1, digits: 2, group: 'lighting' },
   { key: 'playerAuraIntensity', label: 'Aura Intensity', min: 0.0, max: 4.0, step: 0.05, digits: 2, group: 'lighting' },
   { key: 'fogOpacity', label: 'Fog Opacity', min: 0.0, max: 1.0, step: 0.02, digits: 2, group: 'fog' },
-  { key: 'proximityDecay', label: 'Proximity Decay', min: 0.04, max: 0.5, step: 0.01, digits: 2, group: 'fog' },
+  { key: 'proximityDecay', label: 'Proximity Decay', min: 0.01, max: 0.5, step: 0.01, digits: 2, group: 'fog' },
   { key: 'outerEdgeDarkening', label: 'Edge Darken', min: 0.0, max: 1.5, step: 0.05, digits: 2, group: 'fog' },
   { key: 'grassFineness', label: 'Grass Fineness', min: 0.6, max: 3.0, step: 0.05, digits: 2, group: 'flora' },
-  { key: 'grassPacking', label: 'Grass Packing', min: 1.0, max: 5.0, step: 0.1, digits: 2, group: 'flora' },
+  { key: 'grassPacking', label: 'Grass Packing', min: 1.0, max: 8.0, step: 0.1, digits: 2, group: 'flora' },
   { key: 'windSpeed', label: 'Wind Speed', min: 0.0, max: 2.0, step: 0.05, digits: 2, group: 'flora' },
   { key: 'waterDensity', label: 'Water Density', min: 0.1, max: 1.0, step: 0.05, digits: 2, group: 'flora' },
   { key: 'glyphSmoothing', label: 'Glyph Smooth', min: 0.0, max: 1.0, step: 0.05, digits: 2, group: 'ascii' },
@@ -133,6 +133,42 @@ const V2_SLIDERS: ReadonlyArray<V2SliderSpec> = [
   { key: 'blackBloomStrength', label: 'Shadow Bloom', min: 0.0, max: 1.5, step: 0.05, digits: 2, group: 'ascii' },
   { key: 'blackBloomRadius', label: 'Shadow Radius', min: 0.2, max: 3.0, step: 0.05, digits: 2, group: 'ascii' },
 ];
+
+interface ArtDirectionSliderSpec {
+  key:
+    | 'worldExposure'
+    | 'shadowBlackCrush'
+    | 'chiaroscuroContrast'
+    | 'keyLightElevation'
+    | 'keyLightAzimuth'
+    | 'specularGlint';
+  label: string;
+  min: number;
+  max: number;
+  step: number;
+  digits: number;
+  suffix: string;
+}
+
+const ART_DIRECTION_SLIDERS: ReadonlyArray<ArtDirectionSliderSpec> = [
+  { key: 'worldExposure', label: 'World Exposure', min: 0.6, max: 2.4, step: 0.05, digits: 2, suffix: 'x' },
+  { key: 'shadowBlackCrush', label: 'Shadow Black-Crush', min: 0.0, max: 0.25, step: 0.005, digits: 3, suffix: '' },
+  { key: 'chiaroscuroContrast', label: 'Chiaroscuro Contrast', min: 0.8, max: 2.2, step: 0.05, digits: 2, suffix: '' },
+  { key: 'keyLightElevation', label: 'Key Light Elevation', min: 14, max: 75, step: 1, digits: 0, suffix: '°' },
+  { key: 'keyLightAzimuth', label: 'Key Light Azimuth', min: 0, max: 360, step: 2, digits: 0, suffix: '°' },
+  { key: 'specularGlint', label: 'Specular Glint', min: 0.0, max: 1.0, step: 0.05, digits: 2, suffix: '' },
+];
+
+const GRASS_STYLE_MODES: ReadonlyArray<{ id: GrassStyleMode; label: string; hint: string }> = [
+  { id: 'typographic_strokes', label: '| / \\ Strokes', hint: 'Flat etched | / \\ typographic grass strokes & pinpoint moonlit dew glints' },
+  { id: 'blades_3d', label: '3D Blades', hint: 'Classic multi-blade 3D grass strips & o * · wildflowers' },
+];
+
+const WEAPON_ASCII_TAGS: Readonly<Record<PlayerWeaponId, string>> = {
+  moonlit_blade: '#:',
+  sentinel_greatsword: '@%',
+  ash_twin_sickles: 'v/',
+};
 
 const V2_GROUPS: ReadonlyArray<{ id: V2SliderSpec['group']; title: string }> = [
   { id: 'lighting', title: 'Lighting & Contrast' },
@@ -664,7 +700,89 @@ export class InventoryModal {
     const cfg = this.world.getRenderConfig();
     const levelDefaults = getLevelV2Defaults(this.world.getActiveLevelId());
 
-    // 1. Live ASCII Style Mode selector (4-button segmented control + 3 fine-tuning sliders)
+    // 0. Chiaroscuro & Typographic Art-Direction Levers (top of Renderer V2.2 tab)
+    const artCard = document.createElement('div');
+    artCard.className = 'drawer-card';
+
+    const artTitle = document.createElement('div');
+    artTitle.className = 'drawer-card__title';
+    artTitle.textContent = 'Chiaroscuro & Typographic';
+    artCard.appendChild(artTitle);
+
+    const grassLabel = document.createElement('div');
+    grassLabel.className = 'loadout-sublabel';
+    grassLabel.textContent = 'GRASS STYLE';
+    artCard.appendChild(grassLabel);
+
+    const grassSegRow = document.createElement('div');
+    grassSegRow.className = 'drawer-segmented';
+    const grassSegButtons: Array<{ id: GrassStyleMode; btn: HTMLButtonElement }> = [];
+    for (const mode of GRASS_STYLE_MODES) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'drawer-segmented__btn';
+      btn.classList.toggle('is-active', cfg.grassStyleMode === mode.id);
+      btn.textContent = mode.label;
+      btn.title = mode.hint;
+      btn.addEventListener('click', () => {
+        this.world.setRenderConfig({ grassStyleMode: mode.id });
+        for (const item of grassSegButtons) {
+          item.btn.classList.toggle('is-active', item.id === mode.id);
+        }
+      });
+      grassSegButtons.push({ id: mode.id, btn });
+      grassSegRow.appendChild(btn);
+    }
+    artCard.appendChild(grassSegRow);
+
+    const artSlidersGrid = document.createElement('div');
+    artSlidersGrid.className = 'inventory-modal__v2-grid';
+    for (const spec of ART_DIRECTION_SLIDERS) {
+      const row = document.createElement('div');
+      row.className = 'inventory-modal__stat-slider';
+      row.title = 'Double-click slider to reset to level default';
+
+      const head = document.createElement('div');
+      head.className = 'inventory-modal__stat-slider-head';
+
+      const labelEl = document.createElement('span');
+      labelEl.className = 'inventory-modal__stat-slider-label';
+      labelEl.textContent = spec.label;
+
+      const curVal = Number(cfg[spec.key]);
+      const valueEl = document.createElement('span');
+      valueEl.className = 'inventory-modal__stat-slider-value';
+      valueEl.textContent = `${curVal.toFixed(spec.digits)}${spec.suffix}`;
+
+      head.append(labelEl, valueEl);
+
+      const input = document.createElement('input');
+      input.type = 'range';
+      input.min = String(spec.min);
+      input.max = String(spec.max);
+      input.step = String(spec.step);
+      input.value = String(curVal);
+
+      input.addEventListener('input', () => {
+        const next = Number(input.value);
+        valueEl.textContent = `${next.toFixed(spec.digits)}${spec.suffix}`;
+        this.world.setRenderConfig({ [spec.key]: next } as Partial<V2RenderConfig>);
+      });
+
+      input.addEventListener('dblclick', () => {
+        const defVal = Number(levelDefaults[spec.key]);
+        input.value = String(defVal);
+        valueEl.textContent = `${defVal.toFixed(spec.digits)}${spec.suffix}`;
+        this.world.setRenderConfig({ [spec.key]: defVal } as Partial<V2RenderConfig>);
+      });
+
+      row.append(head, input);
+      artSlidersGrid.appendChild(row);
+    }
+    artCard.appendChild(artSlidersGrid);
+    wrap.appendChild(artCard);
+
+    // 1. Live ASCII Style Mode selector (5-button segmented control + fine-tuning sliders)
     const styleCard = document.createElement('div');
     styleCard.className = 'drawer-card';
 
@@ -1039,7 +1157,7 @@ export class InventoryModal {
       btn.style.setProperty('--weapon-accent', spec.accentCss);
       btn.innerHTML =
         `<div class="loadout-card__head">` +
-        `<span class="loadout-card__name"><span class="loadout-card__swatch"></span>${spec.name}</span>` +
+        `<span class="loadout-card__name"><span class="loadout-card__ascii">${WEAPON_ASCII_TAGS[id]}</span>${spec.name}</span>` +
         `<span class="loadout-card__badge">${isEquipped ? 'EQUIPPED' : spec.gripLabel}</span>` +
         `</div>` +
         `<div class="loadout-card__tags">` +
@@ -1068,7 +1186,7 @@ export class InventoryModal {
     torchBtn.className = `loadout-card loadout-card--torch${torchOn ? ' is-lit' : ''}`;
     torchBtn.innerHTML =
       `<div class="loadout-card__head">` +
-      `<span class="loadout-card__name"><span class="loadout-card__swatch loadout-card__swatch--torch"></span>Handheld Torch [${torchKey}]</span>` +
+      `<span class="loadout-card__name"><span class="loadout-card__ascii loadout-card__ascii--torch">*</span>Handheld Torch [${torchKey}]</span>` +
       `<span class="loadout-card__badge">${torchOn ? 'LIT · WARM LIGHT' : 'STOWED'}</span>` +
       `</div>` +
       `<div class="loadout-card__desc">Casts flickering amber light across ruins, grass & crypts. Auto-swaps to Moonlit Blade from 2H/Dual and restores on stow.</div>`;
@@ -1095,7 +1213,7 @@ export class InventoryModal {
     lanceCard.className = 'loadout-card loadout-card--ranged';
     lanceCard.innerHTML =
       `<div class="loadout-card__head">` +
-      `<span class="loadout-card__name"><span class="loadout-card__swatch loadout-card__swatch--ember"></span>Ember Lance [${lanceKey}]</span>` +
+      `<span class="loadout-card__name"><span class="loadout-card__ascii loadout-card__ascii--ember">&gt;&gt;</span>Ember Lance [${lanceKey}]</span>` +
       `<span class="loadout-card__ember-pips">${pipHtml}<span class="loadout-card__badge">${fullEmber}/${emberMax}</span></span>` +
       `</div>` +
       `<div class="loadout-card__desc">3 solar-cyan lance charges. Refills +0.35 on melee hit, +1.0 on Parry, and full at Ember Braziers. Shatters clones in 1 hit & damages Sun-Banners.</div>`;

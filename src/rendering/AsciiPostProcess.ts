@@ -107,6 +107,10 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
   uniform vec3 uWaterVoidColor;
   uniform float uGroundDetail;
   uniform float uBlackPoint;
+  uniform float uWorldExposure;
+  uniform float uShadowBlackCrush;
+  uniform float uChiaroscuroContrast;
+  uniform float uSpecularGlint;
   uniform float uBlackBloomStrength;
   uniform float uGlyphSmoothing;
   uniform float uFogOpacity;
@@ -135,6 +139,22 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
   // luminance smoothly into [0.0, 0.86] so sunlit noon stone never slams into 1.0.
   float worldGlyphShoulder(float luma) {
     return 0.86 * (1.0 - exp(-1.55 * max(0.0, luma)));
+  }
+
+  // Chiaroscuro S-curve + contrast pivoted at 0.32 so midtones lift cleanly into legible letters
+  // while deep shadow crevices stay crisp and dark.
+  float applyChiaroscuroLuma(float luma) {
+    float c = clamp(uChiaroscuroContrast, 0.8, 2.2);
+    float pivoted = clamp((luma - 0.32) * c + 0.32, 0.0, 1.25);
+    float s = pivoted * pivoted * (3.0 - 2.0 * clamp(pivoted, 0.0, 1.0));
+    float mixAmt = clamp((c - 1.0) * 0.25, 0.0, 0.30);
+    return clamp(mix(pivoted, s, mixAmt), 0.0, 1.12);
+  }
+
+  vec3 applyChiaroscuroRgb(vec3 col) {
+    float l = dot(col, LUMA);
+    if (l <= 0.0005) return vec3(0.0);
+    return col * (applyChiaroscuroLuma(l) / l);
   }
 
   float staticHash(vec2 p) {
@@ -206,7 +226,7 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
   }
 
   float sampleGlyphRaw(float rowIdx, float colIdx, vec2 uv) {
-    vec2 safeUv = clamp(uv, vec2(0.03), vec2(0.97));
+    vec2 safeUv = clamp(uv, vec2(0.04, 0.03), vec2(0.96, 0.97));
     vec2 atlasUv = vec2(
       (colIdx + safeUv.x) / uAtlasGrid.x,
       1.0 - ((rowIdx + 1.0 - safeUv.y) / uAtlasGrid.y)
@@ -344,20 +364,83 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
     float edgeThresh = mix(0.46, 0.12, clamp(uAsciiEdgeStrength, 0.0, 1.0));
 
     // ------------------------------------------------------------
-    // 1. SMOOTH DARK FLOOR (direct unquantized groundRT composite, bypassing ASCII quantizer)
+    // 1. WORLD-LOCKED MONOSPACE ASCII PATH & GROUND FLOOR (groundRT)
+    //    Lit flagstones & terrain render crisp monospace glyphs (Q 8 0 o d b)
+    //    while cast directional shadows black-crush cleanly to empty #000000 space.
     // ------------------------------------------------------------
-    vec4 groundSample = texture2D(uGroundTex, vUv);
-    vec3 groundSmoothOut = mix(uBgColor, groundSample.rgb, groundSample.a);
+    vec2 wCellSize = quantizeCell(uWorldCell);
+    vec2 wCellUv;
+    vec2 wBase;
+    evalLockedGrid(uWorldAnchorPx, wCellSize, wCellUv, wBase);
+    vec2 wOff = wCellSize * 0.22;
+
+    float expScale = clamp(uWorldExposure, 0.60, 2.40);
+    vec4 gT0 = texture2D(uGroundTex, clampPx(wBase + vec2(-wOff.x, -wOff.y)));
+    vec4 gT1 = texture2D(uGroundTex, clampPx(wBase + vec2( wOff.x, -wOff.y)));
+    vec4 gT2 = texture2D(uGroundTex, clampPx(wBase + vec2(-wOff.x,  wOff.y)));
+    vec4 gT3 = texture2D(uGroundTex, clampPx(wBase + vec2( wOff.x,  wOff.y)));
+    vec3 gAvgCol = (gT0.rgb + gT1.rgb + gT2.rgb + gT3.rgb) * 0.25;
+    float gAvgAlpha = (gT0.a + gT1.a + gT2.a + gT3.a) * 0.25;
+
+    vec3 groundRaw = mix(uBgColor, gAvgCol * expScale, gAvgAlpha);
+    vec3 groundTn = applyChiaroscuroRgb(tonemap(groundRaw * 1.15));
+    float groundL = dot(groundTn, LUMA);
+    float groundCutoff = max(uBlackPoint * 0.65, uShadowBlackCrush);
+    vec3 groundBacking = mix(uBgColor * 0.36, vec3(0.0), smoothstep(0.0, 0.06, uShadowBlackCrush));
+    vec3 groundSmoothOut = groundBacking;
+
+    if (gAvgAlpha > 0.12 && groundL >= groundCutoff) {
+      float gLGlyph = worldGlyphShoulder(groundL);
+      if ((uAsciiStyleMode == 0 || uAsciiStyleMode == 1 || uAsciiStyleMode == 4) && uAsciiGlyphJitter > 0.0005) {
+        vec2 gCellId = floor((wBase - uWorldOriginPx) / wCellSize);
+        float gJitter = (staticHash(gCellId) - 0.5) * uAsciiGlyphJitter;
+        gLGlyph = clamp(gLGlyph + gJitter, groundCutoff + 0.01, 0.86);
+      }
+      float gMapped = clamp((gLGlyph - groundCutoff) / max(0.05, 0.86 - groundCutoff), 0.0, 1.0);
+      gMapped = quantizeTone(gMapped, activeToneSteps);
+
+      float gGlyphAlpha;
+      if (uAsciiStyleMode == 2) {
+        gGlyphAlpha = sampleGlyphSmooth(6.0, gMapped, wCellUv, wCellSize, uGlyphSmoothing * 0.55, 0.36, 0.64);
+      } else if (uAsciiStyleMode == 3) {
+        gGlyphAlpha = sampleBoldTerminal(gMapped, wCellUv, wCellSize, uGlyphSmoothing * 0.22);
+      } else if (uAsciiStyleMode == 4) {
+        gGlyphAlpha = sampleGlyphSmooth(9.0, gMapped, wCellUv, wCellSize, uGlyphSmoothing * 0.28, 0.42, 0.58);
+      } else {
+        gGlyphAlpha = sampleGlyphSmooth(0.0, gMapped, wCellUv, wCellSize, uGlyphSmoothing * 0.60, 0.36, 0.64);
+      }
+
+      vec3 gChroma = groundTn / max(max(groundTn.r, max(groundTn.g, groundTn.b)), 0.001);
+      vec3 gFg = mix(groundTn, gChroma, 0.32);
+      gFg = mix(gFg, vec3(0.92, 0.96, 1.0), smoothstep(0.76, 0.96, groundL));
+      gFg *= mix(0.32, 1.16, pow(gMapped, 1.04));
+      if (uSpecularGlint > 0.001) {
+        float pathGlint = smoothstep(0.78, 0.95, groundL) * uSpecularGlint;
+        gFg += vec3(0.18, 0.24, 0.32) * pathGlint;
+      }
+      float gFgL = dot(gFg, LUMA);
+      if (gFgL > 1.12) {
+        gFg *= 1.12 / max(gFgL, 0.0001);
+      }
+      groundSmoothOut = mix(groundBacking, gFg, gGlyphAlpha);
+    }
 
     // ------------------------------------------------------------
     // 2. COARSE WORLD-LOCKED DIRECTIONAL ASCII RIVER (11px) OVER NEAR-BLACK BASE (#03060a)
     // ------------------------------------------------------------
+    float waterExp = mix(1.0, expScale, 0.68);
     vec4 waterBaseSample = texture2D(uWaterBaseTex, vUv);
-    vec3 waterSmoothCol = tonemap(waterBaseSample.rgb * 1.05);
+    vec3 waterSmoothCol = applyChiaroscuroRgb(tonemap(waterBaseSample.rgb * 1.05 * waterExp));
+    if (uSpecularGlint > 0.001) {
+      float wsL = dot(waterSmoothCol, LUMA);
+      waterSmoothCol += vec3(0.24, 0.30, 0.38) * (smoothstep(0.76, 0.94, wsL) * uSpecularGlint);
+      float wsClamped = dot(waterSmoothCol, LUMA);
+      if (wsClamped > 1.12) waterSmoothCol *= 1.12 / max(wsClamped, 0.0001);
+    }
     bool isWaterPixel = waterBaseSample.a > 0.14;
 
-    vec3 waterVoidBg = uWaterVoidColor;
-    vec3 waterBacking = mix(waterVoidBg, waterSmoothCol * 0.26, 0.34);
+    vec3 waterVoidBg = mix(uWaterVoidColor, vec3(0.0), smoothstep(0.0, 0.08, uShadowBlackCrush));
+    vec3 waterBacking = mix(waterVoidBg, waterSmoothCol * 0.22, 0.28);
     vec3 waterAsciiOut = waterBacking;
     bool isWaterAsciiCell = false;
 
@@ -401,15 +484,16 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
         vec3 waPeakLin = mix(waLin, max(waLin, bestRgb), 0.65);
         bool isHighDetailWater = bestAlpha > 0.90;
 
-        vec3 waTn = tonemap(waPeakLin * (isHighDetailWater ? 1.18 : 1.38));
+        vec3 waTn = applyChiaroscuroRgb(tonemap(waPeakLin * (isHighDetailWater ? 1.18 : 1.38) * waterExp));
         float waL = dot(waTn, LUMA);
         float dirCol = clamp(floor((bestAlpha - 0.155) / 0.09), 0.0, 7.0);
         bool isActiveWake = (!isHighDetailWater) && (dirCol >= 3.5);
 
-        // Keep calm pockets dark & sparse; let bright curving wakes & eddies pop cleanly.
+        // Keep calm pockets dark & sparse; drop cells below shadowBlackCrush cleanly to empty space over #000000.
         float wBP = isHighDetailWater
           ? max(0.035, uBlackPoint * 0.65)
           : (isActiveWake ? 0.045 : 0.095);
+        wBP = max(wBP, uShadowBlackCrush * (isActiveWake ? 0.72 : 0.92));
         float glyphVis = smoothstep(wBP, wBP + (isActiveWake ? 0.05 : 0.08), waL);
 
         if (glyphVis > 0.005) {
@@ -439,9 +523,17 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
           fg *= isHighDetailWater
             ? mix(0.40, 1.04, pow(wMapped, 1.08))
             : mix(0.32, 1.24, pow(wMapped, 1.02));
+          if (uSpecularGlint > 0.001) {
+            float waterGlint = smoothstep(0.76, 0.94, waL) * uSpecularGlint;
+            fg += vec3(0.24, 0.30, 0.38) * waterGlint;
+          }
           if (uLightningFlash > 0.001) {
             float rippleCatch = isActiveWake ? (0.34 + 0.46 * wMapped) : (0.14 + 0.34 * wMapped);
             fg += vec3(0.52, 0.68, 0.92) * uLightningFlash * rippleCatch;
+          }
+          float waFgL = dot(fg, LUMA);
+          if (waFgL > 1.12) {
+            fg *= 1.12 / max(waFgL, 0.0001);
           }
           float glyphOpacity = isHighDetailWater
             ? 0.86
@@ -510,37 +602,52 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
             vec3 flBacking = mix(baseCol, groundSmoothOut * 0.72, 0.45);
             bg = mix(flBacking, flInk, flGlyph);
           } else {
-            vec3 gAvg = (
+            vec3 gAvg = ((
               gSC.rgb * gWeightC +
               gS0.rgb * gWeight0 +
               gS1.rgb * gWeight1 +
               gS2.rgb * gWeight2 +
               gS3.rgb * gWeight3
-            ) / max(gWeightSum, 1.0);
+            ) / max(gWeightSum, 1.0)) * expScale;
+            float gAvgL = dot(gAvg, LUMA);
+            if (gAvgL > 1.10) gAvg *= 1.10 / max(gAvgL, 0.0001);
             float gCov = gWeightSum * 0.20;
             float fL = dot(gAvg, LUMA);
-            float windWave = sin(
-              uTime * max(0.25, uWindSpeed) * 2.35 +
-              gCellId.x * 0.21 +
-              gCellId.y * 0.16 +
-              gCellHash * 6.28318
-            );
-            float baseMapped = clamp((fL - uBlackPoint * 0.45) / max(0.08, 0.62 - uBlackPoint * 0.45), 0.04, 0.96);
-            float jitterAmt = (uAsciiStyleMode == 4) ? max(0.14, uAsciiGlyphJitter) : 0.14;
-            float fMapped = clamp(baseMapped + windWave * 0.085 + (gCellHash - 0.5) * jitterAmt, 0.02, 1.0);
-            fMapped = quantizeTone(fMapped, activeToneSteps);
+            if (fL < uShadowBlackCrush * 0.50) {
+              bg = mix(baseCol, vec3(0.0), clamp(gCov * 1.35, 0.0, 1.0));
+            } else {
+              float windWave = sin(
+                uTime * max(0.25, uWindSpeed) * 2.35 +
+                gCellId.x * 0.21 +
+                gCellId.y * 0.16 +
+                gCellHash * 6.28318
+              );
+              float baseMapped = clamp((fL - uBlackPoint * 0.45) / max(0.08, 0.62 - uBlackPoint * 0.45), 0.04, 0.96);
+              float jitterAmt = (uAsciiStyleMode == 4) ? max(0.14, uAsciiGlyphJitter) : 0.14;
+              float fMapped = clamp(baseMapped + windWave * 0.085 + (gCellHash - 0.5) * jitterAmt, 0.02, 1.0);
+              fMapped = quantizeTone(fMapped, activeToneSteps);
 
-            float fGlyph = gPadMask * sampleFoliageGlyph(fMapped, gGlyphUv, gCellSize, uGlyphSmoothing * 0.28);
-            vec3 fInk = gAvg * (1.14 + max(0.0, windWave) * 0.08);
-            vec3 gBacking = mix(baseCol * 0.74, groundSmoothOut * 0.58, 0.45);
-            vec3 grassCellCol = mix(gBacking, fInk, fGlyph);
-            bg = mix(baseCol, grassCellCol, clamp(gCov * 1.35, 0.0, 1.0));
+              float fGlyph = gPadMask * sampleFoliageGlyph(fMapped, gGlyphUv, gCellSize, uGlyphSmoothing * 0.28);
+              vec3 fInk = gAvg * (1.14 + max(0.0, windWave) * 0.08);
+              vec3 gBacking = mix(baseCol * 0.74, groundSmoothOut * 0.58, 0.45);
+              vec3 grassCellCol = mix(gBacking, fInk, fGlyph);
+              bg = mix(baseCol, grassCellCol, clamp(gCov * 1.35, 0.0, 1.0));
+            }
           }
         }
       }
     } else {
       vec4 grassSample = texture2D(uGrassTex, vUv);
-      bg = mix(baseCol, grassSample.rgb, grassSample.a);
+      vec3 grassExposed = grassSample.rgb * mix(1.0, expScale, 0.72);
+      float grassL = dot(grassExposed, LUMA);
+      if (grassL > 1.12) {
+        grassExposed *= 1.12 / max(grassL, 0.0001);
+        grassL = 1.12;
+      }
+      float grassCrush = uShadowBlackCrush > 0.001
+        ? smoothstep(uShadowBlackCrush * 0.35, uShadowBlackCrush * 0.70, grassL)
+        : 1.0;
+      bg = mix(baseCol, grassExposed * grassCrush, grassSample.a);
       if ((uAsciiStyleMode == 2 || uAsciiStyleMode == 3) && !isWaterPixel) {
         vec2 gCellSize = quantizeCell(uWorldCell);
         vec2 gCellUv;
@@ -587,14 +694,8 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
     bg = mix(bg * (1.0 - haloDarken), vec3(0.007, 0.010, 0.018) * (1.0 - haloDarken * 0.72), haloDarken * 0.16);
 
     // ------------------------------------------------------------
-    // 5. WORLD ASSETS (1x Coarse Ruins/Buildings/Trees on Row 0, Continuous World-Locked)
+    // 5. WORLD ASSETS (1x Coarse Ruins/Buildings/Trees on Row 0/9, Continuous World-Locked)
     // ------------------------------------------------------------
-    vec2 wCellSize = quantizeCell(uWorldCell);
-    vec2 wCellUv;
-    vec2 wBase;
-    evalLockedGrid(uWorldAnchorPx, wCellSize, wCellUv, wBase);
-    vec2 wOff = wCellSize * 0.22;
-
     vec4 wS0 = texture2D(uWorldTex, clampPx(wBase + vec2(-wOff.x, -wOff.y)));
     vec4 wS1 = texture2D(uWorldTex, clampPx(wBase + vec2( wOff.x, -wOff.y)));
     vec4 wS2 = texture2D(uWorldTex, clampPx(wBase + vec2(-wOff.x,  wOff.y)));
@@ -625,18 +726,19 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
 
     vec3 comp = bg;
     if (isSolidWorld || isTranslucentWorld) {
-      vec3 wTn = tonemap(wCol * 1.18);
+      vec3 wTn = applyChiaroscuroRgb(tonemap(wCol * 1.18 * expScale));
       float wL = dot(wTn, LUMA);
-      // Guarantee solid world assets never crush into featureless black holes below ~0.16 luma.
-      if (isSolidWorld && wL < 0.16 && wAlpha > 0.35) {
+      // Only keep the legacy 0.16 floor lift when Shadow Black-Crush is dialed fully off.
+      if (isSolidWorld && uShadowBlackCrush < 0.01 && wL < 0.16 && wAlpha > 0.35) {
         float liftFactor = 0.16 / max(wL, 0.04);
         wTn = mix(vec3(0.14, 0.16, 0.18), wTn * liftFactor, smoothstep(0.02, 0.10, wL));
         wL = dot(wTn, LUMA);
       }
+      vec3 baseBacking = uAsciiStyleMode == 3
+        ? mix(vec3(0.005, 0.007, 0.012), uBgColor * 0.62, 0.44)
+        : mix(vec3(0.009, 0.012, 0.019), uBgColor * 0.90, 0.50);
       vec3 cellBacking = isSolidWorld
-        ? (uAsciiStyleMode == 3
-            ? mix(vec3(0.005, 0.007, 0.012), uBgColor * 0.62, 0.44)
-            : mix(vec3(0.009, 0.012, 0.019), uBgColor * 0.90, 0.50))
+        ? mix(baseBacking, vec3(0.0), smoothstep(0.0, 0.06, uShadowBlackCrush))
         : bg;
       vec3 worldAsciiOut = cellBacking;
 
@@ -660,15 +762,16 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
         wEdgeHit = wEdgeMag > edgeThresh;
       }
 
-      if (wL >= uBlackPoint || wEdgeHit) {
+      float worldCutoff = max(uBlackPoint * 0.65, uShadowBlackCrush);
+      if (wL >= worldCutoff || wEdgeHit) {
         float wLGlyph = worldGlyphShoulder(wL);
-        if (uAsciiStyleMode == 4 && uAsciiGlyphJitter > 0.0005) {
+        if ((uAsciiStyleMode == 0 || uAsciiStyleMode == 1 || uAsciiStyleMode == 4) && uAsciiGlyphJitter > 0.0005) {
           // World-anchored per-cell deterministic hash (zero swimming during camera motion).
           vec2 wCellId = floor((wBase - uWorldOriginPx) / wCellSize);
           float wJitter = (staticHash(wCellId) - 0.5) * uAsciiGlyphJitter;
-          wLGlyph = clamp(wLGlyph + wJitter, uBlackPoint + 0.01, 0.86);
+          wLGlyph = clamp(wLGlyph + wJitter, worldCutoff + 0.01, 0.86);
         }
-        float mapped = clamp((wLGlyph - uBlackPoint) / max(0.05, 0.86 - uBlackPoint), 0.0, 1.0);
+        float mapped = clamp((wLGlyph - worldCutoff) / max(0.05, 0.86 - worldCutoff), 0.0, 1.0);
         mapped = quantizeTone(mapped, activeToneSteps);
         // Increase glyphSmoothing specifically in the top luminance band (wL > 0.65) so bright
         // Level 5 sunlit stone blends smoothly instead of shimmering between the brightest glyphs.
@@ -712,9 +815,17 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
           gain = mix(0.28, 1.18, pow(mapped, 1.06));
         }
         fg *= gain * (1.0 + wReliefPop);
+        if (uSpecularGlint > 0.001) {
+          float stoneGlint = smoothstep(0.76, 0.95, wL) * uSpecularGlint;
+          fg += vec3(0.22, 0.28, 0.36) * stoneGlint;
+        }
         if (uLightningFlash > 0.001) {
           float wFlashCatch = (0.14 + 0.38 * mapped + wRimEdge * 0.22);
           fg = min(fg + vec3(0.52, 0.68, 0.92) * uLightningFlash * wFlashCatch, vec3(0.96, 0.98, 1.0));
+        }
+        float wFgL = dot(fg, LUMA);
+        if (wFgL > 1.12) {
+          fg *= 1.12 / max(wFgL, 0.0001);
         }
         worldAsciiOut = mix(cellBacking, fg, gAlpha);
       }
@@ -905,13 +1016,13 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
         float tAlphaSum = tSC.a + tS0.a + tS1.a + tS2.a + tS3.a;
         float tCov = tAlphaSum * 0.20;
         if (tCov > 0.07) {
-          vec3 tAvg = (
+          vec3 tAvg = ((
             tSC.rgb * tSC.a +
             tS0.rgb * tS0.a +
             tS1.rgb * tS1.a +
             tS2.rgb * tS2.a +
             tS3.rgb * tS3.a
-          ) / max(tAlphaSum, 0.0001);
+          ) / max(tAlphaSum, 0.0001)) * mix(1.0, expScale, 0.80);
           float tL = dot(tAvg, LUMA);
           // Smooth density-and-luminance gradient: moonlit canopy ridges -> F Y T L J,
           // mid boughs -> r v | \ /, deep shadow & soft outer edges -> ; ' , .
@@ -952,7 +1063,10 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
       } else {
         vec4 canopySample = texture2D(uCanopyTex, vUv);
         canopyAlpha = canopySample.a;
-        comp = mix(comp, canopySample.rgb, canopyAlpha);
+        vec3 canopyExp = canopySample.rgb * mix(1.0, expScale, 0.80);
+        float cExpL = dot(canopyExp, LUMA);
+        if (cExpL > 1.08) canopyExp *= 1.08 / max(cExpL, 0.0001);
+        comp = mix(comp, canopyExp, canopyAlpha);
       }
     }
 
@@ -1303,11 +1417,11 @@ export class AsciiPostProcess {
         uBlackBloomTex: { value: this.blackBloomA.texture },
         uAtlasTex: { value: atlas.texture },
         uResolution: { value: new THREE.Vector2(1, 1) },
-        uWorldCell: { value: new THREE.Vector2(4, 6) },
-        uGroundCell: { value: new THREE.Vector2(3, 4) },
-        uWaterCell: { value: new THREE.Vector2(11, 16) },
-        uCharCell: { value: new THREE.Vector2(2, 3) },
-        uFogCell: { value: new THREE.Vector2(8, 11) },
+        uWorldCell: { value: new THREE.Vector2(4, 8) },
+        uGroundCell: { value: new THREE.Vector2(3, 5) },
+        uWaterCell: { value: new THREE.Vector2(9, 17) },
+        uCharCell: { value: new THREE.Vector2(2, 4) },
+        uFogCell: { value: new THREE.Vector2(6, 12) },
         uWorldAnchorPx: { value: new THREE.Vector2(0, 0) },
         uWorldOriginPx: { value: new THREE.Vector2(0, 0) },
         uCharAnchorPx: { value: new THREE.Vector2(0, 0) },
@@ -1322,6 +1436,10 @@ export class AsciiPostProcess {
         uWaterVoidColor: { value: new THREE.Color('#03060a') },
         uGroundDetail: { value: this.config.groundDetail },
         uBlackPoint: { value: this.config.contrastBlackPoint },
+        uWorldExposure: { value: this.config.worldExposure },
+        uShadowBlackCrush: { value: this.config.shadowBlackCrush },
+        uChiaroscuroContrast: { value: this.config.chiaroscuroContrast },
+        uSpecularGlint: { value: this.config.specularGlint },
         uBlackBloomStrength: { value: this.config.blackBloomStrength },
         uGlyphSmoothing: { value: this.config.glyphSmoothing },
         uFogOpacity: { value: this.config.fogOpacity },
@@ -1418,6 +1536,10 @@ export class AsciiPostProcess {
     const u = this.compositeMaterial.uniforms;
     u.uGroundDetail.value = config.groundDetail;
     u.uBlackPoint.value = config.contrastBlackPoint;
+    u.uWorldExposure.value = config.worldExposure;
+    u.uShadowBlackCrush.value = config.shadowBlackCrush;
+    u.uChiaroscuroContrast.value = config.chiaroscuroContrast;
+    u.uSpecularGlint.value = config.specularGlint;
     u.uBlackBloomStrength.value = config.blackBloomStrength;
     u.uGlyphSmoothing.value = config.glyphSmoothing;
     u.uFogOpacity.value = config.fogOpacity;
@@ -1492,28 +1614,28 @@ export class AsciiPostProcess {
     this.lastAsciiCellScale = cellScale;
 
     // Quantize every tier to clean integer pixel dimensions (>= 2px) matching
-    // GLSL `max(2.0, floor(cellSize + 0.5))` so cell boundaries never swim across
-    // fractional pixels during continuous camera motion.
+    // GLSL `max(2.0, floor(cellSize + 0.5))` with classic narrow 1:2 terminal proportions
+    // (`cellW ~= round(cellH * 0.52)`) so glyphs weave tightly with zero grid swimming.
     const quantize = (value: number, minPx = 2): number =>
       Math.max(minPx, Math.floor(value + 0.5));
 
-    const wX = quantize(c.worldCellSize * cellScale * dpr, 4);
-    const wY = quantize(c.worldCellSize * cellScale * 1.42 * dpr, 6);
+    const wY = quantize(c.worldCellSize * cellScale * 1.92 * dpr, 8);
+    const wX = quantize(wY * 0.52, 4);
 
-    const cX = quantize(wX / c.charDensity, 2);
-    const cY = quantize(wY / c.charDensity, 3);
+    const cY = quantize(wY / c.charDensity, 4);
+    const cX = quantize(cY * 0.52, 2);
 
-    const gX = quantize(wX / c.groundDensity, 2);
-    const gY = quantize(wY / c.groundDensity, 3);
+    const gY = quantize(wY / c.groundDensity, 4);
+    const gX = quantize(gY * 0.52, 2);
 
-    // Coarse world-locked directional ASCII water grid (11px — ~half fidelity of 4px world grid).
+    // Coarse world-locked directional ASCII water grid in matching narrow 1:2 terminal proportions.
     const waterCellSize = 11.0 * cellScale;
-    const waX = quantize(waterCellSize * dpr, 8);
-    const waY = quantize(waterCellSize * 1.42 * dpr, 11);
+    const waY = quantize(waterCellSize * 1.55 * dpr, 14);
+    const waX = quantize(waY * 0.52, 7);
 
     const staticMistCellSize = 8.0 * cellScale;
-    const fX = quantize(staticMistCellSize * dpr, 6);
-    const fY = quantize(staticMistCellSize * 1.42 * dpr, 9);
+    const fY = quantize(staticMistCellSize * 1.55 * dpr, 10);
+    const fX = quantize(fY * 0.52, 5);
 
     const u = this.compositeMaterial.uniforms;
     (u.uWorldCell.value as THREE.Vector2).set(wX, wY);

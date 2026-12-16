@@ -16,7 +16,7 @@ import type { GlyphAtlasConfig } from '../core/types';
  * - Row 10: Unified ASCII Foliage & Canopy (cols 0..22: . , ' ; / \ | v r J L T Y F) + Wildflowers (cols 23..25: o + *)
  */
 export const ASCII_ROWS: readonly string[] = [
-  ' .:-=+*o0Q8%#MW@',
+  ' .:-rczsvpqdb8BQM#W@',
   " .',:-=+*rcunxzoO0Q8%#MW@$",
   '_,-~/\\() \u00b7.:;-~=+*o08Q#@~-',
   " .,:;'~-+o8Q",
@@ -25,7 +25,7 @@ export const ASCII_ROWS: readonly string[] = [
   '  ...:::+++===[=]===######',
   "  ,,,,'''';;;;\"\"\"\"vvvv****",
   '  ______------~~~~~~======',
-  ' .:-=+*rsvczdbpq8BMQ#W@',
+  ' .:-rczsvpqdb8BQM#W@',
   "..,';;/\\|vvrrJJLLTTYYFFo+*",
 ];
 
@@ -33,8 +33,9 @@ export const ASCII_ROWS: readonly string[] = [
 export const DEFAULT_CHARSET = ASCII_ROWS[1];
 
 const ATLAS_COLS = 26;
-const ATLAS_TILE_W = 28;
-const ATLAS_TILE_H = 40;
+// Classic narrow 1:2 terminal tile bounds (22x42 -> ~0.524 aspect) with tight kerning.
+const ATLAS_TILE_W = 22;
+const ATLAS_TILE_H = 42;
 
 export class GlyphAtlas {
   public readonly texture: THREE.CanvasTexture;
@@ -67,8 +68,8 @@ export class GlyphAtlas {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
 
-    const baseFontPx = Math.round(tileH * (31 / 40));
-    const microFontPx = Math.round(tileH * (34 / 40));
+    const baseFontPx = Math.round(tileH * (33 / 42));
+    const microFontPx = Math.round(tileH * (35 / 42));
 
     for (let r = 0; r < this.rows; r++) {
       const ramp = ASCII_ROWS[r] ?? this.charset;
@@ -88,7 +89,13 @@ export class GlyphAtlas {
         }
 
         if (ch === ' ') continue;
+        // Clip strictly inside each narrow 1:2 tile (1px guard) so bold tightly-kerned letters never bleed.
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(c * tileW + 1, r * tileH + 1, tileW - 2, tileH - 2);
+        ctx.clip();
         ctx.fillText(ch, c * tileW + tileW * 0.5, r * tileH + tileH * 0.53);
+        ctx.restore();
       }
     }
 
