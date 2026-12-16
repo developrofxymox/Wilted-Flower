@@ -37,7 +37,15 @@ export const DEFAULT_LEVEL1_GEN_CONFIG: Level1GenConfig = {
   minTreeSpacing: 3.3,
 };
 
-export type RuinPadKind = 'keep' | 'wreck' | 'pillars' | 'arch' | 'dungeon_gate';
+export type RuinPadKind =
+  | 'keep'
+  | 'wreck'
+  | 'pillars'
+  | 'arch'
+  | 'dungeon_gate'
+  | 'monument_viaduct'
+  | 'monument_bastion'
+  | 'monument_obelisk';
 
 /**
  * Reserved flattened terrain pad for modular ruins.
@@ -863,7 +871,14 @@ function generateValleyTrees(opts: ValleyTreeOpts): TreePlacement[] {
     if (rand() > edgeProb) continue;
 
     const maturity = smoothstep(threshold, 0.94, groveScore);
-    const scale = 0.78 + maturity * 0.70 + (rand() - 0.5) * 0.18;
+    let scale = 0.78 + maturity * 0.68 + (rand() - 0.5) * 0.18;
+
+    // 15–20% "Ancient / Elder" tree tier (1.65x..2.15x taller & broader trunks + sprawling canopies)
+    // creating heroic foreground/midground/background scale hierarchy and bold sweeping shadows.
+    const ancientChance = wallBoost > 0.28 || maturity > 0.42 ? 0.19 : 0.14;
+    if (rand() < ancientChance) {
+      scale = 1.65 + rand() * 0.50;
+    }
 
     const blight = sampleChannel(wx, wy, 1);
     const effectiveBlightProb = clamp(blightTreeRatio + blight * 0.18, 0, 0.92);
@@ -893,7 +908,7 @@ function generateValleyTrees(opts: ValleyTreeOpts): TreePlacement[] {
       kind,
       worldX: wx,
       worldY: wy,
-      scale: clamp(scale, 0.68, 1.65),
+      scale: clamp(scale, 0.68, 2.15),
     });
   }
 
@@ -1206,10 +1221,107 @@ export function generateGuidedValley(
     }
   }
 
-  // 6. Generate base rolling hills across the valley floor.
+  // 5E. Heroic Monumental Landmarks (Viaduct Span, Sunken Keep Bastion, Ancient Obelisk Spires)
+  //     placed deterministically via runSeed along valley flanks, river crossings & boss sightlines
+  //     while keeping all walkable trails, skirmish clearings, boss run-up & boss arena unobstructed.
+  const canPlaceMonument = (px: number, pz: number, r: number, allowNearRiver = false): boolean => {
+    if (Math.hypot(px - spawn.x, pz - spawn.y) < r + 9.0) return false;
+    if (Math.hypot(px - bossArena.x, pz - bossArena.z) < bossArena.radius + r + 3.8) return false;
+    if (
+      pz >= approachStartY - r - 1.5 &&
+      pz <= approachEndY + r + 1.5 &&
+      Math.abs(px) < runUpWidth * 0.5 + r + 3.2
+    ) {
+      return false;
+    }
+    const dTrail = polylineDistFast(px, pz, mainTrail, r + config.pathWidth + 4.0);
+    if (dTrail < config.pathWidth * 0.5 + r * 0.72 + 2.2) return false;
+    if (spurPoly) {
+      const dSp = polylineDistFast(px, pz, spurPoly, r + config.pathWidth + 3.5);
+      if (dSp < config.pathWidth * 0.5 + r * 0.72 + 1.8) return false;
+    }
+    for (let i = 0; i < skirmishNodes.length; i++) {
+      const sk = skirmishNodes[i];
+      if (Math.hypot(px - sk.x, pz - sk.z) < sk.radius + r + 1.8) return false;
+    }
+    if (!allowNearRiver && river) {
+      const rq = queryCrossRiver(px, pz, river, worldSize);
+      if (rq.absDist < rq.halfWidth + r + 1.8) return false;
+    }
+    for (let i = 0; i < ruinPads.length; i++) {
+      const o = ruinPads[i];
+      if (Math.hypot(px - o.x, pz - o.z) < r + o.radius + 1.6) return false;
+    }
+    return true;
+  };
+
+  // Landmark A: Colossal Broken Viaduct / Aqueduct Span (14–18u tall piers & massive arches)
+  // framing the river flank or mid-valley gully.
+  const viaductSide = layoutRand() < 0.5 ? -1 : 1;
+  const viaductCandidates: ReadonlyArray<readonly [number, number, number]> = river
+    ? [
+        [viaductSide * 13.8, fordPoint.y + (layoutRand() - 0.5) * 3.5, (layoutRand() - 0.5) * 0.25],
+        [-viaductSide * 13.8, fordPoint.y + (layoutRand() - 0.5) * 3.5, (layoutRand() - 0.5) * 0.25],
+        [viaductSide * 14.5, -valleyLength * 0.12, (layoutRand() - 0.5) * 0.3],
+      ]
+    : [
+        [viaductSide * 14.4, -valleyLength * 0.14 + (layoutRand() - 0.5) * 5.0, (layoutRand() - 0.5) * 0.28],
+        [-viaductSide * 14.4, -valleyLength * 0.24 + (layoutRand() - 0.5) * 4.0, (layoutRand() - 0.5) * 0.28],
+        [viaductSide * 14.8, approachStartY - 9.0, (layoutRand() - 0.5) * 0.25],
+      ];
+  for (let i = 0; i < viaductCandidates.length; i++) {
+    const [vx, vz, vrot] = viaductCandidates[i];
+    if (canPlaceMonument(vx, vz, 6.8, Boolean(river))) {
+      ruinPads.push({ x: vx, z: vz, radius: 6.8, kind: 'monument_viaduct', rotY: vrot });
+      break;
+    }
+  }
+
+  // Landmark B: Sunken Keep Bastion / Monolith Wall (10–16u tall fortified masonry plane)
+  // anchoring the opposite valley flank.
+  const bastionSide = -viaductSide;
+  const bastionCandidates: ReadonlyArray<readonly [number, number, number]> = [
+    [bastionSide * 14.6, -valleyLength * 0.27 + (layoutRand() - 0.5) * 4.5, bastionSide * -0.24],
+    [bastionSide * 15.0, -valleyLength * 0.08 + (layoutRand() - 0.5) * 4.5, bastionSide * -0.22],
+    [-bastionSide * 14.8, -valleyLength * 0.34 + (layoutRand() - 0.5) * 3.5, -bastionSide * -0.24],
+  ];
+  for (let i = 0; i < bastionCandidates.length; i++) {
+    const [bx, bz, brot] = bastionCandidates[i];
+    if (canPlaceMonument(bx, bz, 6.2, false)) {
+      ruinPads.push({ x: bx, z: bz, radius: 6.2, kind: 'monument_bastion', rotY: brot });
+      break;
+    }
+  }
+
+  // Landmarks C & D: Ancient Weathered Obelisks / Ruined Bell-Spires (14–20u tall sightline monoliths)
+  // flanking mid-valley ridges and standing sentinel outside the boss approach threshold.
+  const obeliskCandidates: ReadonlyArray<readonly [number, number]> = [
+    [firstSide * 13.6, approachStartY + runUpLen * 0.32],
+    [-firstSide * 13.6, approachStartY + runUpLen * 0.58],
+    [firstSide * 14.0, -valleyLength * 0.34],
+    [-firstSide * 14.0, -valleyLength * 0.16],
+  ];
+  let obelisksPlaced = 0;
+  for (let i = 0; i < obeliskCandidates.length && obelisksPlaced < 2; i++) {
+    const [ox, oz] = obeliskCandidates[i];
+    if (canPlaceMonument(ox, oz, 3.6, false)) {
+      ruinPads.push({
+        x: ox,
+        z: oz,
+        radius: 3.6,
+        kind: 'monument_obelisk',
+        rotY: (layoutRand() - 0.5) * 0.45,
+      });
+      obelisksPlaced++;
+    }
+  }
+
+  // 6. Generate multi-octave rolling meadow relief (knolls, shallow swales & terraced hillside shelves)
+  //    so directional moonlight catches windward hill faces and carves deep shadow into leeward swales.
   const totalTexels = resolution * resolution;
   const heightMap = new Float32Array(totalTexels);
   const hillFreq = 1.0 / Math.max(8.0, config.hillWavelength);
+  const knollFreq = hillFreq * 2.15;
 
   for (let iy = 0; iy < resolution; iy++) {
     const wy = ((iy + 0.5) / resolution) * worldSize - half;
@@ -1220,15 +1332,26 @@ export function generateGuidedValley(
 
     for (let ix = 0; ix < resolution; ix++) {
       const wx = ((ix + 0.5) / resolution) * worldSize - half;
-      const n = hillNoise.fbm2(wx * hillFreq + 12.7, wy * hillFreq - 8.3);
-      const shaped = smoothstep(0.12, 0.88, n);
+      const macroN = hillNoise.fbm2(wx * hillFreq + 12.7, wy * hillFreq - 8.3);
+      const shapedMacro = smoothstep(0.10, 0.90, macroN);
+      // Secondary rolling knolls & shallow swales (±1.35u undulation) breaking up flat carpets.
+      const knollN = hillNoise.fbm3(wx * knollFreq - 19.4, wy * knollFreq + 14.2) - 0.5;
+      const swellAmp = isSolemnApproach ? 0.58 : 1.18;
+      const knollAmp = isSolemnApproach ? 0.55 : 1.48;
       const hillSpan = Math.max(0.25, config.hillMaxHeight - 0.25);
-      heightMap[row + ix] = 0.28 + shaped * hillSpan * (isSolemnApproach ? 0.55 : 1.0) + climbOffset;
+      let rawH = 0.28 + shapedMacro * hillSpan * swellAmp + knollN * knollAmp + climbOffset;
+      // Subtle terraced hillside shelves on upper slopes (22% blend keeps traversal smooth).
+      if (rawH > 1.05) {
+        const shelfH = Math.floor(rawH * 1.18 + 0.5) / 1.18;
+        const shelfMix = smoothstep(1.05, 2.55, rawH) * 0.22;
+        rawH = rawH * (1.0 - shelfMix) + shelfH * shelfMix;
+      }
+      heightMap[row + ix] = Math.max(0.24, rawH);
     }
   }
 
-  // Enforce gentle walkable slopes across the interior valley floor.
-  clampLandSlopes(heightMap, resolution, worldSize, config.maxSlopeDeg);
+  // Enforce walkable slopes while preserving expressive rolling knoll & rocky shoulder relief.
+  clampLandSlopes(heightMap, resolution, worldSize, Math.max(config.maxSlopeDeg, 26));
 
   // Sample target heights for flattened pads.
   const sampleRawHeight = (wx: number, wy: number): number => {

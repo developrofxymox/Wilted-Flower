@@ -436,6 +436,7 @@ const GRASS_VERTEX_SHADER = /* glsl */ `
   varying float vGustSheen;
   varying vec3 vWorldPos;
   varying vec3 vBladeNormal;
+  varying float vElevNorm;
 
   ${VORONOI_WIND_GLSL}
 
@@ -443,6 +444,7 @@ const GRASS_VERTEX_SHADER = /* glsl */ `
     vUv = uv;
     vBladeId = aBladeMeta.w;
     vBladeNormal = vec3(0.0, 1.0, 0.0);
+    vElevNorm = 0.35;
 
     // Wrap/tile the tuft into a 36x36 ring centered on the player so it stays
     // anchored in world space without sliding, and budget never scales with map size.
@@ -477,6 +479,29 @@ const GRASS_VERTEX_SHADER = /* glsl */ `
     float underwater = (edgeDist < 0.35 || (uHasElevation > 0.5 && groundH < 0.14)) ? 1.0 : 0.0;
     float hide = underwater;
     float pathHeightMul = 1.0;
+    float slopeHeightMul = 1.0;
+    float elevNorm = 0.35;
+
+    // Sample local hillside slope gradient & normalized elevation from uHeightMap:
+    // - Steep rocky shoulders (slope > 0.34): thin & shorten grass so bare ASCII cliff-stone pokes through.
+    // - Sheltered hollows vs exposed crests: taller/lusher (1.18x) in swales, shorter/windier (0.72x) on crests.
+    if (uHasElevation > 0.5 && underwater < 0.5) {
+      float hStep = 1.5 / max(uWorldSize, 1.0);
+      float hL = mix(uHeightMin, uHeightMax, texture2D(uHeightMap, clamp(terrainUv - vec2(hStep, 0.0), vec2(0.0), vec2(1.0))).r);
+      float hR = mix(uHeightMin, uHeightMax, texture2D(uHeightMap, clamp(terrainUv + vec2(hStep, 0.0), vec2(0.0), vec2(1.0))).r);
+      float hD = mix(uHeightMin, uHeightMax, texture2D(uHeightMap, clamp(terrainUv - vec2(0.0, hStep), vec2(0.0), vec2(1.0))).r);
+      float hU = mix(uHeightMin, uHeightMax, texture2D(uHeightMap, clamp(terrainUv + vec2(0.0, hStep), vec2(0.0), vec2(1.0))).r);
+      float dhdx = (hR - hL) / 3.0;
+      float dhdy = (hU - hD) / 3.0;
+      float slopeMag = sqrt(dhdx * dhdx + dhdy * dhdy);
+      elevNorm = clamp((groundH - 0.32) / max(1.6, uHeightMax * 0.68), 0.0, 1.0);
+      if (slopeMag > 0.34 && t.a <= 0.72) {
+        float rockThin = smoothstep(0.34, 0.62, slopeMag + (gNoise(wrapped * 0.95) - 0.5) * 0.08);
+        if (aVariety < rockThin * 0.94) hide = 1.0;
+        slopeHeightMul = 1.0 - 0.45 * rockThin;
+      }
+    }
+    vElevNorm = elevNorm;
 
     // F2 Grass Override Paint Mask (A channel): 128 == neutral, > 180 (0.72) == force
     // grass ON (even across paths/clearings, never underwater), < 75 (0.30) == force OFF.
@@ -552,7 +577,7 @@ const GRASS_VERTEX_SHADER = /* glsl */ `
     // sway and ripple in unison, with subtle transitions at cell seams.
     vec2 worldXZ = vec2(bladePos2D.x, -bladePos2D.y);
     float blobTilt = evalVoronoiBlobWind(worldXZ, uTime, uWindSpeed);
-    float windAmpMul = mix(1.0, 0.58, uGrassStyleMode);
+    float windAmpMul = mix(1.0, 0.58, uGrassStyleMode) * mix(0.88, 1.35, elevNorm);
     float windAngle = blobTilt * 0.24 * mix(0.85, uSwayAmp, 0.45) * windAmpMul;
 
     vGlyphIdx = min(4.0, floor(aVariety * 5.0));
@@ -613,9 +638,10 @@ const GRASS_VERTEX_SHADER = /* glsl */ `
     float wheatWidthBoost = mix(1.0, 1.20, clamp((totalHeightScale - 1.0) * 0.65, 0.0, 1.0));
     float flattenHeight = mix(1.0, mix(0.56, 0.78, uGrassStyleMode), totalFlatten);
     float lushHeightMul = mix(1.0, 0.78 + 0.14 * fract(aVariety * 5.7 + aBladeMeta.w * 0.31), uGrassStyleMode);
+    float elevHeightMul = uHasElevation > 0.5 ? mix(1.18, 0.72, elevNorm) : 1.0;
     float strokeWidthMul = mix(1.45, 1.0, uGrassStyleMode);
     float scaleX = fineScale * aSizeVar.x * wheatWidthBoost * strokeWidthMul * visibleScale;
-    float scaleY = fineScale * aSizeVar.y * totalHeightScale * pathHeightMul * flattenHeight * lushHeightMul * visibleScale;
+    float scaleY = fineScale * aSizeVar.y * totalHeightScale * pathHeightMul * slopeHeightMul * elevHeightMul * flattenHeight * lushHeightMul * visibleScale;
 
     // 2-segment curved vertical blade: root rises upright while mid & tip curve smoothly with lean & wind.
     float tSeg = clamp(uv.y, 0.0, 1.0);
@@ -685,6 +711,7 @@ const GRASS_FRAGMENT_SHADER = /* glsl */ `
   varying float vGustSheen;
   varying vec3 vWorldPos;
   varying vec3 vBladeNormal;
+  varying float vElevNorm;
 
   // 4-tap PCF lookup against the primary directional light's shadow map.
   // Explicitly rejects UV outside [0.02, 0.98] or depth > 1.0 and smoothly fades
@@ -761,6 +788,12 @@ const GRASS_FRAGMENT_SHADER = /* glsl */ `
       vec3 tipCol  = mix(uGrassTipColor * lightMul, uAmbientTintColor * 0.22, 0.08);
       bladeCol = mix(baseCol, tipCol, yNorm) * vGlyphVar;
     }
+
+    // Subtle elevation-driven tint modulation: deeper shadowed greens in low swales,
+    // slightly brighter/warmer moonlit tips on exposed hill crests.
+    float elevTintMul = mix(0.86, 1.12, vElevNorm);
+    vec3 crestTipWarmth = mix(vec3(1.0), vec3(1.06, 1.04, 0.96), vElevNorm * smoothstep(0.45, 0.95, yNorm));
+    bladeCol *= elevTintMul * crestTipWarmth;
 
     // Directional moonlight shading & crisp moonlight tip-glint obeying directional shadows.
     vec3 moonDir = normalize(uLightDir);
@@ -863,6 +896,22 @@ const FLOWER_VERTEX_SHADER = /* glsl */ `
     float edgeDist = (t.r * 255.0 - 128.0) / 128.0 * uSdfRange;
     float underwater = (edgeDist < 0.35 || (uHasElevation > 0.5 && groundH < 0.14)) ? 1.0 : 0.0;
     float hide = underwater;
+    float flowerElevMul = 1.0;
+
+    if (uHasElevation > 0.5 && underwater < 0.5) {
+      float hStep = 1.5 / max(uWorldSize, 1.0);
+      float hL = mix(uHeightMin, uHeightMax, texture2D(uHeightMap, clamp(terrainUv - vec2(hStep, 0.0), vec2(0.0), vec2(1.0))).r);
+      float hR = mix(uHeightMin, uHeightMax, texture2D(uHeightMap, clamp(terrainUv + vec2(hStep, 0.0), vec2(0.0), vec2(1.0))).r);
+      float hD = mix(uHeightMin, uHeightMax, texture2D(uHeightMap, clamp(terrainUv - vec2(0.0, hStep), vec2(0.0), vec2(1.0))).r);
+      float hU = mix(uHeightMin, uHeightMax, texture2D(uHeightMap, clamp(terrainUv + vec2(0.0, hStep), vec2(0.0), vec2(1.0))).r);
+      float slopeMag = sqrt(((hR - hL) / 3.0) * ((hR - hL) / 3.0) + ((hU - hD) / 3.0) * ((hU - hD) / 3.0));
+      float fElevNorm = clamp((groundH - 0.32) / max(1.6, uHeightMax * 0.68), 0.0, 1.0);
+      flowerElevMul = mix(1.18, 0.72, fElevNorm);
+      if (slopeMag > 0.34 && t.a <= 0.72) {
+        float rockThin = smoothstep(0.34, 0.58, slopeMag);
+        if (vFlowerKind < rockThin * 0.96) hide = 1.0;
+      }
+    }
 
     if (underwater < 0.5) {
       float grassOff = t.a < 0.30 ? 1.0 : 0.0;
@@ -967,7 +1016,7 @@ const FLOWER_VERTEX_SHADER = /* glsl */ `
 
     // Place micro-blossoms at mid-to-upper grass height (0.75x..1.05x lush tuft height).
     float flowerHeightScale = uHeightScale * uGrassHeightScale;
-    float avgTuftH = (0.38 * 0.88 / max(0.75, uGrassFineness)) * flowerHeightScale;
+    float avgTuftH = (0.38 * 0.88 / max(0.75, uGrassFineness)) * flowerHeightScale * flowerElevMul;
     float heightHash = clamp((aBright - 0.86) / 0.34, 0.0, 1.0);
     float liftH = uGrassStyleMode > 0.5
       ? avgTuftH * mix(0.75, 1.05, heightHash) * mix(1.0, 0.60, fFlatten)

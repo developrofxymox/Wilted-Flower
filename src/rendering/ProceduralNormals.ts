@@ -531,3 +531,278 @@ export function applyV2SurfacePatch(
 
   mat.needsUpdate = true;
 }
+
+/**
+ * Shared V2.2 architectural tonal compression + procedural exterior running-bond ashlar/brick
+ * masonry shader (`enableMasonry = true` for cut stone walls, bastions, viaducts, obelisks &
+ * ruins; `false` for organic rocks/boulders and timber). Preserves the `v2TonalPatched = true`
+ * single-patch guard with zero extra textures, zero extra draw calls, and zero shader duplication.
+ */
+export function applyWorldAssetTonalCompression(
+  mat: PatchableMaterial,
+  lumaCap = 0.72,
+  enableMasonry = false,
+): void {
+  if (mat.userData.v2TonalPatched) return;
+  mat.userData.v2TonalPatched = true;
+  const prevCompile = mat.onBeforeCompile;
+  const prevKey = mat.customProgramCacheKey;
+  const capLiteral = lumaCap.toFixed(2);
+  const floorCapLiteral = Math.min(lumaCap, 0.62).toFixed(2);
+  const masonryTag = enableMasonry ? 'masonry-v1' : 'organic-v1';
+  mat.customProgramCacheKey = () =>
+    `${prevKey.call(mat)}|v22-asset-tonal-lod-v4-${capLiteral}-${masonryTag}`;
+
+  mat.onBeforeCompile = (shader, renderer) => {
+    prevCompile.call(mat, shader, renderer);
+
+    // Ensure world-space position & normal varyings exist even if applyV2SurfacePatch was skipped.
+    if (!shader.vertexShader.includes('vV22WorldPos')) {
+      shader.vertexShader = shader.vertexShader.replace(
+        '#include <common>',
+        `#include <common>
+        varying vec3 vV22WorldPos;
+        varying vec3 vV22WorldNormal;`,
+      );
+      shader.vertexShader = shader.vertexShader.replace(
+        '#include <beginnormal_vertex>',
+        `#include <beginnormal_vertex>
+        vec3 v22TonalNormLocal = objectNormal;
+        #ifdef USE_INSTANCING
+          v22TonalNormLocal = mat3( instanceMatrix ) * v22TonalNormLocal;
+        #endif
+        vV22WorldNormal = normalize( mat3( modelMatrix ) * v22TonalNormLocal );`,
+      );
+      shader.vertexShader = shader.vertexShader.replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+        vec4 v22TonalInstPos = vec4(transformed, 1.0);
+        #ifdef USE_INSTANCING
+          v22TonalInstPos = instanceMatrix * v22TonalInstPos;
+        #endif
+        vV22WorldPos = (modelMatrix * v22TonalInstPos).xyz;`,
+      );
+    }
+
+    if (!shader.fragmentShader.includes('vV22WorldPos')) {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <common>',
+        `#include <common>
+        varying vec3 vV22WorldPos;
+        varying vec3 vV22WorldNormal;`,
+      );
+    }
+
+    // Bind live directional moonlight uniforms if not already bound by applyV2SurfacePatch.
+    if (!shader.uniforms.uKeyLightDir) {
+      shader.uniforms.uKeyLightDir = V2_SURFACE_UNIFORMS.uKeyLightDir;
+    }
+    if (!shader.uniforms.uOverallLightColor) {
+      shader.uniforms.uOverallLightColor = V2_SURFACE_UNIFORMS.uOverallLightColor;
+    }
+    if (!shader.fragmentShader.includes('uniform vec3 uKeyLightDir;')) {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <common>',
+        `#include <common>
+        uniform vec3 uKeyLightDir;
+        uniform vec3 uOverallLightColor;`,
+      );
+    }
+
+    // Two-octave world-space stone weathering + triplanar running-bond ashlar masonry evaluator
+    // (pure cheap trig/hash noise, zero texture lookups).
+    if (!shader.fragmentShader.includes('v22StoneWeather')) {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <common>',
+        `#include <common>
+        float v22StoneHash(vec2 p) {
+          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+        }
+        float v22StoneNoise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(v22StoneHash(i), v22StoneHash(i + vec2(1.0, 0.0)), f.x),
+            mix(v22StoneHash(i + vec2(0.0, 1.0)), v22StoneHash(i + vec2(1.0, 1.0)), f.x),
+            f.y
+          );
+        }
+        float v22StoneWeather(vec2 xz) {
+          float o1 = v22StoneNoise(xz * 0.44 + vec2(3.7, -2.1));
+          float o2 = v22StoneNoise(xz * 1.18 + vec2(-5.3, 8.9));
+          return (o1 * 0.62 + o2 * 0.38) * 2.0 - 1.0;
+        }
+        // Returns vec4(brickMask, blockTone, topBevel, isTopFace) for triplanar running-bond ashlar.
+        vec4 v22EvalAshlarMasonry(vec3 worldPos, vec3 worldNorm) {
+          vec3 mNorm = normalize(worldNorm);
+          vec3 absN = abs(mNorm);
+          float isTopFace = smoothstep(0.65, 0.85, absN.y);
+          const float BRICK_W = 1.45;
+          const float BRICK_H = 0.62;
+
+          float wallU = (absN.x > absN.z) ? worldPos.z : worldPos.x;
+          float wallV = worldPos.y;
+          vec2 brickCoord = mix(
+            vec2(wallU / BRICK_W, wallV / BRICK_H),
+            vec2(worldPos.x / BRICK_W, worldPos.z / BRICK_H),
+            isTopFace
+          );
+
+          // Running-bond stagger: shift odd rows by +0.5 brickWidth (sign-safe for negative coords).
+          float brickRow = floor(brickCoord.y);
+          float rowStagger = step(0.5, fract(brickRow * 0.5)) * 0.5;
+          float shiftedX = brickCoord.x + rowStagger;
+          float brickCol = floor(shiftedX);
+          vec2 brickUv = vec2(fract(shiftedX), fract(brickCoord.y));
+
+          // Deep recessed mortar seams (~0.08..0.11 UV thickness) with subtle organic chipping wear.
+          float wearChip = (v22StoneNoise(vec2(shiftedX * 3.8 + 4.1, brickCoord.y * 3.8 - 2.7)) - 0.5) * 0.032;
+          float distX = min(brickUv.x, 1.0 - brickUv.x) + wearChip;
+          float distY = min(brickUv.y, 1.0 - brickUv.y) + wearChip;
+          float seamX = smoothstep(0.038, 0.072, distX);
+          float seamY = smoothstep(0.052, 0.100, distY);
+          float brickMask = seamX * seamY;
+
+          // Deterministic per-brick luminance variance (±24%) + gentle face weathering.
+          float planeSeed = (isTopFace > 0.5) ? 31.7 : ((absN.x > absN.z) ? 11.3 : 23.9);
+          float blockHash = v22StoneHash(vec2(brickCol + planeSeed, brickRow * 1.37 - planeSeed));
+          float blockTone = mix(0.76, 1.24, blockHash);
+
+          // Crisp top-edge bevel along upper 14% of each wall course & horizontal parapet/cap rims.
+          float courseTopBevel = smoothstep(0.84, 0.94, brickUv.y) * smoothstep(0.995, 0.945, brickUv.y) * (1.0 - isTopFace);
+          float capRimBevel = smoothstep(0.65, 0.85, mNorm.y) * (1.0 - smoothstep(0.08, 0.22, min(distX, distY)));
+          float topBevel = max(courseTopBevel, capRimBevel * 0.85) * brickMask;
+
+          return vec4(brickMask, blockTone, topBevel, isTopFace);
+        }`,
+      );
+    }
+
+    const albedoSnippet = enableMasonry
+      ? `
+      {
+        vec4 v22M = v22EvalAshlarMasonry(vV22WorldPos, vV22WorldNormal);
+        float v22BrickMask = v22M.x;
+        float v22BlockTone = v22M.y;
+        float v22TopFace = v22M.w;
+        vec2 v22WeatherCoord = vV22WorldPos.xz + vec2(vV22WorldPos.y * 0.22, -vV22WorldPos.y * 0.17) * (1.0 - v22TopFace);
+        float v22WeatherN = v22StoneWeather(v22WeatherCoord);
+        // Darken recessed mortar seams cleanly to ~0.20x so joints survive 6px ASCII quantization.
+        float v22MortarMul = mix(0.20, 1.0, v22BrickMask);
+        float v22SurfaceMul = v22MortarMul * v22BlockTone * (1.0 + v22WeatherN * mix(0.08, 0.14, v22TopFace));
+        diffuseColor.rgb *= v22SurfaceMul;
+        float v22AlbedoLuma = dot(diffuseColor.rgb, vec3(0.299, 0.587, 0.114));
+        if (v22AlbedoLuma > 1.05) {
+          diffuseColor.rgb *= 1.05 / max(v22AlbedoLuma, 0.0001);
+        }
+      }
+    `
+      : `
+      {
+        float v22WeatherUp = smoothstep(0.65, 0.90, normalize(vV22WorldNormal).y);
+        float v22WeatherWeight = mix(0.35, 1.0, v22WeatherUp);
+        vec2 v22WeatherCoord = vV22WorldPos.xz + vec2(vV22WorldPos.y * 0.22, -vV22WorldPos.y * 0.17) * (1.0 - v22WeatherUp);
+        float v22WeatherN = v22StoneWeather(v22WeatherCoord);
+        diffuseColor.rgb *= (1.0 + v22WeatherN * 0.16 * v22WeatherWeight);
+        float v22AlbedoLuma = dot(diffuseColor.rgb, vec3(0.299, 0.587, 0.114));
+        if (v22AlbedoLuma > 1.05) {
+          diffuseColor.rgb *= 1.05 / max(v22AlbedoLuma, 0.0001);
+        }
+      }
+    `;
+
+    if (shader.fragmentShader.includes('#include <alphamap_fragment>')) {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <alphamap_fragment>',
+        `${albedoSnippet}\n#include <alphamap_fragment>`,
+      );
+    } else if (shader.fragmentShader.includes('#include <color_fragment>')) {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <color_fragment>',
+        `#include <color_fragment>\n${albedoSnippet}`,
+      );
+    }
+
+    const tonalSnippet = enableMasonry
+      ? `
+      {
+        vec4 v22M = v22EvalAshlarMasonry(vV22WorldPos, vV22WorldNormal);
+        float v22BrickMask = v22M.x;
+        float v22BlockTone = v22M.y;
+        float v22TopBevel = v22M.z;
+        float v22TopFace = v22M.w;
+        vec3 v22Norm = normalize(vV22WorldNormal);
+
+        vec3 assetCol = max(outgoingLight, vec3(0.0));
+        float rawLitLuma = dot(assetCol, vec3(0.299, 0.587, 0.114));
+        // Gate vertical wall lift & moonlit top-edge bevel strictly on lit faces (keep cast shadows deep).
+        float litFaceGate = smoothstep(0.028, 0.15, rawLitLuma);
+        float moonFace = max(dot(v22Norm, normalize(uKeyLightDir)), 0.0);
+
+        // Gently lift lit exterior vertical stone walls (+18%) while keeping deep recessed mortar dark.
+        float vertWallLift = 1.0 + 0.18 * (1.0 - v22TopFace) * litFaceGate * v22BrickMask;
+        assetCol *= vertWallLift;
+
+        // Crisp +22% top-edge moonlit bevel highlight along upper 14% of brick courses & parapet rims.
+        float bevelWeight = v22TopBevel * litFaceGate * (0.45 + 0.55 * moonFace);
+        assetCol = assetCol * (1.0 + 0.22 * bevelWeight)
+          + mix(vec3(0.75, 0.84, 0.96), uOverallLightColor, 0.55) * (0.095 * bevelWeight);
+
+        // Keep mortar joints recessed even in shadow while preserving readable dark-stone floor on faces.
+        vec3 baseTint = max(diffuseColor.rgb, vec3(0.14, 0.16, 0.18));
+        vec3 shadowFloor = mix(vec3(0.0070, 0.0082, 0.0102), baseTint * 0.036, 0.45) * mix(0.22, 1.0, v22BrickMask);
+        assetCol = max(assetCol, shadowFloor);
+
+        // Soft highlight shoulder + per-brick modulated ceiling (clamped strictly <= 1.08 linear luma).
+        assetCol = assetCol / (vec3(1.0) + assetCol * 0.48);
+        float assetUpFace = smoothstep(0.75, 0.92, v22Norm.y);
+        float masonryWallCap = min(1.08, ${capLiteral} * 1.18);
+        float effectiveCap = min(1.08, mix(masonryWallCap, ${floorCapLiteral}, assetUpFace) * mix(0.88, 1.14, clamp((v22BlockTone - 0.76) / 0.48, 0.0, 1.0)) + 0.12 * bevelWeight);
+        float assetLuma = dot(assetCol, vec3(0.299, 0.587, 0.114));
+        if (assetLuma > effectiveCap) {
+          assetCol *= effectiveCap / max(assetLuma, 0.001);
+        }
+        if (dot(assetCol, vec3(0.299, 0.587, 0.114)) > 1.08) {
+          assetCol *= 1.08 / max(dot(assetCol, vec3(0.299, 0.587, 0.114)), 0.001);
+        }
+        outgoingLight = assetCol;
+      }
+    `
+      : `
+      {
+        vec3 assetCol = max(outgoingLight, vec3(0.0));
+        // Lift minimum shadow/backside floor so dark asset surfaces never crush below ~0.16 tonemapped luma.
+        vec3 baseTint = max(diffuseColor.rgb, vec3(0.14, 0.16, 0.18));
+        vec3 shadowFloor = mix(vec3(0.0075, 0.0085, 0.0105), baseTint * 0.036, 0.45);
+        assetCol = max(assetCol, shadowFloor);
+        // Soft highlight shoulder + linear luma cap modulated gently by world-space stone wear
+        // so even brightly sunlit horizontal slabs keep organic ASCII texture with zero shudder.
+        assetCol = assetCol / (vec3(1.0) + assetCol * 0.55);
+        float assetUpFace = smoothstep(0.75, 0.92, normalize(vV22WorldNormal).y);
+        float capUpW = smoothstep(0.65, 0.90, normalize(vV22WorldNormal).y);
+        float capWeatherN = v22StoneWeather(vV22WorldPos.xz + vec2(vV22WorldPos.y * 0.22, -vV22WorldPos.y * 0.17) * (1.0 - capUpW));
+        float capWeatherMul = 1.0 + capWeatherN * 0.14 * mix(0.35, 1.0, capUpW);
+        float effectiveCap = min(1.05, mix(${capLiteral}, ${floorCapLiteral}, assetUpFace) * capWeatherMul);
+        float assetLuma = dot(assetCol, vec3(0.299, 0.587, 0.114));
+        if (assetLuma > effectiveCap) {
+          assetCol *= effectiveCap / max(assetLuma, 0.001);
+        }
+        outgoingLight = assetCol;
+      }
+    `;
+
+    if (shader.fragmentShader.includes('#include <opaque_fragment>')) {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <opaque_fragment>',
+        `${tonalSnippet}\n#include <opaque_fragment>`,
+      );
+    } else {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <dithering_fragment>',
+        `${tonalSnippet}\n#include <dithering_fragment>`,
+      );
+    }
+  };
+  mat.needsUpdate = true;
+}

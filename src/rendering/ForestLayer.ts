@@ -972,16 +972,21 @@ export class ForestLayer implements IRenderLayer {
         kind === 'oak' ? 1.32 : kind === 'willow' ? 1.18 : kind === 'birch' ? 0.66 : kind === 'cypress' ? 0.82 : 1.0;
       const treePhase = h1 * Math.PI * 2;
 
+      const isAncient = scale >= 1.55;
+      const ancientTrunkBoost = isAncient ? 1.18 : 1.0;
+      const ancientCoreWBoost = isAncient ? 1.24 : 1.0;
+      const ancientCoreHBoost = isAncient ? 1.08 : 1.0;
+
       // 1. Record transform for instanced World-ASCII trunk, dark base shadow skirt, and opaque inner core.
       spireTrees.push({
         x: p.worldX,
         y: baseY,
         z: -p.worldY,
-        sx: scale * trunkScaleXZ,
+        sx: scale * trunkScaleXZ * ancientTrunkBoost,
         sy: scale * heightMul,
-        sz: scale * trunkScaleXZ,
-        coreSx: scale * widthMul * (kind === 'oak' || kind === 'willow' ? 1.25 : 0.95),
-        coreSy: scale * heightMul * (kind === 'oak' || kind === 'willow' ? 0.72 : 1.0),
+        sz: scale * trunkScaleXZ * ancientTrunkBoost,
+        coreSx: scale * widthMul * (kind === 'oak' || kind === 'willow' ? 1.25 : 0.95) * ancientCoreWBoost,
+        coreSy: scale * heightMul * (kind === 'oak' || kind === 'willow' ? 0.72 : 1.0) * ancientCoreHBoost,
         rotY: treePhase,
         kind,
       });
@@ -989,7 +994,10 @@ export class ForestLayer implements IRenderLayer {
       this.colliders.push({
         x: p.worldX,
         y: p.worldY + 0.25 * scale,
-        radius: (kind === 'oak' ? 0.62 : kind === 'willow' ? 0.56 : kind === 'birch' ? 0.36 : 0.44) * scale,
+        radius:
+          (kind === 'oak' ? 0.62 : kind === 'willow' ? 0.56 : kind === 'birch' ? 0.36 : 0.44) *
+          scale *
+          (isAncient ? 1.12 : 1.0),
       });
 
       // 2. Species-distinct ASCII foliage canopy geometry (all batched into 1 instanced draw call).
@@ -1001,14 +1009,14 @@ export class ForestLayer implements IRenderLayer {
       const canopyStart =
         (kind === 'willow' ? 0.95 : kind === 'oak' ? 1.48 : kind === 'birch' ? 1.68 : 1.18) * scale * heightMul;
       const canopySpan = totalHeight - canopyStart;
-      const baseRadius = 1.08 * scale * widthMul;
+      const baseRadius = 1.08 * scale * widthMul * (isAncient ? 1.12 : 1.0);
 
       if (kind === 'oak' || kind === 'birch') {
         // Broadleaf Oak (wide spreading dome, cells 6-7) & Silver Birch (airy multi-tuft cloud, cells 10-11).
         const isBirch = kind === 'birch';
         const glyphA = isBirch ? 10 : 6;
         const glyphB = isBirch ? 11 : 7;
-        const tiers = isBirch ? 6 : 7;
+        const tiers = (isBirch ? 6 : 7) + (isAncient ? 2 : 0);
         for (let tier = 0; tier < tiers; tier++) {
           const t = tier / (tiers - 1);
           const ly = canopyStart + t * canopySpan;
@@ -1016,7 +1024,7 @@ export class ForestLayer implements IRenderLayer {
           const dome = Math.sin(Math.min(1, 0.22 + t * 0.78) * Math.PI);
           const tierRadius = Math.max(0.22 * scale, baseRadius * (0.42 + 0.76 * dome));
           const tierTwist = treePhase + tier * 1.18;
-          const ringCount = tier === tiers - 1 ? 4 : isBirch ? 5 : 6;
+          const ringCount = (tier === tiers - 1 ? 4 : isBirch ? 5 : 6) + (isAncient ? 2 : 0);
           const cardW = Math.max(0.86, tierRadius * (isBirch ? 1.05 : 1.16));
           const cardH = (isBirch ? 0.92 : 1.04) * scale * heightMul;
 
@@ -1122,7 +1130,7 @@ export class ForestLayer implements IRenderLayer {
       } else {
         // Conifer Pine & Tall Flame Cypress spires (cells 0-5).
         const isCypress = kind === 'cypress';
-        const tiers = isCypress ? 10 : 9;
+        const tiers = (isCypress ? 10 : 9) + (isAncient ? 3 : 0);
         for (let tier = 0; tier < tiers; tier++) {
           const t = tier / (tiers - 1); // 0 = lower boughs, 1 = spire apex
           const ly = canopyStart + t * canopySpan;
@@ -1161,7 +1169,7 @@ export class ForestLayer implements IRenderLayer {
             continue;
           }
 
-          const outerCount = isCypress ? 5 : tier < 4 ? 6 : 5;
+          const outerCount = (isCypress ? 5 : tier < 4 ? 6 : 5) + (isAncient ? 2 : 0);
           const outerCardW = Math.max(0.64, tierRadius * 1.18) * (0.94 + 0.12 * ((tier + tIdx) % 2));
           const outerCardH = (0.92 + (1.0 - t) * 0.26) * scale * heightMul;
           const glyphBase = isCypress ? (tier >= 4 ? 4 : 2) : tier >= 5 ? 4 : (tier + tIdx) % 4;
@@ -1365,11 +1373,12 @@ export function generateRiversideForest(terrain: TerrainGrid, seed = 42): TreePl
     }
 
     const elev = terrain.hasElevation ? terrain.getHeightAt(x, y) - 0.12 : 0;
+    const treeScale = rand() < 0.17 ? 1.65 + rand() * 0.45 : 1.05 + rand() * 0.45;
     placements.push({
       kind,
       worldX: x,
       worldY: y,
-      scale: 1.05 + rand() * 0.45,
+      scale: treeScale,
       elevation: elev,
     });
   }

@@ -77,8 +77,10 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
   uniform sampler2D uWaterBaseTex;
   uniform sampler2D uGrassTex;
   uniform sampler2D uCanopyTex;
+  uniform sampler2D uCanopyDepthTex;
   uniform sampler2D uAtmoTex;
   uniform sampler2D uWorldTex;
+  uniform sampler2D uWorldDepthTex;
   uniform sampler2D uWorldMaskTex;
   uniform sampler2D uCharTex;
   uniform sampler2D uCharMaskTex;
@@ -111,6 +113,7 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
   uniform float uShadowBlackCrush;
   uniform float uChiaroscuroContrast;
   uniform float uSpecularGlint;
+  uniform float uOuterEdgeDarkening;
   uniform float uBlackBloomStrength;
   uniform float uGlyphSmoothing;
   uniform float uFogOpacity;
@@ -200,6 +203,20 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
   vec2 snapPx(vec2 px) {
     vec2 clamped = floor(clamp(px, vec2(0.0), max(vec2(0.0), uResolution - vec2(1.0))));
     return (clamped + vec2(0.5)) / max(uResolution, vec2(1.0));
+  }
+
+  // Linear orthographic depth-discontinuity silhouette detector (4 cardinal 1-cell neighbors).
+  // Fires ONLY when a foreground object sits meaningfully closer than its neighbor behind it,
+  // carving a crisp 1-cell shadow seam between conjoined trees, pillars, arches & cliffs.
+  float evalDepthSeam(sampler2D depthTex, vec2 centerPx, vec2 stepPx, float threshold) {
+    float dc = texture2D(depthTex, snapPx(centerPx)).r;
+    if (dc >= 0.9995) return 0.0;
+    float dL = texture2D(depthTex, snapPx(centerPx + vec2(-stepPx.x, 0.0))).r;
+    float dR = texture2D(depthTex, snapPx(centerPx + vec2( stepPx.x, 0.0))).r;
+    float dD = texture2D(depthTex, snapPx(centerPx + vec2(0.0, -stepPx.y))).r;
+    float dU = texture2D(depthTex, snapPx(centerPx + vec2(0.0,  stepPx.y))).r;
+    float maxBackJump = max(max(dL - dc, dR - dc), max(dD - dc, dU - dc));
+    return smoothstep(threshold, threshold * 2.2, maxBackJump);
   }
 
   // Quantize each tier's cell size to exact integer pixels (>= 2px) so grid
@@ -831,6 +848,11 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
       }
 
       if (isSolidWorld) {
+        if (uOuterEdgeDarkening > 0.01) {
+          float wDepthSeam = evalDepthSeam(uWorldDepthTex, wBase, wCellSize, 0.018);
+          float wSeamMix = wDepthSeam * clamp(uOuterEdgeDarkening * 0.86, 0.0, 0.90);
+          worldAsciiOut = mix(worldAsciiOut, vec3(0.003, 0.005, 0.009), wSeamMix);
+        }
         comp = worldAsciiOut;
       } else {
         comp = mix(bg, worldAsciiOut, clamp(wAlpha * 1.45, 0.0, 0.55));
@@ -1057,6 +1079,11 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
           if (tInkL > 0.88) tInk *= 0.88 / max(tInkL, 0.0001);
 
           vec3 canopyCellCol = mix(canopyBacking, tInk, tGlyph);
+          if (uOuterEdgeDarkening > 0.01) {
+            float cDepthSeam = evalDepthSeam(uCanopyDepthTex, wBase, wCellSize, 0.016);
+            float cSeamMix = cDepthSeam * clamp(uOuterEdgeDarkening * 0.86, 0.0, 0.90);
+            canopyCellCol = mix(canopyCellCol, vec3(0.003, 0.006, 0.008), cSeamMix);
+          }
           canopyAlpha = smoothstep(0.07, 0.40, tCov);
           comp = mix(comp, canopyCellCol, canopyAlpha);
         }
@@ -1066,6 +1093,12 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
         vec3 canopyExp = canopySample.rgb * mix(1.0, expScale, 0.80);
         float cExpL = dot(canopyExp, LUMA);
         if (cExpL > 1.08) canopyExp *= 1.08 / max(cExpL, 0.0001);
+        if (canopyAlpha > 0.05 && uOuterEdgeDarkening > 0.01) {
+          vec2 canopyStep = max(vec2(2.0), wCellSize * 0.65);
+          float cDepthSeam = evalDepthSeam(uCanopyDepthTex, gl_FragCoord.xy, canopyStep, 0.016);
+          float cSeamMix = cDepthSeam * clamp(uOuterEdgeDarkening * 0.88, 0.0, 0.92);
+          canopyExp = mix(canopyExp, vec3(0.003, 0.007, 0.009), cSeamMix);
+        }
         comp = mix(comp, canopyExp, canopyAlpha);
       }
     }
@@ -1256,6 +1289,8 @@ export class AsciiPostProcess {
   private readonly charMaskRT: THREE.WebGLRenderTarget;
   private readonly grassRT: THREE.WebGLRenderTarget;
   private readonly canopyRT: THREE.WebGLRenderTarget;
+  private readonly worldDepthTex: THREE.DepthTexture;
+  private readonly canopyDepthTex: THREE.DepthTexture;
   private readonly atmoRT: THREE.WebGLRenderTarget;
   private readonly compositeRT: THREE.WebGLRenderTarget;
   private readonly blackBloomA: THREE.WebGLRenderTarget;
@@ -1349,14 +1384,21 @@ export class AsciiPostProcess {
       depthBuffer: false,
     };
 
+    this.worldDepthTex = new THREE.DepthTexture(1, 1, THREE.UnsignedIntType);
+    this.worldDepthTex.minFilter = THREE.NearestFilter;
+    this.worldDepthTex.magFilter = THREE.NearestFilter;
+    this.canopyDepthTex = new THREE.DepthTexture(1, 1, THREE.UnsignedIntType);
+    this.canopyDepthTex.minFilter = THREE.NearestFilter;
+    this.canopyDepthTex.magFilter = THREE.NearestFilter;
+
     this.groundRT = new THREE.WebGLRenderTarget(1, 1, linearDepth);
     this.waterBaseRT = new THREE.WebGLRenderTarget(1, 1, linearDepth);
-    this.worldRT = new THREE.WebGLRenderTarget(1, 1, linearDepth);
+    this.worldRT = new THREE.WebGLRenderTarget(1, 1, { ...linearDepth, depthTexture: this.worldDepthTex });
     this.worldMaskRT = new THREE.WebGLRenderTarget(1, 1, linearDepth);
     this.charRT = new THREE.WebGLRenderTarget(1, 1, linearDepth);
     this.charMaskRT = new THREE.WebGLRenderTarget(1, 1, linearDepth);
     this.grassRT = new THREE.WebGLRenderTarget(1, 1, linearDepth);
-    this.canopyRT = new THREE.WebGLRenderTarget(1, 1, linearDepth);
+    this.canopyRT = new THREE.WebGLRenderTarget(1, 1, { ...linearDepth, depthTexture: this.canopyDepthTex });
     this.atmoRT = new THREE.WebGLRenderTarget(1, 1, linearDepth);
     this.compositeRT = new THREE.WebGLRenderTarget(1, 1, linearDepth);
     this.blackBloomA = new THREE.WebGLRenderTarget(1, 1, flatLinear);
@@ -1408,9 +1450,11 @@ export class AsciiPostProcess {
         uWaterBaseTex: { value: this.waterBaseRT.texture },
         uGrassTex: { value: this.grassRT.texture },
         uCanopyTex: { value: this.canopyRT.texture },
+        uCanopyDepthTex: { value: this.canopyDepthTex },
         uHasCanopy: { value: 0.0 },
         uAtmoTex: { value: this.atmoRT.texture },
         uWorldTex: { value: this.worldRT.texture },
+        uWorldDepthTex: { value: this.worldDepthTex },
         uWorldMaskTex: { value: this.worldMaskRT.texture },
         uCharTex: { value: this.charRT.texture },
         uCharMaskTex: { value: this.charMaskRT.texture },
@@ -1440,6 +1484,7 @@ export class AsciiPostProcess {
         uShadowBlackCrush: { value: this.config.shadowBlackCrush },
         uChiaroscuroContrast: { value: this.config.chiaroscuroContrast },
         uSpecularGlint: { value: this.config.specularGlint },
+        uOuterEdgeDarkening: { value: this.config.outerEdgeDarkening },
         uBlackBloomStrength: { value: this.config.blackBloomStrength },
         uGlyphSmoothing: { value: this.config.glyphSmoothing },
         uFogOpacity: { value: this.config.fogOpacity },
@@ -1540,6 +1585,7 @@ export class AsciiPostProcess {
     u.uShadowBlackCrush.value = config.shadowBlackCrush;
     u.uChiaroscuroContrast.value = config.chiaroscuroContrast;
     u.uSpecularGlint.value = config.specularGlint;
+    u.uOuterEdgeDarkening.value = config.outerEdgeDarkening;
     u.uBlackBloomStrength.value = config.blackBloomStrength;
     u.uGlyphSmoothing.value = config.glyphSmoothing;
     u.uFogOpacity.value = config.fogOpacity;
@@ -2427,6 +2473,8 @@ export class AsciiPostProcess {
     this.charMaskRT.dispose();
     this.grassRT.dispose();
     this.canopyRT.dispose();
+    this.worldDepthTex.dispose();
+    this.canopyDepthTex.dispose();
     this.atmoRT.dispose();
     this.compositeRT.dispose();
     this.blackBloomA.dispose();

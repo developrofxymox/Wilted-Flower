@@ -142,23 +142,8 @@ const BIOME_LOOKDEV_POLISH: Readonly<Record<string, Partial<V2RenderConfig>>> = 
   },
   // Act I tuned preset lives directly in LevelDefinitions.ts `act1_hollow.renderOverrides` (never overwritten).
   act1_hollow: {},
-  act2_orchard: {
-    glyphSmoothing: 0.46,
-    asciiEdgeStrength: 0.56,
-    blackBloomStrength: 0.56,
-    blackBloomRadius: 1.38,
-    whiteBloomStrength: 0.86,
-    whiteBloomThreshold: 0.32,
-    silverTreeContour: 0.84,
-    normalBumpStrength: 1.24,
-    worldExposure: 1.35,
-    keyLightElevation: 38,
-    keyLightAzimuth: 176,
-    shadowBlackCrush: 0.025,
-    chiaroscuroContrast: 1.08,
-    specularGlint: 0.45,
-    proximityDecay: 0.06,
-  },
+  // Act II tuned preset lives directly in LevelDefinitions.ts `act2_orchard.renderOverrides` (never overwritten).
+  act2_orchard: {},
   act3_wheatfield: {
     glyphSmoothing: 0.46,
     asciiEdgeStrength: 0.56,

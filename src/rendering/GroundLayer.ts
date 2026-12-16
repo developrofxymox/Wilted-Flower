@@ -235,6 +235,17 @@ export class GroundLayer implements IRenderLayer {
           vec3 contourTint = mix(meadowFloor * 0.42, meadowFloor * 1.44 + uOverallLightColor * 0.012, steppedHill);
           meadowFloor = mix(meadowFloor, contourTint, contourMask * 0.62 * detailAmt);
 
+          // Exposed rocky hillside cliff-stone on steep rolling shoulders (slope > 0.34):
+          // pairs with GrassLayer's slope thinning so lit alphanumeric stone (Q 8 p d #) pokes naturally through meadows.
+          float gradSlope = length(wN.xz) / max(wN.y, 0.25);
+          float rockExpose = smoothstep(0.30, 0.58, gradSlope + (midMoss - 0.5) * 0.09);
+          if (rockExpose > 0.001) {
+            float strata = 0.78 + 0.40 * gNoise(vec2(gameplayPos.x * 0.95 + elev * 2.4, gameplayPos.y * 0.95 - elev * 1.6));
+            vec3 cliffStone = mix(uPathColor * 1.02, vec3(0.42, 0.48, 0.56), 0.32) * flagInfo.y * strata;
+            cliffStone *= lightBias * mix(0.32, 1.36, steppedHill);
+            meadowFloor = mix(meadowFloor, cliffStone, rockExpose * 0.92);
+          }
+
           // Frayed ancient stone-and-earth trail: recessed mortar + moon-sculpted slate flagstones.
           float shoulderMask = smoothstep(0.14, 0.58, pathVal);
           float coreMask = smoothstep(0.48, 0.90, pathVal);

@@ -10,7 +10,12 @@ import type {
 } from '../world/ProceduralWorldGen';
 import { setLightShrinePurified as applyShrinePurified } from './Progression';
 import { disposeModelTree, setCastShadow, setReceiveShadow } from './modelUtils';
-import { applyV2SurfacePatch, type ProceduralNormalKind } from './ProceduralNormals';
+import {
+  applyV2SurfacePatch,
+  applyWorldAssetTonalCompression,
+  type ProceduralNormalKind,
+} from './ProceduralNormals';
+export { applyWorldAssetTonalCompression } from './ProceduralNormals';
 import {
   buildLevel1ProceduralStructures,
   DUNGEON_CHAMBER,
@@ -1106,150 +1111,10 @@ function configureAntialiasedNormalMap(
   if (dirty) map.needsUpdate = true;
 }
 
-export function applyWorldAssetTonalCompression(
-  mat: THREE.MeshStandardMaterial | THREE.MeshPhongMaterial,
-  lumaCap = 0.72,
-): void {
-  if (mat.userData.v2TonalPatched) return;
-  mat.userData.v2TonalPatched = true;
-  const prevCompile = mat.onBeforeCompile;
-  const prevKey = mat.customProgramCacheKey;
-  const capLiteral = lumaCap.toFixed(2);
-  const floorCapLiteral = Math.min(lumaCap, 0.58).toFixed(2);
-  mat.customProgramCacheKey = () => `${prevKey.call(mat)}|v22-asset-tonal-lod-v3-${capLiteral}`;
-  mat.onBeforeCompile = (shader, renderer) => {
-    prevCompile.call(mat, shader, renderer);
-
-    // Ensure world-space position & normal varyings exist even if applyV2SurfacePatch was skipped.
-    if (!shader.vertexShader.includes('vV22WorldPos')) {
-      shader.vertexShader = shader.vertexShader.replace(
-        '#include <common>',
-        `#include <common>
-        varying vec3 vV22WorldPos;
-        varying vec3 vV22WorldNormal;`,
-      );
-      shader.vertexShader = shader.vertexShader.replace(
-        '#include <beginnormal_vertex>',
-        `#include <beginnormal_vertex>
-        vec3 v22TonalNormLocal = objectNormal;
-        #ifdef USE_INSTANCING
-          v22TonalNormLocal = mat3( instanceMatrix ) * v22TonalNormLocal;
-        #endif
-        vV22WorldNormal = normalize( mat3( modelMatrix ) * v22TonalNormLocal );`,
-      );
-      shader.vertexShader = shader.vertexShader.replace(
-        '#include <begin_vertex>',
-        `#include <begin_vertex>
-        vec4 v22TonalInstPos = vec4(transformed, 1.0);
-        #ifdef USE_INSTANCING
-          v22TonalInstPos = instanceMatrix * v22TonalInstPos;
-        #endif
-        vV22WorldPos = (modelMatrix * v22TonalInstPos).xyz;`,
-      );
-    }
-
-    if (!shader.fragmentShader.includes('vV22WorldPos')) {
-      shader.fragmentShader = shader.fragmentShader.replace(
-        '#include <common>',
-        `#include <common>
-        varying vec3 vV22WorldPos;
-        varying vec3 vV22WorldNormal;`,
-      );
-    }
-
-    // Two-octave world-space stone weathering (pure cheap trig/hash value noise, zero texture lookups).
-    if (!shader.fragmentShader.includes('v22StoneWeather')) {
-      shader.fragmentShader = shader.fragmentShader.replace(
-        '#include <common>',
-        `#include <common>
-        float v22StoneHash(vec2 p) {
-          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
-        }
-        float v22StoneNoise(vec2 p) {
-          vec2 i = floor(p);
-          vec2 f = fract(p);
-          f = f * f * (3.0 - 2.0 * f);
-          return mix(
-            mix(v22StoneHash(i), v22StoneHash(i + vec2(1.0, 0.0)), f.x),
-            mix(v22StoneHash(i + vec2(0.0, 1.0)), v22StoneHash(i + vec2(1.0, 1.0)), f.x),
-            f.y
-          );
-        }
-        float v22StoneWeather(vec2 xz) {
-          float o1 = v22StoneNoise(xz * 0.44 + vec2(3.7, -2.1));
-          float o2 = v22StoneNoise(xz * 1.18 + vec2(-5.3, 8.9));
-          return (o1 * 0.62 + o2 * 0.38) * 2.0 - 1.0;
-        }`,
-      );
-    }
-
-    // Modulate base albedo luminance by +/-16% (1.0x on upward-facing tops, 0.35x on vertical walls,
-    // clamped safely <= 1.05 luma) so flat flagstones & pillar caps never look sterile or shudder.
-    const weatherAlbedoSnippet = `
-      {
-        float v22WeatherUp = smoothstep(0.65, 0.90, normalize(vV22WorldNormal).y);
-        float v22WeatherWeight = mix(0.35, 1.0, v22WeatherUp);
-        vec2 v22WeatherCoord = vV22WorldPos.xz + vec2(vV22WorldPos.y * 0.22, -vV22WorldPos.y * 0.17) * (1.0 - v22WeatherUp);
-        float v22WeatherN = v22StoneWeather(v22WeatherCoord);
-        diffuseColor.rgb *= (1.0 + v22WeatherN * 0.16 * v22WeatherWeight);
-        float v22AlbedoLuma = dot(diffuseColor.rgb, vec3(0.299, 0.587, 0.114));
-        if (v22AlbedoLuma > 1.05) {
-          diffuseColor.rgb *= 1.05 / max(v22AlbedoLuma, 0.0001);
-        }
-      }
-    `;
-    if (shader.fragmentShader.includes('#include <alphamap_fragment>')) {
-      shader.fragmentShader = shader.fragmentShader.replace(
-        '#include <alphamap_fragment>',
-        `${weatherAlbedoSnippet}\n#include <alphamap_fragment>`,
-      );
-    } else if (shader.fragmentShader.includes('#include <color_fragment>')) {
-      shader.fragmentShader = shader.fragmentShader.replace(
-        '#include <color_fragment>',
-        `#include <color_fragment>\n${weatherAlbedoSnippet}`,
-      );
-    }
-
-    const tonalSnippet = `
-      {
-        vec3 assetCol = max(outgoingLight, vec3(0.0));
-        // Lift minimum shadow/backside floor so dark asset surfaces never crush below ~0.16 tonemapped luma.
-        vec3 baseTint = max(diffuseColor.rgb, vec3(0.14, 0.16, 0.18));
-        vec3 shadowFloor = mix(vec3(0.0075, 0.0085, 0.0105), baseTint * 0.036, 0.45);
-        assetCol = max(assetCol, shadowFloor);
-        // Soft highlight shoulder + linear luma cap modulated gently by world-space stone wear
-        // so even brightly sunlit horizontal slabs keep organic ASCII texture with zero shudder.
-        assetCol = assetCol / (vec3(1.0) + assetCol * 0.55);
-        float assetUpFace = smoothstep(0.75, 0.92, normalize(vV22WorldNormal).y);
-        float capUpW = smoothstep(0.65, 0.90, normalize(vV22WorldNormal).y);
-        float capWeatherN = v22StoneWeather(vV22WorldPos.xz + vec2(vV22WorldPos.y * 0.22, -vV22WorldPos.y * 0.17) * (1.0 - capUpW));
-        float capWeatherMul = 1.0 + capWeatherN * 0.14 * mix(0.35, 1.0, capUpW);
-        float effectiveCap = min(1.05, mix(${capLiteral}, ${floorCapLiteral}, assetUpFace) * capWeatherMul);
-        float assetLuma = dot(assetCol, vec3(0.299, 0.587, 0.114));
-        if (assetLuma > effectiveCap) {
-          assetCol *= effectiveCap / max(assetLuma, 0.001);
-        }
-        outgoingLight = assetCol;
-      }
-    `;
-    if (shader.fragmentShader.includes('#include <opaque_fragment>')) {
-      shader.fragmentShader = shader.fragmentShader.replace(
-        '#include <opaque_fragment>',
-        `${tonalSnippet}\n#include <opaque_fragment>`,
-      );
-    } else {
-      shader.fragmentShader = shader.fragmentShader.replace(
-        '#include <dithering_fragment>',
-        `${tonalSnippet}\n#include <dithering_fragment>`,
-      );
-    }
-  };
-  mat.needsUpdate = true;
-}
-
 function liftWorldModelMaterials(model: THREE.Group, kind: EntityKind, assetId: string): void {
   const { normalKind, normalScale } = chooseWorldNormalKind(kind, assetId);
   const isNpc = kind === 'npc';
+  const enableMasonry = normalKind === 'stone';
 
   model.traverse((node) => {
     if (!(node instanceof THREE.Mesh)) return;
@@ -1301,7 +1166,11 @@ function liftWorldModelMaterials(model: THREE.Group, kind: EntityKind, assetId: 
         });
         configureAntialiasedNormalMap(mat);
         if (!isNpc) {
-          applyWorldAssetTonalCompression(mat, assetId === 'tree_wilted' ? 0.65 : 0.72);
+          applyWorldAssetTonalCompression(
+            mat,
+            assetId === 'tree_wilted' ? 0.65 : 0.72,
+            enableMasonry && !canopy && !pitchedRoof,
+          );
         }
       }
     } else if (mat instanceof THREE.MeshPhongMaterial && !node.userData.isEmissive && !isTranslucentCanopy) {
@@ -1313,7 +1182,7 @@ function liftWorldModelMaterials(model: THREE.Group, kind: EntityKind, assetId: 
       });
       configureAntialiasedNormalMap(mat);
       if (!isNpc) {
-        applyWorldAssetTonalCompression(mat);
+        applyWorldAssetTonalCompression(mat, 0.72, enableMasonry && !pitchedRoof);
       }
     }
   });

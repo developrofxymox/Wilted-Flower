@@ -14,6 +14,7 @@ import {
 } from '../world/ProceduralWorldGen';
 import {
   applyV2SurfacePatch,
+  applyWorldAssetTonalCompression,
   untrackV2Material,
   untrackV2Materials,
   type ProceduralNormalKind,
@@ -117,136 +118,6 @@ function configureAntialiasedNormalMap(mat: THREE.MeshStandardMaterial): void {
   if (dirty) map.needsUpdate = true;
 }
 
-/**
- * Apply the locked V2.2 tonal compression (~0.16 readable dark floor, ~0.72 highlight shoulder,
- * damped further on bright upward-facing arena floor/dais surfaces to prevent ASCII cell shudder)
- * plus two-octave world-space stone-weathering variation on flat stone tops, flagstones,
- * pillar caps, and wall parapets (matching WorldModelsLayer's shared program cache key).
- */
-function applyV2TonalCompression(mat: THREE.MeshStandardMaterial): void {
-  if (mat.userData.v2TonalPatched) return;
-  mat.userData.v2TonalPatched = true;
-  const prevCompile = mat.onBeforeCompile;
-  const prevKey = mat.customProgramCacheKey;
-  mat.customProgramCacheKey = () => `${prevKey.call(mat)}|v22-asset-tonal-lod-v3-0.72`;
-  mat.onBeforeCompile = (shader, renderer) => {
-    prevCompile.call(mat, shader, renderer);
-
-    if (!shader.vertexShader.includes('vV22WorldPos')) {
-      shader.vertexShader = shader.vertexShader.replace(
-        '#include <common>',
-        `#include <common>
-        varying vec3 vV22WorldPos;
-        varying vec3 vV22WorldNormal;`,
-      );
-      shader.vertexShader = shader.vertexShader.replace(
-        '#include <beginnormal_vertex>',
-        `#include <beginnormal_vertex>
-        vec3 v22TonalNormLocal = objectNormal;
-        #ifdef USE_INSTANCING
-          v22TonalNormLocal = mat3( instanceMatrix ) * v22TonalNormLocal;
-        #endif
-        vV22WorldNormal = normalize( mat3( modelMatrix ) * v22TonalNormLocal );`,
-      );
-      shader.vertexShader = shader.vertexShader.replace(
-        '#include <begin_vertex>',
-        `#include <begin_vertex>
-        vec4 v22TonalInstPos = vec4(transformed, 1.0);
-        #ifdef USE_INSTANCING
-          v22TonalInstPos = instanceMatrix * v22TonalInstPos;
-        #endif
-        vV22WorldPos = (modelMatrix * v22TonalInstPos).xyz;`,
-      );
-    }
-
-    if (!shader.fragmentShader.includes('vV22WorldPos')) {
-      shader.fragmentShader = shader.fragmentShader.replace(
-        '#include <common>',
-        `#include <common>
-        varying vec3 vV22WorldPos;
-        varying vec3 vV22WorldNormal;`,
-      );
-    }
-
-    if (!shader.fragmentShader.includes('v22StoneWeather')) {
-      shader.fragmentShader = shader.fragmentShader.replace(
-        '#include <common>',
-        `#include <common>
-        float v22StoneHash(vec2 p) {
-          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
-        }
-        float v22StoneNoise(vec2 p) {
-          vec2 i = floor(p);
-          vec2 f = fract(p);
-          f = f * f * (3.0 - 2.0 * f);
-          return mix(
-            mix(v22StoneHash(i), v22StoneHash(i + vec2(1.0, 0.0)), f.x),
-            mix(v22StoneHash(i + vec2(0.0, 1.0)), v22StoneHash(i + vec2(1.0, 1.0)), f.x),
-            f.y
-          );
-        }
-        float v22StoneWeather(vec2 xz) {
-          float o1 = v22StoneNoise(xz * 0.44 + vec2(3.7, -2.1));
-          float o2 = v22StoneNoise(xz * 1.18 + vec2(-5.3, 8.9));
-          return (o1 * 0.62 + o2 * 0.38) * 2.0 - 1.0;
-        }`,
-      );
-    }
-
-    const weatherAlbedoSnippet = `
-      {
-        float v22WeatherUp = smoothstep(0.65, 0.90, normalize(vV22WorldNormal).y);
-        float v22WeatherWeight = mix(0.35, 1.0, v22WeatherUp);
-        vec2 v22WeatherCoord = vV22WorldPos.xz + vec2(vV22WorldPos.y * 0.22, -vV22WorldPos.y * 0.17) * (1.0 - v22WeatherUp);
-        float v22WeatherN = v22StoneWeather(v22WeatherCoord);
-        diffuseColor.rgb *= (1.0 + v22WeatherN * 0.16 * v22WeatherWeight);
-        float v22AlbedoLuma = dot(diffuseColor.rgb, vec3(0.299, 0.587, 0.114));
-        if (v22AlbedoLuma > 1.05) {
-          diffuseColor.rgb *= 1.05 / max(v22AlbedoLuma, 0.0001);
-        }
-      }
-    `;
-    if (shader.fragmentShader.includes('#include <alphamap_fragment>')) {
-      shader.fragmentShader = shader.fragmentShader.replace(
-        '#include <alphamap_fragment>',
-        `${weatherAlbedoSnippet}\n#include <alphamap_fragment>`,
-      );
-    } else if (shader.fragmentShader.includes('#include <color_fragment>')) {
-      shader.fragmentShader = shader.fragmentShader.replace(
-        '#include <color_fragment>',
-        `#include <color_fragment>\n${weatherAlbedoSnippet}`,
-      );
-    }
-
-    const snippet = `
-      {
-        vec3 assetCol = max(outgoingLight, vec3(0.0));
-        vec3 baseTint = max(diffuseColor.rgb, vec3(0.14, 0.16, 0.18));
-        vec3 shadowFloor = mix(vec3(0.0075, 0.0085, 0.0105), baseTint * 0.036, 0.45);
-        assetCol = max(assetCol, shadowFloor);
-        assetCol = assetCol / (vec3(1.0) + assetCol * 0.55);
-        float assetUpFace = smoothstep(0.75, 0.92, normalize(vV22WorldNormal).y);
-        float capUpW = smoothstep(0.65, 0.90, normalize(vV22WorldNormal).y);
-        float capWeatherN = v22StoneWeather(vV22WorldPos.xz + vec2(vV22WorldPos.y * 0.22, -vV22WorldPos.y * 0.17) * (1.0 - capUpW));
-        float capWeatherMul = 1.0 + capWeatherN * 0.14 * mix(0.35, 1.0, capUpW);
-        float lumaCap = min(1.05, mix(0.72, 0.58, assetUpFace) * capWeatherMul);
-        float assetLuma = dot(assetCol, vec3(0.299, 0.587, 0.114));
-        if (assetLuma > lumaCap) {
-          assetCol *= lumaCap / max(assetLuma, 0.001);
-        }
-        outgoingLight = assetCol;
-      }
-    `;
-    if (shader.fragmentShader.includes('#include <opaque_fragment>')) {
-      shader.fragmentShader = shader.fragmentShader.replace(
-        '#include <opaque_fragment>',
-        `${snippet}\n#include <opaque_fragment>`,
-      );
-    }
-  };
-  mat.needsUpdate = true;
-}
-
 function createPatchedMaterial(
   colorHex: number,
   normalKind: ProceduralNormalKind,
@@ -274,7 +145,9 @@ function createPatchedMaterial(
     isTreeCanopy: false,
   });
   configureAntialiasedNormalMap(mat);
-  applyV2TonalCompression(mat);
+  // Enable procedural triplanar running-bond brick masonry strictly on cut stone ('stone');
+  // keep natural boulders/rubble ('rock') and timber ('bark') organic with zero brick seams.
+  applyWorldAssetTonalCompression(mat, 0.72, normalKind === 'stone');
   return mat;
 }
 
@@ -3711,9 +3584,397 @@ function buildBossRunUpAndArena(
 }
 
 /**
- * Construct all Level 1 modular ruins (`keep`, `wreck`, `pillars`) and natural sculpted
- * stones (`riverBoulders`, `bankStones`, `hillOutcrops`, `roadPillars`) with V2.2
- * normal-mapped stone/rock relief, baked crevice vertex-color AO, exact 2D colliders,
+ * Monumental Archetype 1 — `kind: 'monument_viaduct'` (Colossal Broken Viaduct / Aqueduct Span):
+ * Towering 14–18 unit stone piers with deep buttresses, string-course moldings, one intact
+ * soaring semicircular arch with spandrel masonry, and one dramatically collapsed half-arch
+ * with fallen rubble blocks below — all merged into the same <= 5 static batched draw calls.
+ */
+function buildMonumentViaduct(ctx: RuinBuildCtx, pad: RuinPad, rand: () => number): void {
+  const cx = pad.x;
+  const cy = pad.z;
+  const rotY = pad.rotY ?? 0;
+  const dirX = Math.cos(rotY);
+  const dirY = Math.sin(rotY);
+
+  const span = 8.4;
+  const pierHeight = 14.5 + rand() * 3.0; // 14.5..17.5 units tall
+  const pierW = 2.55;
+  const pierD = 2.45;
+  const pierOffsets = [-span, 0, span];
+  const pierHeights = [pierHeight, pierHeight * (0.96 + rand() * 0.06), pierHeight * (0.68 + rand() * 0.08)];
+
+  // 1. Three colossal stepped stone piers with dual buttresses & horizontal string-course bands.
+  for (let p = 0; p < 3; p++) {
+    const px = cx + dirX * pierOffsets[p];
+    const py = cy + dirY * pierOffsets[p];
+    const h = pierHeights[p];
+
+    // Two-tier weathered stone plinth footing.
+    const plinth1 = createTaperedBoxGeometry(pierW + 1.1, pierD + 1.0, pierW + 0.72, pierD + 0.66, 0.95, 0, 0.06);
+    addSeatedMesh(ctx, plinth1, ctx.stoneDarkMat, px, py, 0.48, rotY, 0, 0, 1, 1, 1, { baseDarkness: 0.52 });
+    const plinth2 = createTaperedBoxGeometry(pierW + 0.58, pierD + 0.52, pierW + 0.24, pierD + 0.20, 0.85, 0, 0.05);
+    addSeatedMesh(ctx, plinth2, ctx.stoneWallMat, px, py, 1.32, rotY, 0, 0, 1, 1, 1, { baseDarkness: 0.44 });
+
+    // Towering main pier shaft.
+    const shaftH = h - 1.5;
+    const shaftGeo = createTaperedBoxGeometry(pierW, pierD, pierW * 0.84, pierD * 0.84, shaftH, 0, 0.08);
+    addSeatedMesh(ctx, shaftGeo, ctx.stoneWallMat, px, py, 1.5 + shaftH * 0.5, rotY, 0, 0, 1, 1, 1, {
+      baseDarkness: 0.42,
+    });
+
+    // Two horizontal molded string-course bands breaking up the tall vertical masonry face.
+    for (let band = 0; band < 2; band++) {
+      const bandY = h * (band === 0 ? 0.40 : 0.74);
+      const bandScale = band === 0 ? 1.06 : 0.98;
+      const bandGeo = createTaperedBoxGeometry(
+        pierW * bandScale + 0.22,
+        pierD * bandScale + 0.22,
+        pierW * bandScale + 0.30,
+        pierD * bandScale + 0.30,
+        0.48,
+        0,
+        0.04,
+      );
+      addSeatedMesh(ctx, bandGeo, ctx.stoneTrimMat, px, py, bandY, rotY, 0, 0, 1, 1, 1, { baseDarkness: 0.24 });
+    }
+
+    // Twin deep projecting buttresses on front and back pier faces.
+    addWallButtress(ctx, px, py, rotY, 1, pierD, h * 0.72);
+    addWallButtress(ctx, px, py, rotY, -1, pierD, h * 0.72);
+
+    // Jagged weathered ashlar crown on the sheared outer piers.
+    if (p === 2) {
+      addOffsetAshlarTop(ctx, px, py, dirX, dirY, rotY, pierW * 0.95, pierD * 0.92, h, 4, rand);
+    }
+
+    // Exact grounded pier collider (leaves open walkable passages beneath arches!).
+    ctx.colliders.push({ x: px, y: py, radius: 1.65 });
+    ctx.grassExclusions.push({ x: px, y: py, radius: 2.35 });
+    ctx.grassDarkSpots.push({ x: px, y: py, radius: 5.4, strength: 0.46 });
+  }
+
+  // 2. Massive semicircular arches: Span 0 (intact soaring span) + Span 1 (dramatically collapsed half-arch).
+  const springY = pierHeight * 0.54;
+  const archR = span * 0.5 - pierW * 0.42;
+  const archSteps = 9;
+  const vArcLen = (Math.PI * archR) / archSteps;
+
+  for (let sIdx = 0; sIdx < 2; sIdx++) {
+    const midX = cx + dirX * (sIdx === 0 ? -span * 0.5 : span * 0.5);
+    const midY = cy + dirY * (sIdx === 0 ? -span * 0.5 : span * 0.5);
+    const intact = sIdx === 0;
+
+    for (let k = 0; k < archSteps; k++) {
+      // On the collapsed span, keep first 3 voussoirs cantilevering from center pier + 1 stub on far pier.
+      if (!intact && k >= 3 && k < archSteps - 1) continue;
+      const theta = Math.PI - ((k + 0.5) / archSteps) * Math.PI; // PI -> 0
+      const lx = Math.cos(theta) * archR;
+      const ly = springY + Math.sin(theta) * archR;
+      const tiltZ = theta - Math.PI * 0.5;
+      const vx = midX + dirX * lx;
+      const vy = midY + dirY * lx;
+
+      // Molded arch ring voussoir.
+      const vGeo = createTaperedBoxGeometry(
+        vArcLen * 1.18,
+        pierD * 0.92,
+        vArcLen * 1.08,
+        pierD * 0.88,
+        0.78,
+        0,
+        0.05,
+      );
+      addSeatedMesh(
+        ctx,
+        vGeo,
+        k % 2 === 0 ? ctx.stoneTrimMat : ctx.stoneWallMat,
+        vx,
+        vy,
+        ly,
+        rotY,
+        0,
+        tiltZ,
+        1,
+        1,
+        1,
+        { baseDarkness: 0.22 },
+      );
+
+      // Recessed dark underside soffit stone for deep arch contrast.
+      const sofGeo = createTaperedBoxGeometry(
+        vArcLen * 1.12,
+        pierD * 0.66,
+        vArcLen * 1.04,
+        pierD * 0.62,
+        0.52,
+        0,
+        0.04,
+      );
+      addSeatedMesh(ctx, sofGeo, ctx.stoneDarkMat, vx, vy, ly - 0.28, rotY, 0, tiltZ, 1, 1, 1, {
+        baseDarkness: 0.16,
+        uniformShade: 0.46,
+      });
+    }
+
+    if (intact) {
+      // Massive spandrel masonry wall + crumbling aqueduct channel deck crowning the intact arch.
+      const deckY = springY + archR + 0.85;
+      const deckH = Math.max(1.6, pierHeight - deckY);
+      const deckGeo = createTaperedBoxGeometry(
+        span + pierW * 0.72,
+        pierD * 0.82,
+        span + pierW * 0.64,
+        pierD * 0.78,
+        deckH,
+        0,
+        0.06,
+      );
+      addSeatedMesh(ctx, deckGeo, ctx.stoneWallMat, midX, midY, deckY + deckH * 0.5, rotY, 0, 0, 1, 1, 1, {
+        baseDarkness: 0.28,
+      });
+      // Projecting aqueduct cornice ledge + jagged broken parapet blocks along the crest.
+      const ledgeGeo = createTaperedBoxGeometry(
+        span + pierW * 0.95,
+        pierD * 1.04,
+        span + pierW * 0.98,
+        pierD * 1.08,
+        0.42,
+        0,
+        0.04,
+      );
+      addSeatedMesh(ctx, ledgeGeo, ctx.stoneTrimMat, midX, midY, deckY + deckH + 0.18, rotY, 0, 0, 1, 1, 1, {
+        baseDarkness: 0.18,
+      });
+      addOffsetAshlarTop(ctx, midX, midY, dirX, dirY, rotY, span * 0.92, pierD * 0.78, deckY + deckH + 0.42, 6, rand);
+    } else {
+      // Spilled fallen arch blocks & rubble beneath the collapsed span.
+      addRubblePile(ctx, midX + dirX * 0.8, midY + dirY * 0.8, 12, 2.8, rand, true);
+    }
+  }
+}
+
+/**
+ * Monumental Archetype 2 — `kind: 'monument_bastion'` (Sunken Keep Bastion / Monolith Wall):
+ * Broad, stepped 10–16 unit fortified stone wall with projecting buttresses, recessed shadowed
+ * alcoves, string-course moldings, and broken crenellations — huge vertical masonry planes for
+ * raking moonlight and sweeping chiaroscuro shadows (merged into <= 5 static batched draw calls).
+ */
+function buildMonumentBastion(ctx: RuinBuildCtx, pad: RuinPad, rand: () => number): void {
+  const cx = pad.x;
+  const cy = pad.z;
+  const rotY = pad.rotY ?? 0;
+  const dirX = Math.cos(rotY);
+  const dirY = Math.sin(rotY);
+  const perpX = Math.sin(rotY);
+  const perpY = -Math.cos(rotY);
+
+  const wallLen = 12.6 + rand() * 1.8;
+  const wallThick = 2.3;
+  const centerH = 12.2 + rand() * 3.6; // 12.2..15.8 units tall
+
+  // 1. Broad battered foundation plinth.
+  const plinthGeo = createTaperedBoxGeometry(
+    wallLen + 1.2,
+    wallThick + 0.95,
+    wallLen + 0.65,
+    wallThick + 0.48,
+    1.65,
+    0,
+    0.07,
+  );
+  addSeatedMesh(ctx, plinthGeo, ctx.stoneDarkMat, cx, cy, 0.82, rotY, 0, 0, 1, 1, 1, { baseDarkness: 0.50 });
+
+  // 2. Three stepped fortified masonry bays (central towering bastion + flanking stepped walls).
+  const baySpecs: ReadonlyArray<{ offset: number; len: number; height: number; crenellated: boolean }> = [
+    { offset: -wallLen * 0.34, len: wallLen * 0.34, height: centerH * (0.76 + rand() * 0.08), crenellated: true },
+    { offset: 0, len: wallLen * 0.38, height: centerH, crenellated: true },
+    { offset: wallLen * 0.35, len: wallLen * 0.32, height: centerH * (0.58 + rand() * 0.12), crenellated: false },
+  ];
+
+  for (let i = 0; i < baySpecs.length; i++) {
+    const bay = baySpecs[i];
+    const bx = cx + dirX * bay.offset;
+    const by = cy + dirY * bay.offset;
+    const bodyH = bay.height - 1.5;
+
+    const wallGeo = createTaperedBoxGeometry(
+      bay.len + 0.25,
+      wallThick,
+      bay.len + 0.12,
+      wallThick * 0.86,
+      bodyH,
+      0,
+      0.08,
+    );
+    addSeatedMesh(ctx, wallGeo, ctx.stoneWallMat, bx, by, 1.5 + bodyH * 0.5, rotY, 0, 0, 1, 1, 1, {
+      baseDarkness: 0.40,
+    });
+
+    // Recessed dark shadowed gothic blind-alcove panel carved onto the front masonry face.
+    const alcX = bx + perpX * (wallThick * 0.44);
+    const alcY = by + perpY * (wallThick * 0.44);
+    const alcH = Math.min(bodyH * 0.56, 5.2);
+    const alcGeo = createTaperedBoxGeometry(bay.len * 0.48, 0.34, bay.len * 0.42, 0.28, alcH, 0, 0.03);
+    addSeatedMesh(ctx, alcGeo, ctx.stoneDarkMat, alcX, alcY, 2.2 + alcH * 0.5, rotY, 0, 0, 1, 1, 1, {
+      baseDarkness: 0.20,
+      uniformShade: 0.44,
+    });
+
+    // Horizontal stone string-course band across upper face.
+    const courseY = 1.5 + bodyH * 0.72;
+    const courseGeo = createTaperedBoxGeometry(
+      bay.len + 0.35,
+      wallThick + 0.26,
+      bay.len + 0.38,
+      wallThick + 0.32,
+      0.42,
+      0,
+      0.04,
+    );
+    addSeatedMesh(ctx, courseGeo, ctx.stoneTrimMat, bx, by, courseY, rotY, 0, 0, 1, 1, 1, {
+      baseDarkness: 0.22,
+    });
+
+    if (bay.crenellated) {
+      // Fortified stepped crenellation merlons with occasional broken tooth gaps.
+      const merlonCount = i === 1 ? 4 : 3;
+      const mStep = bay.len / merlonCount;
+      for (let m = 0; m < merlonCount; m++) {
+        if (i === 0 && m === 0 && rand() < 0.65) continue; // broken corner gap
+        const mOff = (m - (merlonCount - 1) * 0.5) * mStep;
+        const mx = bx + dirX * mOff;
+        const my = by + dirY * mOff;
+        const mh = 1.15 + rand() * 0.35;
+        const mGeo = createTaperedBoxGeometry(mStep * 0.58, wallThick * 0.72, mStep * 0.52, wallThick * 0.64, mh, 0, 0.04);
+        addSeatedMesh(ctx, mGeo, ctx.stoneTrimMat, mx, my, bay.height + mh * 0.48, rotY, 0, 0, 1, 1, 1, {
+          baseDarkness: 0.22,
+        });
+      }
+    } else {
+      addOffsetAshlarTop(ctx, bx, by, dirX, dirY, rotY, bay.len * 0.92, wallThick * 0.85, bay.height, 4, rand);
+    }
+  }
+
+  // 3. Four heavy projecting tapered buttresses + spilled rubble along the collapsed flank.
+  const buttressFracs = [-0.46, -0.17, 0.17, 0.46];
+  for (let b = 0; b < buttressFracs.length; b++) {
+    const bx = cx + dirX * (buttressFracs[b] * wallLen);
+    const by = cy + dirY * (buttressFracs[b] * wallLen);
+    const bH = b === 1 || b === 2 ? centerH * 0.84 : centerH * 0.62;
+    addWallButtress(ctx, bx, by, rotY, 1, wallThick, bH);
+    if (b === 1 || b === 2) {
+      addWallButtress(ctx, bx, by, rotY, -1, wallThick, bH * 0.88);
+    }
+  }
+  addRubblePile(ctx, cx + dirX * (wallLen * 0.45), cy + dirY * (wallLen * 0.45), 10, 2.4, rand, true);
+
+  // 4. Exact ground-footprint colliders along the bastion wall base.
+  const colSteps = 5;
+  for (let c = 0; c < colSteps; c++) {
+    const frac = (c / (colSteps - 1) - 0.5) * (wallLen - 1.6);
+    const lx = cx + dirX * frac;
+    const ly = cy + dirY * frac;
+    ctx.colliders.push({ x: lx, y: ly, radius: 1.45 });
+    ctx.grassExclusions.push({ x: lx, y: ly, radius: 2.0 });
+  }
+  ctx.grassDarkSpots.push({ x: cx, y: cy, radius: wallLen * 0.62, strength: 0.52 });
+}
+
+/**
+ * Monumental Archetype 3 — `kind: 'monument_obelisk'` (Ancient Weathered Obelisk / Ruined Bell-Spire):
+ * Tall tapered 14–20 unit stone monolith rising from a two-tier dais with recessed belfry lancet
+ * slits, stone collar rings, and either a weathered pyramidion apex or sheared jagged spire break.
+ */
+function buildMonumentObelisk(ctx: RuinBuildCtx, pad: RuinPad, rand: () => number): void {
+  const cx = pad.x;
+  const cy = pad.z;
+  const rotY = pad.rotY ?? 0;
+  const totalH = 14.8 + rand() * 4.6; // 14.8..19.4 units tall
+  const intactApex = rand() < 0.58;
+
+  // 1. Two-tier stepped stone dais.
+  const d1 = createTaperedBoxGeometry(4.4, 4.4, 4.0, 4.0, 0.58, 0, 0.05);
+  addSeatedMesh(ctx, d1, ctx.stoneDarkMat, cx, cy, 0.29, rotY, 0, 0, 1, 1, 1, { baseDarkness: 0.52 });
+  const d2 = createTaperedBoxGeometry(3.4, 3.4, 3.0, 3.0, 0.56, 0, 0.05);
+  addSeatedMesh(ctx, d2, ctx.stoneWallMat, cx, cy, 0.84, rotY, 0, 0, 1, 1, 1, { baseDarkness: 0.42 });
+
+  // 2. Three stacked tapered monolith courses separated by projecting chamfered collar rings.
+  const baseY = 1.1;
+  const shaftH = totalH - (intactApex ? 3.2 : 1.8);
+  const segCount = 3;
+  const segH = shaftH / segCount;
+  for (let s = 0; s < segCount; s++) {
+    const t0 = s / segCount;
+    const t1 = (s + 1) / segCount;
+    const w0 = 2.45 * (1.0 - t0 * 0.44);
+    const w1 = 2.45 * (1.0 - t1 * 0.44);
+    const y0 = baseY + s * segH;
+
+    const segGeo = createTaperedBoxGeometry(w0, w0, w1, w1, segH + 0.06, 0, 0.07);
+    addSeatedMesh(
+      ctx,
+      segGeo,
+      s === 1 ? ctx.stoneTrimMat : ctx.stoneWallMat,
+      cx,
+      cy,
+      y0 + segH * 0.5,
+      rotY,
+      0,
+      0,
+      1,
+      1,
+      1,
+      { baseDarkness: s === 0 ? 0.44 : 0.28 },
+    );
+
+    // Projecting stone collar ring molding between courses.
+    const collarGeo = createTaperedBoxGeometry(w1 + 0.28, w1 + 0.28, w1 + 0.34, w1 + 0.34, 0.36, 0, 0.04);
+    addSeatedMesh(ctx, collarGeo, ctx.stoneTrimMat, cx, cy, y0 + segH, rotY, 0, 0, 1, 1, 1, {
+      baseDarkness: 0.22,
+    });
+  }
+
+  // 3. Recessed dark vertical belfry lancet slits on all 4 upper spire faces for crisp architectural relief.
+  const belfryY = baseY + shaftH * 0.72;
+  const belfryW = 2.45 * (1.0 - 0.72 * 0.44);
+  const slitH = segH * 0.68;
+  for (let f = 0; f < 4; f++) {
+    const ang = rotY + (f * Math.PI) / 2;
+    const fx = cx + Math.cos(ang) * (belfryW * 0.46);
+    const fy = cy + Math.sin(ang) * (belfryW * 0.46);
+    const slitGeo = createTaperedBoxGeometry(0.26, 0.46, 0.22, 0.38, slitH, 0, 0.02);
+    addSeatedMesh(ctx, slitGeo, ctx.stoneDarkMat, fx, fy, belfryY, ang, 0, 0, 1, 1, 1, {
+      baseDarkness: 0.14,
+      uniformShade: 0.38,
+    });
+  }
+
+  // 4. Crown: weathered tapered pyramidion cap OR sheared jagged oblique break + fallen fragments.
+  const topY = baseY + shaftH;
+  const topW = 2.45 * 0.56;
+  if (intactApex) {
+    const capGeo = createTaperedBoxGeometry(topW * 1.04, topW * 1.04, 0.16, 0.16, 2.4, 0, 0.04);
+    addSeatedMesh(ctx, capGeo, ctx.stoneTrimMat, cx, cy, topY + 1.2, rotY, 0, 0, 1, 1, 1, {
+      baseDarkness: 0.18,
+    });
+  } else {
+    const brokenGeo = createTaperedBoxGeometry(topW, topW, topW * 0.76, topW * 0.72, 1.35, 0.22, 0.06);
+    addSeatedMesh(ctx, brokenGeo, ctx.stoneWallMat, cx, cy, topY + 0.62, rotY, 0.14, -0.18, 1, 1, 1, {
+      baseDarkness: 0.24,
+    });
+    addRubblePile(ctx, cx + 2.4, cy - 1.6, 7, 1.8, rand, true);
+  }
+
+  // Ground footprint collider & sweeping shadow dark-spot.
+  ctx.colliders.push({ x: cx, y: cy, radius: 1.75 });
+  ctx.grassExclusions.push({ x: cx, y: cy, radius: 2.65 });
+  ctx.grassDarkSpots.push({ x: cx, y: cy, radius: 5.2, strength: 0.48 });
+}
+
+/**
+ * Construct all Level 1 modular ruins (`keep`, `wreck`, `pillars`, plus monumental landmarks)
+ * and natural sculpted stones (`riverBoulders`, `bankStones`, `hillOutcrops`, `roadPillars`)
+ * with V2.2 normal-mapped stone/rock relief, baked crevice vertex-color AO, exact 2D colliders,
  * and fine-grained grass exclusions in <= 5 batched static ruin draw calls.
  */
 export function buildLevel1ProceduralStructures(
@@ -3775,7 +4036,7 @@ export function buildLevel1ProceduralStructures(
   const rand = createMulberry32(seed ^ 0x7f4a7c15);
 
   if (world) {
-    // 1. Modular Ruin Kits on every reserved RuinPad (all merged into <= 5 static draw calls).
+    // 1. Modular & Monumental Ruin Kits on every reserved RuinPad (all merged into <= 5 static draw calls).
     for (let i = 0; i < world.ruinPads.length; i++) {
       const pad = world.ruinPads[i];
       if (pad.kind === 'keep') {
@@ -3786,6 +4047,12 @@ export function buildLevel1ProceduralStructures(
         buildArchRuin(ctx, pad, rand);
       } else if (pad.kind === 'dungeon_gate') {
         buildDungeonGateRuin(ctx, pad, rand);
+      } else if (pad.kind === 'monument_viaduct') {
+        buildMonumentViaduct(ctx, pad, rand);
+      } else if (pad.kind === 'monument_bastion') {
+        buildMonumentBastion(ctx, pad, rand);
+      } else if (pad.kind === 'monument_obelisk') {
+        buildMonumentObelisk(ctx, pad, rand);
       } else {
         buildPillarsRuin(ctx, pad, rand);
       }
