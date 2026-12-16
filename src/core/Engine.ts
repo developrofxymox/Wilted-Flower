@@ -395,6 +395,7 @@ export class Engine {
   private camPunchZ = 0;
   private audioContext: AudioContext | null = null;
   private clangNoiseBuffer: AudioBuffer | null = null;
+  private swingNoiseBuffer: AudioBuffer | null = null;
   private readonly soundtrack = new SoundtrackSystem();
   private readonly weatherAudio = new WeatherAudioSystem();
   private audioUnlocked = false;
@@ -1605,9 +1606,168 @@ export class Engine {
   }
 
   /**
-   * Synthesized metallic sword clang (Web Audio). Created lazily on the first
-   * parry so the AudioContext initialises inside a real user gesture; no
-   * external audio assets are required.
+   * Subtle, weapon-distinct swing air-whoosh (Web Audio, zero external assets).
+   * Tailors sweep pitch, duration, and weight across Moonlit Blade, Sentinel's Greatsword,
+   * and Ash Twin-Sickles.
+   */
+  private playWeaponSwing(weaponId: PlayerWeaponId, swingDir: number): void {
+    if (this.soundtrack.isMuted()) return;
+    try {
+      const ctx = this.audioContext ?? this.soundtrack.getAudioContext();
+      if (!ctx || ctx.state !== 'running') return;
+
+      if (!this.swingNoiseBuffer) {
+        const frames = Math.max(1, Math.floor(ctx.sampleRate * 0.24));
+        const buffer = ctx.createBuffer(1, frames, ctx.sampleRate);
+        const data = buffer.getChannelData(0);
+        let prev = 0;
+        for (let i = 0; i < data.length; i++) {
+          const white = Math.random() * 2 - 1;
+          // Soft pink-ish tilt for silky air movement without harsh static hiss.
+          prev = prev * 0.62 + white * 0.38;
+          data[i] = prev * 1.45;
+        }
+        this.swingNoiseBuffer = buffer;
+      }
+
+      const now = ctx.currentTime;
+      const noise = ctx.createBufferSource();
+      noise.buffer = this.swingNoiseBuffer;
+
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.0001, now);
+
+      const dirPitch = swingDir >= 0 ? 1.04 : 0.96;
+
+      if (weaponId === 'sentinel_greatsword') {
+        // Heavy, deep resonant cleave through air.
+        const dur = 0.20;
+        filter.Q.setValueAtTime(1.85, now);
+        filter.frequency.setValueAtTime(520 * dirPitch, now);
+        filter.frequency.exponentialRampToValueAtTime(145, now + dur);
+        gain.gain.linearRampToValueAtTime(0.135, now + 0.032);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+
+        // Faint low air-pressure thrum underneath the greatsword arc.
+        const sub = ctx.createOscillator();
+        sub.type = 'sine';
+        sub.frequency.setValueAtTime(150 * dirPitch, now);
+        sub.frequency.exponentialRampToValueAtTime(74, now + 0.16);
+        const subGain = ctx.createGain();
+        subGain.gain.setValueAtTime(0.0001, now);
+        subGain.gain.linearRampToValueAtTime(0.042, now + 0.025);
+        subGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.17);
+        sub.connect(subGain);
+        subGain.connect(ctx.destination);
+        sub.start(now);
+        sub.stop(now + 0.18);
+
+        noise.connect(filter);
+        filter.connect(gain);
+        gain.connect(ctx.destination);
+        noise.start(now);
+        noise.stop(now + dur + 0.01);
+      } else if (weaponId === 'ash_twin_sickles') {
+        // Quick, whisper-sharp alternating sickle flick.
+        const dur = 0.078;
+        const alt = swingDir >= 0 ? 1.09 : 0.91;
+        filter.Q.setValueAtTime(3.2, now);
+        filter.frequency.setValueAtTime(2550 * alt, now);
+        filter.frequency.exponentialRampToValueAtTime(1120 * alt, now + dur);
+        gain.gain.linearRampToValueAtTime(0.078, now + 0.012);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+
+        noise.connect(filter);
+        filter.connect(gain);
+        gain.connect(ctx.destination);
+        noise.start(now);
+        noise.stop(now + dur + 0.01);
+      } else {
+        // Moonlit Blade: balanced satin steel arc with a faint airy edge shimmer.
+        const dur = 0.12;
+        filter.Q.setValueAtTime(2.35, now);
+        filter.frequency.setValueAtTime(1380 * dirPitch, now);
+        filter.frequency.exponentialRampToValueAtTime(470, now + dur);
+        gain.gain.linearRampToValueAtTime(0.095, now + 0.018);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+
+        const glint = ctx.createOscillator();
+        glint.type = 'sine';
+        glint.frequency.setValueAtTime(1960 * dirPitch, now);
+        glint.frequency.exponentialRampToValueAtTime(1380, now + 0.055);
+        const glintGain = ctx.createGain();
+        glintGain.gain.setValueAtTime(0.0001, now);
+        glintGain.gain.linearRampToValueAtTime(0.016, now + 0.01);
+        glintGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.06);
+        glint.connect(glintGain);
+        glintGain.connect(ctx.destination);
+        glint.start(now);
+        glint.stop(now + 0.065);
+
+        noise.connect(filter);
+        filter.connect(gain);
+        gain.connect(ctx.destination);
+        noise.start(now);
+        noise.stop(now + dur + 0.01);
+      }
+    } catch {
+      // Audio is best-effort.
+    }
+  }
+
+  /** Subtle crisp steel guard-raise tick when initiating a right-click parry. */
+  private playParryGuard(): void {
+    if (this.soundtrack.isMuted()) return;
+    try {
+      const ctx = this.audioContext ?? this.soundtrack.getAudioContext();
+      if (!ctx || ctx.state !== 'running') return;
+
+      const now = ctx.currentTime;
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(0.044, now + 0.007);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.072);
+      gain.connect(ctx.destination);
+
+      const osc = ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(1520, now);
+      osc.frequency.exponentialRampToValueAtTime(1880, now + 0.055);
+      osc.connect(gain);
+      osc.start(now);
+      osc.stop(now + 0.075);
+
+      if (!this.clangNoiseBuffer) {
+        const noiseFrames = Math.max(1, Math.floor(ctx.sampleRate * 0.04));
+        const buffer = ctx.createBuffer(1, noiseFrames, ctx.sampleRate);
+        const data = buffer.getChannelData(0);
+        for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+        this.clangNoiseBuffer = buffer;
+      }
+      const tick = ctx.createBufferSource();
+      tick.buffer = this.clangNoiseBuffer;
+      const high = ctx.createBiquadFilter();
+      high.type = 'highpass';
+      high.frequency.setValueAtTime(3800, now);
+      const tickGain = ctx.createGain();
+      tickGain.gain.setValueAtTime(0.045, now);
+      tickGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.028);
+      tick.connect(high);
+      high.connect(tickGain);
+      tickGain.connect(ctx.destination);
+      tick.start(now);
+      tick.stop(now + 0.032);
+    } catch {
+      // Audio is best-effort.
+    }
+  }
+
+  /**
+   * Synthesized crystalline steel deflect chime (Web Audio). Tastefully balanced so
+   * successful parries read unmistakably by ear without overpowering the soundtrack.
    */
   private playParryClang(): void {
     if (this.soundtrack.isMuted()) return;
@@ -1624,29 +1784,29 @@ export class Engine {
 
       const now = ctx.currentTime;
       const master = ctx.createGain();
-      master.gain.setValueAtTime(0.32, now);
-      master.gain.exponentialRampToValueAtTime(0.0001, now + 0.22);
+      master.gain.setValueAtTime(0.21, now);
+      master.gain.exponentialRampToValueAtTime(0.0001, now + 0.25);
       master.connect(ctx.destination);
 
-      // Ringing metallic partials through a tight bandpass.
+      // Pure crystalline steel partials through a warm resonant bandpass.
       const band = ctx.createBiquadFilter();
       band.type = 'bandpass';
-      band.frequency.setValueAtTime(2100, now);
-      band.Q.setValueAtTime(7, now);
+      band.frequency.setValueAtTime(2250, now);
+      band.Q.setValueAtTime(5.5, now);
       band.connect(master);
 
-      const partials = [1640, 2190, 980];
+      const partials = [1480, 2217, 2960];
       for (const freq of partials) {
         const osc = ctx.createOscillator();
         osc.type = 'triangle';
         osc.frequency.setValueAtTime(freq, now);
-        osc.detune.setValueAtTime((Math.random() - 0.5) * 36, now);
+        osc.detune.setValueAtTime((Math.random() - 0.5) * 20, now);
         osc.connect(band);
         osc.start(now);
-        osc.stop(now + 0.24);
+        osc.stop(now + 0.26);
       }
 
-      // Bright noise attack for the initial "clang" transient (cached once to avoid audio allocs).
+      // Crisp metallic contact transient (cached once to avoid audio allocs).
       if (!this.clangNoiseBuffer) {
         const noiseFrames = Math.max(1, Math.floor(ctx.sampleRate * 0.04));
         const buffer = ctx.createBuffer(1, noiseFrames, ctx.sampleRate);
@@ -1658,15 +1818,15 @@ export class Engine {
       noise.buffer = this.clangNoiseBuffer;
       const high = ctx.createBiquadFilter();
       high.type = 'highpass';
-      high.frequency.setValueAtTime(3200, now);
+      high.frequency.setValueAtTime(3400, now);
       const noiseGain = ctx.createGain();
-      noiseGain.gain.setValueAtTime(0.5, now);
-      noiseGain.gain.exponentialRampToValueAtTime(0.001, now + 0.05);
+      noiseGain.gain.setValueAtTime(0.36, now);
+      noiseGain.gain.exponentialRampToValueAtTime(0.001, now + 0.042);
       noise.connect(high);
       high.connect(noiseGain);
       noiseGain.connect(master);
       noise.start(now);
-      noise.stop(now + 0.06);
+      noise.stop(now + 0.05);
     } catch {
       // Audio is best-effort; a missing context never interrupts combat.
     }
@@ -2348,6 +2508,7 @@ export class Engine {
         this.weapon.cancelParry();
       }
       if (this.weapon.swing()) {
+        this.playWeaponSwing(this.equippedWeaponId, this.weapon.swingDir);
         this.bufferedAction = 'none';
         this.bufferTimer = 0;
       }
@@ -3292,6 +3453,7 @@ export class Engine {
     this.parryCooldown = PARRY_COOLDOWN;
     this.parryJustSucceeded = false;
     this.weapon.parry();
+    this.playParryGuard();
     return true;
   }
 
@@ -4417,6 +4579,7 @@ export class Engine {
       }
       this.audioContext = null;
       this.clangNoiseBuffer = null;
+      this.swingNoiseBuffer = null;
     }
     this.renderer.dispose();
   }
