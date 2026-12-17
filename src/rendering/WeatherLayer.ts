@@ -483,9 +483,7 @@ const FOG_FRAGMENT_SHADER = /* glsl */ `
   precision highp float;
   varying vec3 vWPos;
 
-  uniform float uTime;
-  uniform float uWindSpeed;
-  uniform float uWindGust;
+  uniform float uFogPhase;
   uniform float uFogOpacity;
   uniform float uLightningFlash;
   uniform vec3 uPlayerPos;
@@ -515,13 +513,12 @@ const FOG_FRAGMENT_SHADER = /* glsl */ `
 
   void main() {
     if (uFogOpacity <= 0.005) discard;
-    float gustMul = 0.78 + 0.48 * uWindGust;
-    float t = uTime * 0.16 * max(0.20, uWindSpeed) * gustMul;
-
-    // Smooth low-frequency world-space domain-warped FBM mist (composited unquantized).
-    vec2 p1 = vWPos.xz * 0.11 + vec2(t, -t * 0.42);
+    // Monotonic CPU-accumulated atmospheric crawl (~0.015..0.030 world-units/sec);
+    // never multiplies elapsed time by oscillating wind gusts so mist never whips across screen.
+    vec2 drift = vec2(uFogPhase, -uFogPhase * 0.42);
+    vec2 p1 = (vWPos.xz + drift) * 0.11;
     vec2 warp = vec2(fFbm(p1 + vec2(3.1, 1.7)), fFbm(p1 + vec2(-2.4, 4.3)));
-    float ribbon = fFbm(vWPos.xz * 0.14 + warp * 1.25 - vec2(t * 0.95, t * 0.28));
+    float ribbon = fFbm((vWPos.xz - drift * 0.85) * 0.14 + warp * 1.25);
 
     float distFromPlayer = length(vWPos.xz - uPlayerPos.xz);
     float edgeFade = 1.0 - smoothstep(18.0, 27.0, distFromPlayer);
@@ -569,6 +566,7 @@ export class WeatherLayer implements IRenderLayer {
   // Dynamic weather state (all scalar fields — zero per-frame heap allocations).
   private rainIntensity = 0;
   private windIntensity = 0;
+  private fogPhase = 0;
   private lightningFlash = 0;
   private strikeTimer = -1;
   private strikePeak = 0;
@@ -686,6 +684,8 @@ export class WeatherLayer implements IRenderLayer {
 
     this.particleMesh = new THREE.InstancedMesh(this.particleGeometry, this.material, total);
     this.particleMesh.frustumCulled = false;
+    this.particleMesh.castShadow = false;
+    this.particleMesh.receiveShadow = false;
     this.object3D.add(this.particleMesh);
 
     // Ground raindrop impact splash rings (y = 0.05, GPU-animated, hidden on dry biomes).
@@ -736,6 +736,8 @@ export class WeatherLayer implements IRenderLayer {
       SPLASH_COUNT,
     );
     this.splashMesh.frustumCulled = false;
+    this.splashMesh.castShadow = false;
+    this.splashMesh.receiveShadow = false;
     this.splashMesh.visible = this.rainIntensity > 0.08;
     this.object3D.add(this.splashMesh);
 
@@ -744,9 +746,7 @@ export class WeatherLayer implements IRenderLayer {
       vertexShader: FOG_VERTEX_SHADER,
       fragmentShader: FOG_FRAGMENT_SHADER,
       uniforms: {
-        uTime: { value: 0 },
-        uWindSpeed: { value: config.windSpeed },
-        uWindGust: { value: this.windIntensity },
+        uFogPhase: { value: 0 },
         uFogOpacity: { value: config.fogOpacity },
         uLightningFlash: { value: 0 },
         uPlayerPos: { value: new THREE.Vector3(0, 0, 0) },
@@ -764,12 +764,16 @@ export class WeatherLayer implements IRenderLayer {
     fogLow.rotation.x = -Math.PI / 2;
     fogLow.position.y = 0.52;
     fogLow.frustumCulled = false;
+    fogLow.castShadow = false;
+    fogLow.receiveShadow = false;
     this.fogObject3D.add(fogLow);
 
     const fogMid = new THREE.Mesh(this.fogGeometry, this.fogMaterial);
     fogMid.rotation.x = -Math.PI / 2;
     fogMid.position.y = 1.18;
     fogMid.frustumCulled = false;
+    fogMid.castShadow = false;
+    fogMid.receiveShadow = false;
     this.fogObject3D.add(fogMid);
     this.fogObject3D.visible = config.fogOpacity > 0.005;
   }
@@ -872,7 +876,8 @@ export class WeatherLayer implements IRenderLayer {
     this.splashMaterial.uniforms.uLightningFlash.value = 0;
     this.splashMesh.visible = this.rainIntensity > 0.08;
 
-    this.fogMaterial.uniforms.uWindGust.value = this.windIntensity;
+    this.fogPhase = 0;
+    this.fogMaterial.uniforms.uFogPhase.value = 0;
     this.fogMaterial.uniforms.uLightningFlash.value = 0;
   }
 
@@ -917,7 +922,6 @@ export class WeatherLayer implements IRenderLayer {
 
   public setConfig(config: Readonly<V2RenderConfig>): void {
     this.configWindSpeed = config.windSpeed;
-    this.fogMaterial.uniforms.uWindSpeed.value = config.windSpeed;
     this.fogMaterial.uniforms.uFogOpacity.value = config.fogOpacity;
     this.fogObject3D.visible = config.fogOpacity > 0.005;
   }
@@ -1026,11 +1030,13 @@ export class WeatherLayer implements IRenderLayer {
       su.uLightningFlash.value = this.lightningFlash;
     }
 
-    // 5. Push live uniforms to drifting FBM mist planes.
+    // 5. Push live uniforms to drifting FBM mist planes (calm ~0.015..0.030 world-units/sec crawl).
     if (this.fogObject3D.visible) {
+      const clampedWind = this.configWindSpeed > 0 ? (this.configWindSpeed < 2.0 ? this.configWindSpeed : 2.0) : 0;
+      const fogCrawlRate = 0.015 + clampedWind * 0.0075;
+      this.fogPhase += dt * fogCrawlRate;
       const fu = this.fogMaterial.uniforms;
-      fu.uTime.value = t;
-      fu.uWindGust.value = this.windIntensity;
+      fu.uFogPhase.value = this.fogPhase;
       fu.uLightningFlash.value = this.lightningFlash;
       (fu.uPlayerPos.value as THREE.Vector3).set(ctx.playerPos.x, 0, -ctx.playerPos.y);
       // Keep the 56x56 fog planes centered under the player while FBM stays world-anchored.

@@ -1620,6 +1620,62 @@ body,
   border-color: #a85555;
 }
 
+.inventory-modal__hold-bar {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0 12px 8px;
+  padding: 5px 8px;
+  background: #000000;
+  border: 1px solid #2b3038;
+  border-radius: 0;
+  cursor: pointer;
+  user-select: none;
+}
+.inventory-modal__hold-bar:hover {
+  border-color: #5a687a;
+  background: #080b10;
+}
+.inventory-modal__hold-bar.is-holding {
+  border-color: #9ab4d2;
+  background: #0a1018;
+}
+
+.inventory-modal__hold-check {
+  width: 12px;
+  height: 12px;
+  margin: 0;
+  accent-color: #dce6f2;
+  cursor: pointer;
+}
+
+.inventory-modal__hold-label {
+  flex: 1 1 auto;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  text-transform: uppercase;
+  color: #a8b4c4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.inventory-modal__hold-bar.is-holding .inventory-modal__hold-label {
+  color: #eef4fc;
+}
+
+.inventory-modal__hold-badge {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 1px;
+  color: #000000;
+  background: #dce6f2;
+  border: 1px solid #dce6f2;
+  border-radius: 0;
+}
+
 .inventory-modal__tabs {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));

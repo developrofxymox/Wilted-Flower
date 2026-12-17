@@ -1127,18 +1127,19 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
         float mGlyph = sampleGlyphAA(0.0, colIdx, mCellUv, mCellSize);
         float mOpacity = clamp(uFogOpacity / 0.7, 0.0, 1.2) * 0.28 * mistPatch * (1.0 - haloDarken * 0.65);
         vec3 litMist = min(uMistColor + vec3(0.52, 0.68, 0.92) * uLightningFlash * 0.42, vec3(0.95));
-        comp = mix(comp, litMist, clamp(mGlyph * mOpacity, 0.0, 0.36));
+        comp = mix(comp, max(comp, litMist), clamp(mGlyph * mOpacity, 0.0, 0.36));
       }
     }
 
     // ------------------------------------------------------------
     // 7B. SMOOTH, UNQUANTIZED DRIFTING FBM MIST (atmoRT, zero micro-ASCII flashing)
+    //     Softly hazes shadows toward fogColor without ever painting dark cloud bands over lit stone/grass.
     // ------------------------------------------------------------
     vec4 at = texture2D(uAtmoTex, vUv);
     if (at.a > 0.004) {
       float fogAtten = (1.0 - haloDarken * 0.50) * (isSolidChar ? 0.25 : 1.0);
       vec3 atLit = min(at.rgb + vec3(0.52, 0.68, 0.92) * uLightningFlash * 0.34, vec3(0.96, 0.98, 1.0));
-      comp = mix(comp, atLit, clamp(at.a * fogAtten, 0.0, 0.56));
+      comp = mix(comp, max(comp, atLit), clamp(at.a * fogAtten, 0.0, 0.44));
     }
 
     // 7C. Overhead Sheet-Lightning Sky-Flash Illumination (clamped cleanly; preserves combat VFX contrast).

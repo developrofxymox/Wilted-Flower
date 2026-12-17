@@ -212,6 +212,7 @@ export class Engine {
   // Level theme + live palette (5-level midnight-to-noon boss-rush arc).
   private activeTheme: LevelTheme = getLevelTheme('act1_hollow');
   private activePalette: PaletteConfig = clonePalette(getLevelTheme('act1_hollow').palette);
+  private holdSettingsAcrossLevels = false;
   private readonly keyLightDirScratch = new THREE.Vector3();
   private readonly sunOffset = new THREE.Vector3(-16, 28, 16);
   private lastLightAzimuth = NaN;
@@ -643,6 +644,8 @@ export class Engine {
         getRenderConfig: () => this.getRenderConfig(),
         setRenderConfig: (patch) => this.setRenderConfig(patch),
         resetRenderConfig: () => this.resetRenderConfig(),
+        isHoldSettingsAcrossLevels: () => this.isHoldSettingsAcrossLevels(),
+        setHoldSettingsAcrossLevels: (hold) => this.setHoldSettingsAcrossLevels(hold),
       },
       services,
     );
@@ -1199,6 +1202,9 @@ export class Engine {
     if (!keepFadeBlack) {
       this.portalTransitionPending = false;
     }
+    if (this.holdSettingsAcrossLevels && this.inDungeon && this.savedOutdoorRenderConfig) {
+      Object.assign(this.renderConfig, this.savedOutdoorRenderConfig);
+    }
     this.inDungeon = false;
     this.savedOutdoorRenderConfig = null;
     this.dungeonFadePhase = 'none';
@@ -1322,14 +1328,30 @@ export class Engine {
   }
 
   /** Apply a level's theme to the lighting rig + post-process (called on load). */
-  public applyTheme(theme: LevelTheme): void {
+  public applyTheme(theme: LevelTheme, preserveHeld = false): void {
     this.activeTheme = theme;
-    this.activePalette = clonePalette(theme.palette);
-    Object.assign(this.renderConfig, getLevelV2Defaults(theme.id));
+    if (!preserveHeld) {
+      this.activePalette = clonePalette(theme.palette);
+      Object.assign(this.renderConfig, getLevelV2Defaults(theme.id));
+    }
     this.hemiLight.intensity = theme.skyFillIntensity;
     this.applyRenderConfig();
     this.syncPalette();
     this.updateKeyLightShadowCamera();
+  }
+
+  /** QOL Tuning Drawer toggle: carry live palette & render overrides across level switches. */
+  public isHoldSettingsAcrossLevels(): boolean {
+    return this.holdSettingsAcrossLevels;
+  }
+
+  public setHoldSettingsAcrossLevels(hold: boolean): void {
+    this.holdSettingsAcrossLevels = hold;
+  }
+
+  /** Live palette currently active on the engine (used by LevelManager when Hold Settings is active). */
+  public getActivePalette(): PaletteConfig {
+    return this.activePalette;
   }
 
   /** Return a snapshot of the live V2.2 rendering configuration (Settings sliders). */
@@ -3183,9 +3205,10 @@ export class Engine {
     }
 
     this.shadowCenter.set(centerX, 0, -centerY);
-    const rSnap = Math.floor(this.shadowCenter.dot(this.shadowRight) / texelSizeX) * texelSizeX;
-    const uSnap = Math.floor(this.shadowCenter.dot(this.shadowUp) / texelSizeY) * texelSizeY;
-    const fSnap = Math.floor(this.shadowCenter.dot(this.shadowFwd) / texelSizeX) * texelSizeX;
+    const rSnap = Math.floor(this.shadowCenter.dot(this.shadowRight) / texelSizeX + 0.5) * texelSizeX;
+    const uSnap = Math.floor(this.shadowCenter.dot(this.shadowUp) / texelSizeY + 0.5) * texelSizeY;
+    // Snap forward depth axis to 1-unit steps so walking never shifts shadow depth bias every frame.
+    const fSnap = Math.floor(this.shadowCenter.dot(this.shadowFwd) + 0.5);
 
     if (
       !sunChanged &&

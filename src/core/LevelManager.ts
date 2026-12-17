@@ -601,8 +601,11 @@ export class LevelManager {
         : null;
 
     // Seed engine renderConfig with the active level's V2.2 lighting defaults BEFORE layer construction
-    // so GrassLayer flowers, Fog, Forest spires, and Ground start with exact biome values on frame 1.
-    Object.assign(this.engine.renderConfig, getLevelV2Defaults(this.theme.id));
+    // (unless the user enabled "Hold Settings Across Levels" in the Tuning Drawer for incremental tuning).
+    const holdSettings = this.engine.isHoldSettingsAcrossLevels();
+    if (!holdSettings) {
+      Object.assign(this.engine.renderConfig, getLevelV2Defaults(this.theme.id));
+    }
 
     this.engine.setTerrain(this.terrain);
     this.engine.setSpawnPoint(data.spawn.x, data.spawn.y);
@@ -622,8 +625,9 @@ export class LevelManager {
     this.rebuildColliders();
     this.rebuildEnemies();
 
-    // Push the full theme (lights, palette, V2 post-process, shadow camera) onto the engine.
-    this.engine.applyTheme(this.theme);
+    // Push the full theme (lights, palette, V2 post-process, shadow camera) onto the engine,
+    // preserving held palette & render overrides when "Hold Settings Across Levels" is active.
+    this.engine.applyTheme(this.theme, holdSettings);
 
     if (announce && this.activeDef) {
       this.engine.showArrivalWhisper(this.activeDef.arrivalWhisper);
@@ -871,10 +875,13 @@ export class LevelManager {
       85,
       this.engine.renderConfig,
     );
+    const weatherPalette = this.engine.isHoldSettingsAcrossLevels()
+      ? this.engine.getActivePalette()
+      : this.theme.palette;
     this.weather.setWeatherProfile(this.theme.id);
     this.weather.setLightingColors(
-      hexToColor(this.theme.palette.sunColor),
-      hexToColor(this.theme.palette.skyFillColor),
+      hexToColor(weatherPalette.sunColor),
+      hexToColor(weatherPalette.skyFillColor),
     );
     this.engine.addWeatherLayer(this.weather);
   }
@@ -922,7 +929,9 @@ export class LevelManager {
       this.grass.dispose();
     }
 
-    const palette = this.theme.palette;
+    const palette = this.engine.isHoldSettingsAcrossLevels()
+      ? this.engine.getActivePalette()
+      : this.theme.palette;
     const sunColor = hexToColor(palette.sunColor);
     const ambientColor = hexToColor(palette.ambientColor);
     const def = this.activeDef;

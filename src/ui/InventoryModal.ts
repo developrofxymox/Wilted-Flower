@@ -47,6 +47,8 @@ export interface WorldBindings {
   getRenderConfig(): V2RenderConfig;
   setRenderConfig(patch: Partial<V2RenderConfig>): void;
   resetRenderConfig(): void;
+  isHoldSettingsAcrossLevels(): boolean;
+  setHoldSettingsAcrossLevels(hold: boolean): void;
 }
 
 export interface PlaytestTuning {
@@ -248,6 +250,9 @@ export class InventoryModal {
   private readonly element: HTMLElement;
   private readonly body: HTMLElement;
   private readonly levelBadgeEl: HTMLElement;
+  private readonly holdBarEl: HTMLElement;
+  private readonly holdCheckEl: HTMLInputElement;
+  private readonly holdBadgeEl: HTMLElement;
   private readonly tabButtons: Map<DrawerTab, HTMLButtonElement> = new Map();
   private readonly copyPresetBtn: HTMLButtonElement;
   private readonly inventory: InventorySystem;
@@ -366,6 +371,36 @@ export class InventoryModal {
 
     header.append(titleWrap, closeBtn);
 
+    // Always-visible QOL toggle: carry current live palette & V2.2 render settings across level jumps.
+    const holdBar = document.createElement('label');
+    holdBar.className = 'inventory-modal__hold-bar';
+    holdBar.title =
+      'When enabled, jumping to another act preserves your current live Colors & Renderer overrides for fast incremental multi-act tuning.';
+
+    const holdCheck = document.createElement('input');
+    holdCheck.type = 'checkbox';
+    holdCheck.className = 'inventory-modal__hold-check';
+    holdCheck.checked = this.world.isHoldSettingsAcrossLevels();
+
+    const holdLabel = document.createElement('span');
+    holdLabel.className = 'inventory-modal__hold-label';
+    holdLabel.textContent = 'Hold Settings Across Levels';
+
+    const holdBadge = document.createElement('span');
+    holdBadge.className = 'inventory-modal__hold-badge';
+    holdBadge.textContent = 'HOLDING';
+
+    holdCheck.addEventListener('change', () => {
+      this.world.setHoldSettingsAcrossLevels(holdCheck.checked);
+      this.syncHoldToggleUi();
+    });
+
+    holdBar.append(holdCheck, holdLabel, holdBadge);
+    this.holdBarEl = holdBar;
+    this.holdCheckEl = holdCheck;
+    this.holdBadgeEl = holdBadge;
+    this.syncHoldToggleUi();
+
     const tabs = document.createElement('div');
     tabs.className = 'inventory-modal__tabs';
     tabs.append(
@@ -375,7 +410,7 @@ export class InventoryModal {
       this.makeTab('controls', 'Controls'),
     );
 
-    stickyHead.append(header, tabs);
+    stickyHead.append(header, holdBar, tabs);
 
     // --- Scrollable Body ---
     this.body = document.createElement('div');
@@ -515,7 +550,15 @@ export class InventoryModal {
     return btn;
   }
 
+  private syncHoldToggleUi(): void {
+    const held = this.world.isHoldSettingsAcrossLevels();
+    this.holdCheckEl.checked = held;
+    this.holdBarEl.classList.toggle('is-holding', held);
+    this.holdBadgeEl.hidden = !held;
+  }
+
   private updateHeaderBadge(): void {
+    this.syncHoldToggleUi();
     const activeId = this.world.getActiveLevelId();
     const def = getLevelDefinition(activeId);
     if (def) {

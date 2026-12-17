@@ -443,7 +443,8 @@ export function applyV2SurfacePatch(
         #if defined( USE_PACKED_NORMALMAP )
           mapN = vec3( mapN.xy, sqrt( saturate( 1.0 - dot( mapN.xy, mapN.xy ) ) ) );
         #endif
-        float v22NormalBoost = (uIsCharacter < 0.5) ? mix(0.45, 1.35, v22ProxReveal) * v22UpNormalDamp : 1.0;
+        // World-fixed normal relief (never shifts with player movement); damp upward floor slabs to stop shimmer.
+        float v22NormalBoost = (uIsCharacter < 0.5) ? (0.95 * v22UpNormalDamp) : 1.0;
         mapN.xy *= normalScale * v22NormalBoost;
         normal = normalize( tbn * mapN );
       #else
@@ -470,8 +471,8 @@ export function applyV2SurfacePatch(
         float edgeFloor = mix(0.28, 0.22, smoothstep(1.3, 1.9, uOuterEdgeDarkening));
         edgeMask = max(edgeFloor, edgeMask);
 
-        // Restrained directional sky-bounce lift (tighter on shadow sides, respecting uLocalShadowLift)
-        // so directional moonlight carves dramatic chiaroscuro across ruins, cliffs & pillars.
+        // World-fixed directional moonlight bounce & specular sheen (strictly world normal + uKeyLightDir;
+        // never shifts specular reflections with player position).
         vec3 v22WorldN = normalize(vV22WorldNormal);
         vec3 v22MoonDir = normalize(uKeyLightDir);
         float v22MoonHemi = clamp(dot(v22WorldN, v22MoonDir) * 0.5 + 0.5, 0.0, 1.0);
@@ -482,32 +483,27 @@ export function applyV2SurfacePatch(
           * (0.42 + 0.58 * normalUp)
           * backScale;
 
-        // Keep base moonlight shading consistent across the entire viewport; use v22ProxReveal
-        // strictly for local normal-map masonry contrast (above) and a subtle +0.18 lantern rim lift.
-        vec3 pDiffV = uPlayerViewPos + vViewPosition;
-        vec3 pDirView = pDiffV / max(length(pDiffV), 0.0001);
-        float pNdotL = max(dot(normalize(normal), pDirView), 0.0);
-        vec3 hSum = pDirView + v22View;
-        vec3 halfVec = hSum / max(length(hSum), 0.0001);
-        float pSpec = pow(max(dot(normalize(normal), halfVec), 0.0), 18.0);
-        float pRim = pow(1.0 - v22GeoNdotV, 2.0);
-
-        vec3 auraTint = mix(vec3(1.0), uOverallLightColor, 0.65);
-        vec3 localLight = diffuseColor.rgb * auraTint * (pNdotL * uPlayerAuraIntensity * 0.24 + uLocalShadowLift * 0.16) * v22ProxReveal;
-        localLight += auraTint * (pSpec * uPlayerAuraIntensity * 0.22 + pRim * 0.18) * v22ProxReveal;
+        // Subtle local non-specular shadow lift strictly within uPlayerAuraRadius (matches Ground & Grass).
+        float v22AuraDist = length(vV22WorldPos.xz - uPlayerPos.xz);
+        float v22LocalAura = 1.0 - smoothstep(0.45, max(1.4, uPlayerAuraRadius), v22AuraDist);
+        v22LocalAura *= v22LocalAura;
+        vec3 auraTint = mix(vec3(1.0), uOverallLightColor, 0.55);
+        vec3 localLight = diffuseColor.rgb * auraTint * (uPlayerAuraIntensity * 0.16 + uLocalShadowLift * 0.22) * v22LocalAura;
 
         outgoingLight = (outgoingLight + backBounce + localLight) * edgeMask;
 
-        // Cool-silver grazing rim on upward/moon-facing ruin, rock & pillar edges (strictly <= 1.10 luma).
+        // World-fixed directional moonlight specular & cool-silver grazing rim on upward/moon-facing masonry & rocks.
+        vec3 keyDirView = normalize((viewMatrix * vec4(uKeyLightDir, 0.0)).xyz);
+        vec3 moonHalfV = normalize(keyDirView + v22View);
+        float v22MoonSpec = pow(max(dot(normalize(normal), moonHalfV), 0.0), 24.0) * smoothstep(0.08, 0.55, max(dot(v22WorldN, v22MoonDir), 0.0));
         float v22MoonFace = max(dot(v22WorldN, v22MoonDir), 0.0);
         float v22UpMask = 0.42 + 0.58 * smoothstep(0.15, 0.85, v22WorldN.y);
         float v22MoonGrazing = pow(v22MoonFace, 1.65) * pow(1.0 - v22GeoNdotV, 2.05) * v22UpMask;
-        vec3 v22SilverRim = mix(vec3(0.76, 0.86, 0.98), uOverallLightColor, 0.55) * v22MoonGrazing * 0.46;
+        vec3 v22SilverRim = mix(vec3(0.76, 0.86, 0.98), uOverallLightColor, 0.55) * (v22MoonGrazing * 0.46 + v22MoonSpec * 0.18);
         outgoingLight += v22SilverRim;
 
         // Typographic silver-moonlight contour rim for pine & oak canopies.
         if (uIsTreeCanopy > 0.5) {
-          vec3 keyDirView = normalize((viewMatrix * vec4(uKeyLightDir, 0.0)).xyz);
           float cNdotL = max(dot(normalize(normal), keyDirView), 0.0);
           float cRim = pow(1.0 - v22GeoNdotV, 1.55);
           float silverEdge = smoothstep(0.30, 0.80, cNdotL) * (0.48 + 0.98 * cRim) * uSilverTreeContour;
