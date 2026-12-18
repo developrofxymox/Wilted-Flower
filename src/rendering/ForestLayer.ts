@@ -3,7 +3,7 @@ import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js
 import type { FrameContext, IRenderLayer } from '../core/types';
 import type { TerrainGrid } from '../core/TerrainGrid';
 import { buildGnarledBlightTreeGeometry } from './Nature';
-import { applyV2SurfacePatch, untrackV2Material, untrackV2Materials } from './ProceduralNormals';
+import { applyV2SurfacePatch, untrackV2Material, untrackV2Materials, V2_SURFACE_UNIFORMS } from './ProceduralNormals';
 import { V2_RENDER_DEFAULTS, type V2RenderConfig } from './V2RenderConfig';
 
 export type TreeKind = 'pine' | 'oak' | 'wilted' | 'willow' | 'cypress' | 'birch';
@@ -179,162 +179,232 @@ interface SpireStroke {
 }
 
 /**
- * 6-cell crisp monospace stroke atlas matching GrassLayer's typographic `\ | /` language:
- *   Cells 0..3: Densely layered pine-needle bough clusters (`\`, `|`, `/`).
- *   Cell 4: Narrow upper-spire needle cluster.
- *   Cell 5: Tapered cypress crown tip.
+ * 12-cell crisp monospace stroke atlas matching GrassLayer's typographic `\ | /` language:
+ *   Cells 0..3: Finely packed, layered pine-needle horizontal bough-shelf clusters (`\`, `|`, `/`, `^`).
+ *   Cells 4..5: Narrow dense upper-spire / cypress column clusters & crisp tapered crown tip.
+ *   Cells 6..7: Dense broadleaf oak lobular foliage clusters (`@ # % & * w ~`).
+ *   Cells 8..9: Cascading vertical weeping willow curtain fronds (`| : ; , ' ! ~`).
+ *   Cells 10..11: Delicate finely speckled silver-birch airy leaf sprays (`* + o ~ ' , .`).
  */
 function buildSpireStrokeAtlas(): { texture: THREE.CanvasTexture; count: number } {
   const cells: readonly (readonly SpireStroke[])[] = [
-    // Cell 0: Full lower-mid conifer cluster (\ / | \ / |)
+    // Cell 0: Stepped pine bough shelf (/ | \ / | \ dense layered needles)
     [
-      { char: '/', dx: -36, dy: 24, fontPx: 42, rot: 0.10 },
-      { char: '|', dx: -19, dy: 20, fontPx: 46, rot: -0.02 },
-      { char: '\\', dx: -2, dy: 22, fontPx: 48, rot: -0.04 },
-      { char: '/', dx: 17, dy: 21, fontPx: 46, rot: 0.04 },
-      { char: '\\', dx: 36, dy: 24, fontPx: 42, rot: -0.10 },
-      { char: '/', dx: -27, dy: -6, fontPx: 44, rot: 0.08 },
-      { char: '|', dx: -9, dy: -10, fontPx: 48, rot: 0.0 },
-      { char: '|', dx: 9, dy: -9, fontPx: 48, rot: 0.02 },
-      { char: '\\', dx: 27, dy: -6, fontPx: 44, rot: -0.08 },
-      { char: '/', dx: -14, dy: -34, fontPx: 40, rot: 0.06 },
-      { char: '|', dx: 0, dy: -36, fontPx: 44, rot: 0.0 },
-      { char: '\\', dx: 14, dy: -34, fontPx: 40, rot: -0.06 },
+      { char: '/', dx: -44, dy: 28, fontPx: 28, rot: 0.14 },
+      { char: '\\', dx: -30, dy: 25, fontPx: 30, rot: -0.06 },
+      { char: '|', dx: -16, dy: 24, fontPx: 32, rot: 0.02 },
+      { char: '/', dx: -2, dy: 26, fontPx: 32, rot: 0.04 },
+      { char: '\\', dx: 13, dy: 24, fontPx: 32, rot: -0.04 },
+      { char: '|', dx: 27, dy: 25, fontPx: 30, rot: -0.02 },
+      { char: '\\', dx: 42, dy: 28, fontPx: 28, rot: -0.14 },
+      { char: '/', dx: -36, dy: 4, fontPx: 30, rot: 0.10 },
+      { char: '|', dx: -22, dy: 2, fontPx: 32, rot: 0.0 },
+      { char: '\\', dx: -8, dy: 0, fontPx: 34, rot: -0.04 },
+      { char: '/', dx: 7, dy: 0, fontPx: 34, rot: 0.04 },
+      { char: '|', dx: 21, dy: 2, fontPx: 32, rot: 0.0 },
+      { char: '\\', dx: 36, dy: 4, fontPx: 30, rot: -0.10 },
+      { char: '/', dx: -24, dy: -20, fontPx: 28, rot: 0.08 },
+      { char: '|', dx: -9, dy: -22, fontPx: 32, rot: 0.02 },
+      { char: '|', dx: 8, dy: -22, fontPx: 32, rot: -0.02 },
+      { char: '\\', dx: 24, dy: -20, fontPx: 28, rot: -0.08 },
+      { char: '^', dx: 0, dy: -40, fontPx: 28, rot: 0.0 },
     ],
-    // Cell 1: Dense interlocking bough strokes (\ | / | \)
+    // Cell 1: Interlocking pine needle cluster (\ / | \ / |)
     [
-      { char: '\\', dx: -38, dy: 22, fontPx: 42, rot: -0.08 },
-      { char: '/', dx: -20, dy: 24, fontPx: 46, rot: 0.06 },
-      { char: '|', dx: 0, dy: 19, fontPx: 50, rot: 0.0 },
-      { char: '\\', dx: 20, dy: 24, fontPx: 46, rot: -0.06 },
-      { char: '/', dx: 38, dy: 22, fontPx: 42, rot: 0.08 },
-      { char: '/', dx: -26, dy: -4, fontPx: 44, rot: 0.05 },
-      { char: '\\', dx: -8, dy: -8, fontPx: 46, rot: -0.04 },
-      { char: '/', dx: 10, dy: -7, fontPx: 46, rot: 0.04 },
-      { char: '\\', dx: 28, dy: -4, fontPx: 44, rot: -0.06 },
-      { char: '|', dx: -10, dy: -32, fontPx: 42, rot: 0.03 },
-      { char: '|', dx: 10, dy: -32, fontPx: 42, rot: -0.03 },
+      { char: '\\', dx: -44, dy: 26, fontPx: 28, rot: -0.10 },
+      { char: '/', dx: -28, dy: 28, fontPx: 30, rot: 0.08 },
+      { char: '|', dx: -12, dy: 24, fontPx: 32, rot: 0.0 },
+      { char: '\\', dx: 4, dy: 26, fontPx: 32, rot: -0.05 },
+      { char: '/', dx: 20, dy: 25, fontPx: 30, rot: 0.06 },
+      { char: '\\', dx: 36, dy: 27, fontPx: 28, rot: -0.10 },
+      { char: '/', dx: -34, dy: 2, fontPx: 30, rot: 0.08 },
+      { char: '\\', dx: -18, dy: 0, fontPx: 32, rot: -0.04 },
+      { char: '|', dx: -2, dy: -2, fontPx: 34, rot: 0.0 },
+      { char: '/', dx: 14, dy: 0, fontPx: 32, rot: 0.04 },
+      { char: '\\', dx: 30, dy: 2, fontPx: 30, rot: -0.08 },
+      { char: '/', dx: -22, dy: -22, fontPx: 28, rot: 0.06 },
+      { char: '|', dx: -6, dy: -24, fontPx: 30, rot: 0.0 },
+      { char: '\\', dx: 10, dy: -23, fontPx: 30, rot: -0.04 },
+      { char: '/', dx: 24, dy: -20, fontPx: 26, rot: 0.06 },
+      { char: '|', dx: -6, dy: -40, fontPx: 26, rot: 0.02 },
+      { char: '|', dx: 8, dy: -40, fontPx: 26, rot: -0.02 },
     ],
-    // Cell 2: Swept cypress fringe (/ | \ | / \)
+    // Cell 2: Dense vertical flame-cypress fringe (/ | | \ | / \)
     [
-      { char: '/', dx: -34, dy: 26, fontPx: 44, rot: 0.12 },
-      { char: '|', dx: -14, dy: 22, fontPx: 48, rot: 0.02 },
-      { char: '|', dx: 4, dy: 20, fontPx: 48, rot: -0.02 },
-      { char: '\\', dx: 22, dy: 22, fontPx: 46, rot: -0.06 },
-      { char: '\\', dx: 38, dy: 26, fontPx: 40, rot: -0.12 },
-      { char: '/', dx: -22, dy: -5, fontPx: 46, rot: 0.06 },
-      { char: '|', dx: -2, dy: -9, fontPx: 50, rot: 0.0 },
-      { char: '\\', dx: 18, dy: -6, fontPx: 46, rot: -0.06 },
-      { char: '/', dx: -12, dy: -33, fontPx: 42, rot: 0.05 },
-      { char: '|', dx: 2, dy: -35, fontPx: 44, rot: 0.0 },
-      { char: '\\', dx: 16, dy: -33, fontPx: 42, rot: -0.05 },
+      { char: '/', dx: -36, dy: 28, fontPx: 28, rot: 0.10 },
+      { char: '|', dx: -22, dy: 24, fontPx: 32, rot: 0.02 },
+      { char: '|', dx: -8, dy: 22, fontPx: 34, rot: 0.0 },
+      { char: '|', dx: 7, dy: 22, fontPx: 34, rot: 0.0 },
+      { char: '|', dx: 22, dy: 24, fontPx: 32, rot: -0.02 },
+      { char: '\\', dx: 36, dy: 28, fontPx: 28, rot: -0.10 },
+      { char: '/', dx: -28, dy: 0, fontPx: 30, rot: 0.06 },
+      { char: '|', dx: -14, dy: -2, fontPx: 34, rot: 0.01 },
+      { char: '|', dx: 0, dy: -4, fontPx: 34, rot: 0.0 },
+      { char: '|', dx: 14, dy: -2, fontPx: 34, rot: -0.01 },
+      { char: '\\', dx: 28, dy: 0, fontPx: 30, rot: -0.06 },
+      { char: '/', dx: -18, dy: -24, fontPx: 28, rot: 0.05 },
+      { char: '|', dx: -5, dy: -26, fontPx: 32, rot: 0.0 },
+      { char: '|', dx: 8, dy: -26, fontPx: 32, rot: 0.0 },
+      { char: '\\', dx: 20, dy: -24, fontPx: 28, rot: -0.05 },
+      { char: '|', dx: 0, dy: -42, fontPx: 28, rot: 0.0 },
     ],
-    // Cell 3: Layered dark-pine inner tuft
+    // Cell 3: Layered dark-pine inner needle tuft
     [
-      { char: '|', dx: -32, dy: 20, fontPx: 44, rot: 0.06 },
-      { char: '\\', dx: -15, dy: 18, fontPx: 48, rot: -0.03 },
-      { char: '|', dx: 2, dy: 22, fontPx: 50, rot: 0.0 },
-      { char: '/', dx: 19, dy: 18, fontPx: 48, rot: 0.03 },
-      { char: '|', dx: 34, dy: 21, fontPx: 44, rot: -0.06 },
-      { char: '/', dx: -20, dy: -10, fontPx: 46, rot: 0.07 },
-      { char: '|', dx: 0, dy: -12, fontPx: 50, rot: 0.0 },
-      { char: '\\', dx: 20, dy: -10, fontPx: 46, rot: -0.07 },
-      { char: '|', dx: 0, dy: -36, fontPx: 44, rot: 0.0 },
+      { char: '|', dx: -38, dy: 24, fontPx: 28, rot: 0.06 },
+      { char: '\\', dx: -24, dy: 22, fontPx: 32, rot: -0.04 },
+      { char: '|', dx: -9, dy: 24, fontPx: 34, rot: 0.0 },
+      { char: '/', dx: 7, dy: 22, fontPx: 34, rot: 0.04 },
+      { char: '\\', dx: 22, dy: 23, fontPx: 32, rot: -0.04 },
+      { char: '|', dx: 37, dy: 24, fontPx: 28, rot: -0.06 },
+      { char: '/', dx: -28, dy: -2, fontPx: 30, rot: 0.07 },
+      { char: '|', dx: -12, dy: -4, fontPx: 34, rot: 0.0 },
+      { char: '|', dx: 4, dy: -4, fontPx: 34, rot: 0.0 },
+      { char: '\\', dx: 20, dy: -2, fontPx: 32, rot: -0.07 },
+      { char: '/', dx: -16, dy: -26, fontPx: 28, rot: 0.06 },
+      { char: '|', dx: 0, dy: -28, fontPx: 32, rot: 0.0 },
+      { char: '\\', dx: 16, dy: -26, fontPx: 28, rot: -0.06 },
+      { char: '^', dx: 0, dy: -44, fontPx: 26, rot: 0.0 },
     ],
     // Cell 4: Narrow upper-spire cluster
     [
-      { char: '/', dx: -20, dy: 24, fontPx: 44, rot: 0.08 },
-      { char: '|', dx: -6, dy: 20, fontPx: 48, rot: 0.01 },
-      { char: '|', dx: 8, dy: 20, fontPx: 48, rot: -0.01 },
-      { char: '\\', dx: 22, dy: 24, fontPx: 44, rot: -0.08 },
-      { char: '/', dx: -13, dy: -8, fontPx: 44, rot: 0.06 },
-      { char: '|', dx: 0, dy: -10, fontPx: 48, rot: 0.0 },
-      { char: '\\', dx: 13, dy: -8, fontPx: 44, rot: -0.06 },
-      { char: '|', dx: 0, dy: -36, fontPx: 44, rot: 0.0 },
+      { char: '/', dx: -26, dy: 28, fontPx: 28, rot: 0.08 },
+      { char: '|', dx: -12, dy: 24, fontPx: 32, rot: 0.01 },
+      { char: '|', dx: 2, dy: 22, fontPx: 32, rot: 0.0 },
+      { char: '|', dx: 14, dy: 24, fontPx: 32, rot: -0.01 },
+      { char: '\\', dx: 27, dy: 28, fontPx: 28, rot: -0.08 },
+      { char: '/', dx: -18, dy: 0, fontPx: 30, rot: 0.06 },
+      { char: '|', dx: -5, dy: -2, fontPx: 32, rot: 0.0 },
+      { char: '|', dx: 7, dy: -2, fontPx: 32, rot: 0.0 },
+      { char: '\\', dx: 19, dy: 0, fontPx: 30, rot: -0.06 },
+      { char: '/', dx: -10, dy: -24, fontPx: 28, rot: 0.05 },
+      { char: '|', dx: 1, dy: -26, fontPx: 30, rot: 0.0 },
+      { char: '\\', dx: 11, dy: -24, fontPx: 28, rot: -0.05 },
+      { char: '^', dx: 0, dy: -43, fontPx: 28, rot: 0.0 },
     ],
-    // Cell 5: Tapered cypress crown spire tip
+    // Cell 5: Crisp tapered crown spire tip
     [
-      { char: '/', dx: -16, dy: 28, fontPx: 44, rot: 0.09 },
-      { char: '|', dx: 0, dy: 22, fontPx: 50, rot: 0.0 },
-      { char: '\\', dx: 16, dy: 28, fontPx: 44, rot: -0.09 },
-      { char: '/', dx: -10, dy: -4, fontPx: 42, rot: 0.06 },
-      { char: '|', dx: 0, dy: -8, fontPx: 48, rot: 0.0 },
-      { char: '\\', dx: 10, dy: -4, fontPx: 42, rot: -0.06 },
-      { char: '^', dx: 0, dy: -36, fontPx: 42, rot: 0.0 },
+      { char: '/', dx: -20, dy: 30, fontPx: 28, rot: 0.09 },
+      { char: '|', dx: -7, dy: 26, fontPx: 32, rot: 0.01 },
+      { char: '|', dx: 7, dy: 26, fontPx: 32, rot: -0.01 },
+      { char: '\\', dx: 20, dy: 30, fontPx: 28, rot: -0.09 },
+      { char: '/', dx: -13, dy: 2, fontPx: 28, rot: 0.06 },
+      { char: '|', dx: 0, dy: 0, fontPx: 32, rot: 0.0 },
+      { char: '\\', dx: 13, dy: 2, fontPx: 28, rot: -0.06 },
+      { char: '/', dx: -7, dy: -22, fontPx: 26, rot: 0.05 },
+      { char: '|', dx: 0, dy: -24, fontPx: 30, rot: 0.0 },
+      { char: '\\', dx: 7, dy: -22, fontPx: 26, rot: -0.05 },
+      { char: '^', dx: 0, dy: -44, fontPx: 28, rot: 0.0 },
     ],
-    // Cell 6: Broadleaf Oak dense ASCII foliage cluster (@ # % & *)
+    // Cell 6: Broadleaf Oak dense lobular ASCII foliage cluster (@ # % & * w)
     [
-      { char: '#', dx: -32, dy: 22, fontPx: 40, rot: 0.06 },
-      { char: '@', dx: -8, dy: 26, fontPx: 44, rot: -0.04 },
-      { char: '%', dx: 18, dy: 24, fontPx: 42, rot: 0.05 },
-      { char: '*', dx: 38, dy: 16, fontPx: 38, rot: -0.08 },
-      { char: '&', dx: -36, dy: -6, fontPx: 42, rot: 0.05 },
-      { char: '#', dx: -12, dy: -4, fontPx: 46, rot: 0.0 },
-      { char: '@', dx: 14, dy: -6, fontPx: 44, rot: -0.05 },
-      { char: '%', dx: 34, dy: -12, fontPx: 38, rot: 0.06 },
-      { char: '~', dx: -22, dy: -30, fontPx: 40, rot: 0.04 },
-      { char: '*', dx: 2, dy: -32, fontPx: 42, rot: 0.0 },
-      { char: '~', dx: 24, dy: -28, fontPx: 38, rot: -0.05 },
+      { char: '#', dx: -38, dy: 22, fontPx: 26, rot: 0.06 },
+      { char: '@', dx: -19, dy: 26, fontPx: 30, rot: -0.04 },
+      { char: '%', dx: 0, dy: 24, fontPx: 30, rot: 0.03 },
+      { char: '#', dx: 19, dy: 26, fontPx: 28, rot: -0.05 },
+      { char: '*', dx: 38, dy: 20, fontPx: 26, rot: 0.06 },
+      { char: '&', dx: -40, dy: -2, fontPx: 28, rot: 0.04 },
+      { char: '#', dx: -22, dy: -1, fontPx: 32, rot: 0.0 },
+      { char: '@', dx: -3, dy: -3, fontPx: 32, rot: -0.03 },
+      { char: '%', dx: 16, dy: -1, fontPx: 32, rot: 0.04 },
+      { char: '&', dx: 35, dy: -4, fontPx: 28, rot: -0.05 },
+      { char: 'w', dx: -28, dy: -24, fontPx: 26, rot: 0.05 },
+      { char: '#', dx: -10, dy: -26, fontPx: 30, rot: 0.0 },
+      { char: '@', dx: 9, dy: -26, fontPx: 30, rot: -0.03 },
+      { char: '*', dx: 27, dy: -23, fontPx: 26, rot: -0.05 },
+      { char: '~', dx: -12, dy: -42, fontPx: 26, rot: 0.04 },
+      { char: '*', dx: 8, dy: -42, fontPx: 26, rot: -0.04 },
     ],
-    // Cell 7: Broadleaf Oak outer moonlit leaf fringe (w * % ~ #)
+    // Cell 7: Broadleaf Oak outer lit leaf fringe (w * % ~ # &)
     [
-      { char: 'w', dx: -34, dy: 18, fontPx: 38, rot: -0.08 },
-      { char: '%', dx: -10, dy: 22, fontPx: 44, rot: 0.04 },
-      { char: '#', dx: 14, dy: 20, fontPx: 42, rot: -0.03 },
-      { char: '~', dx: 36, dy: 18, fontPx: 38, rot: 0.08 },
-      { char: '*', dx: -26, dy: -8, fontPx: 42, rot: 0.06 },
-      { char: '@', dx: 0, dy: -10, fontPx: 46, rot: 0.0 },
-      { char: '&', dx: 26, dy: -8, fontPx: 42, rot: -0.06 },
-      { char: '*', dx: -14, dy: -32, fontPx: 38, rot: 0.05 },
-      { char: '^', dx: 12, dy: -32, fontPx: 38, rot: -0.05 },
+      { char: 'w', dx: -38, dy: 20, fontPx: 26, rot: -0.06 },
+      { char: '%', dx: -18, dy: 24, fontPx: 30, rot: 0.04 },
+      { char: '#', dx: 2, dy: 22, fontPx: 30, rot: -0.02 },
+      { char: '%', dx: 21, dy: 23, fontPx: 28, rot: 0.04 },
+      { char: '~', dx: 38, dy: 18, fontPx: 26, rot: 0.06 },
+      { char: '*', dx: -32, dy: -4, fontPx: 28, rot: 0.05 },
+      { char: '@', dx: -12, dy: -5, fontPx: 32, rot: 0.0 },
+      { char: '#', dx: 9, dy: -5, fontPx: 32, rot: -0.02 },
+      { char: '&', dx: 29, dy: -4, fontPx: 28, rot: -0.05 },
+      { char: '~', dx: -22, dy: -26, fontPx: 26, rot: 0.04 },
+      { char: '*', dx: -3, dy: -28, fontPx: 28, rot: 0.0 },
+      { char: 'w', dx: 17, dy: -26, fontPx: 26, rot: -0.04 },
+      { char: '^', dx: 0, dy: -42, fontPx: 26, rot: 0.0 },
     ],
-    // Cell 8: Weeping Willow cascading curtain fronds (| : ; , ')
+    // Cell 8: Weeping Willow cascading curtain fronds (| : ; , ' dense parallel strands)
     [
-      { char: '|', dx: -38, dy: -24, fontPx: 42, rot: 0.02 },
-      { char: ':', dx: -38, dy: 6, fontPx: 42, rot: 0.02 },
-      { char: ',', dx: -36, dy: 34, fontPx: 38, rot: 0.04 },
-      { char: '|', dx: -16, dy: -28, fontPx: 46, rot: 0.0 },
-      { char: '|', dx: -16, dy: 4, fontPx: 44, rot: -0.01 },
-      { char: ';', dx: -14, dy: 34, fontPx: 40, rot: 0.02 },
-      { char: '|', dx: 8, dy: -24, fontPx: 46, rot: 0.01 },
-      { char: ':', dx: 8, dy: 8, fontPx: 44, rot: 0.0 },
-      { char: "'", dx: 10, dy: 36, fontPx: 38, rot: -0.02 },
-      { char: '|', dx: 32, dy: -22, fontPx: 42, rot: -0.02 },
-      { char: ';', dx: 32, dy: 10, fontPx: 40, rot: -0.02 },
-      { char: '.', dx: 32, dy: 36, fontPx: 38, rot: 0.0 },
+      { char: '|', dx: -44, dy: -32, fontPx: 28, rot: 0.02 },
+      { char: ':', dx: -44, dy: -6, fontPx: 28, rot: 0.02 },
+      { char: ';', dx: -43, dy: 20, fontPx: 26, rot: 0.03 },
+      { char: ',', dx: -42, dy: 42, fontPx: 24, rot: 0.03 },
+      { char: '|', dx: -26, dy: -36, fontPx: 30, rot: 0.01 },
+      { char: '|', dx: -26, dy: -8, fontPx: 30, rot: 0.0 },
+      { char: ':', dx: -25, dy: 18, fontPx: 28, rot: 0.01 },
+      { char: ';', dx: -24, dy: 42, fontPx: 26, rot: 0.02 },
+      { char: '|', dx: -8, dy: -32, fontPx: 32, rot: 0.0 },
+      { char: '|', dx: -8, dy: -4, fontPx: 30, rot: 0.0 },
+      { char: ':', dx: -7, dy: 22, fontPx: 28, rot: 0.0 },
+      { char: "'", dx: -6, dy: 44, fontPx: 24, rot: -0.01 },
+      { char: '|', dx: 11, dy: -34, fontPx: 30, rot: 0.0 },
+      { char: ':', dx: 11, dy: -6, fontPx: 30, rot: -0.01 },
+      { char: ';', dx: 12, dy: 20, fontPx: 28, rot: -0.01 },
+      { char: ',', dx: 12, dy: 42, fontPx: 24, rot: -0.02 },
+      { char: '|', dx: 29, dy: -30, fontPx: 28, rot: -0.01 },
+      { char: '|', dx: 29, dy: -2, fontPx: 28, rot: -0.02 },
+      { char: ':', dx: 30, dy: 24, fontPx: 26, rot: -0.02 },
+      { char: '|', dx: 44, dy: -26, fontPx: 26, rot: -0.02 },
+      { char: ';', dx: 44, dy: 4, fontPx: 26, rot: -0.02 },
+      { char: '.', dx: 44, dy: 30, fontPx: 24, rot: 0.0 },
     ],
-    // Cell 9: Weeping Willow upper bough veil (~ : | ; !)
+    // Cell 9: Weeping Willow upper umbrella bough veil (~ : | ; !)
     [
-      { char: '~', dx: -28, dy: -34, fontPx: 40, rot: 0.08 },
-      { char: '~', dx: 0, dy: -36, fontPx: 44, rot: 0.0 },
-      { char: '~', dx: 28, dy: -34, fontPx: 40, rot: -0.08 },
-      { char: '!', dx: -30, dy: -6, fontPx: 44, rot: 0.03 },
-      { char: '|', dx: -10, dy: -4, fontPx: 46, rot: 0.0 },
-      { char: ':', dx: 12, dy: -4, fontPx: 44, rot: -0.02 },
-      { char: '!', dx: 32, dy: -4, fontPx: 42, rot: -0.03 },
-      { char: ':', dx: -24, dy: 26, fontPx: 40, rot: 0.02 },
-      { char: ';', dx: 0, dy: 28, fontPx: 42, rot: 0.0 },
-      { char: ',', dx: 24, dy: 28, fontPx: 38, rot: -0.02 },
+      { char: '~', dx: -36, dy: -38, fontPx: 28, rot: 0.08 },
+      { char: '~', dx: -12, dy: -42, fontPx: 30, rot: 0.02 },
+      { char: '~', dx: 12, dy: -42, fontPx: 30, rot: -0.02 },
+      { char: '~', dx: 36, dy: -38, fontPx: 28, rot: -0.08 },
+      { char: '!', dx: -38, dy: -14, fontPx: 28, rot: 0.03 },
+      { char: '|', dx: -20, dy: -16, fontPx: 30, rot: 0.01 },
+      { char: '|', dx: -2, dy: -16, fontPx: 32, rot: 0.0 },
+      { char: ':', dx: 16, dy: -16, fontPx: 30, rot: -0.01 },
+      { char: '!', dx: 34, dy: -14, fontPx: 28, rot: -0.03 },
+      { char: ':', dx: -34, dy: 14, fontPx: 28, rot: 0.02 },
+      { char: ';', dx: -16, dy: 14, fontPx: 28, rot: 0.01 },
+      { char: '|', dx: 2, dy: 12, fontPx: 30, rot: 0.0 },
+      { char: ':', dx: 20, dy: 14, fontPx: 28, rot: -0.01 },
+      { char: ';', dx: 36, dy: 16, fontPx: 26, rot: -0.02 },
+      { char: ',', dx: -22, dy: 38, fontPx: 24, rot: 0.02 },
+      { char: "'", dx: 2, dy: 38, fontPx: 24, rot: 0.0 },
+      { char: ',', dx: 24, dy: 38, fontPx: 24, rot: -0.02 },
     ],
-    // Cell 10: Silver Birch delicate airy ASCII leaf cloud (* + o ~ ")
+    // Cell 10: Silver Birch fine airy dappled ASCII leaf cloud (* + o ~ ' ,)
     [
-      { char: '*', dx: -30, dy: 16, fontPx: 40, rot: 0.05 },
-      { char: '+', dx: -6, dy: 22, fontPx: 42, rot: -0.04 },
-      { char: 'o', dx: 20, dy: 18, fontPx: 36, rot: 0.04 },
-      { char: '~', dx: -26, dy: -10, fontPx: 40, rot: 0.06 },
-      { char: '*', dx: 2, dy: -8, fontPx: 44, rot: 0.0 },
-      { char: '+', dx: 28, dy: -10, fontPx: 40, rot: -0.06 },
-      { char: '"', dx: -14, dy: -32, fontPx: 38, rot: 0.05 },
-      { char: '*', dx: 12, dy: -32, fontPx: 40, rot: -0.05 },
+      { char: '*', dx: -34, dy: 20, fontPx: 26, rot: 0.05 },
+      { char: '+', dx: -15, dy: 24, fontPx: 26, rot: -0.04 },
+      { char: 'o', dx: 4, dy: 20, fontPx: 24, rot: 0.02 },
+      { char: '*', dx: 22, dy: 22, fontPx: 26, rot: -0.05 },
+      { char: "'", dx: 38, dy: 16, fontPx: 24, rot: 0.06 },
+      { char: '~', dx: -32, dy: -4, fontPx: 26, rot: 0.06 },
+      { char: '*', dx: -12, dy: -2, fontPx: 28, rot: 0.0 },
+      { char: '+', dx: 8, dy: -4, fontPx: 28, rot: -0.04 },
+      { char: 'o', dx: 27, dy: -2, fontPx: 24, rot: 0.04 },
+      { char: ',', dx: -22, dy: -24, fontPx: 24, rot: 0.05 },
+      { char: '*', dx: -4, dy: -26, fontPx: 28, rot: 0.0 },
+      { char: '~', dx: 16, dy: -24, fontPx: 26, rot: -0.05 },
+      { char: "'", dx: -10, dy: -40, fontPx: 24, rot: 0.04 },
+      { char: '*', dx: 10, dy: -40, fontPx: 26, rot: -0.04 },
     ],
-    // Cell 11: Silver Birch upper sunlit leaf spray (* ' + ~ .)
+    // Cell 11: Silver Birch upper sunlit leaf spray (* ' + ~ . ,)
     [
-      { char: "'", dx: -24, dy: 18, fontPx: 38, rot: 0.08 },
-      { char: '*', dx: 0, dy: 16, fontPx: 42, rot: 0.0 },
-      { char: "'", dx: 24, dy: 18, fontPx: 38, rot: -0.08 },
-      { char: '+', dx: -18, dy: -10, fontPx: 40, rot: 0.04 },
-      { char: '~', dx: 14, dy: -12, fontPx: 40, rot: -0.04 },
-      { char: '*', dx: 0, dy: -32, fontPx: 42, rot: 0.0 },
+      { char: "'", dx: -30, dy: 20, fontPx: 24, rot: 0.08 },
+      { char: '*', dx: -10, dy: 22, fontPx: 26, rot: 0.0 },
+      { char: '+', dx: 12, dy: 20, fontPx: 26, rot: -0.04 },
+      { char: "'", dx: 30, dy: 18, fontPx: 24, rot: -0.08 },
+      { char: '+', dx: -24, dy: -4, fontPx: 26, rot: 0.04 },
+      { char: '*', dx: -2, dy: -6, fontPx: 28, rot: 0.0 },
+      { char: '~', dx: 20, dy: -4, fontPx: 26, rot: -0.04 },
+      { char: ',', dx: -14, dy: -26, fontPx: 24, rot: 0.04 },
+      { char: '*', dx: 4, dy: -28, fontPx: 28, rot: 0.0 },
+      { char: '.', dx: 22, dy: -24, fontPx: 24, rot: -0.04 },
+      { char: '*', dx: 0, dy: -42, fontPx: 26, rot: 0.0 },
     ],
   ];
 
@@ -387,6 +457,7 @@ const SPIRE_VERTEX_SHADER = /* glsl */ `
   attribute vec3 aCardAngles;   // (yaw, pitch, roll)
   attribute vec4 aLayerInfo;    // (heightNorm, radialNorm, glyphIdx, treePhase)
   attribute vec3 aOutwardDir;
+  attribute vec3 aTreeTint;     // Baked per-tree RGB foliage hue/lightness multiplier
 
   uniform float uTime;
   uniform float uWindSpeed;
@@ -398,6 +469,7 @@ const SPIRE_VERTEX_SHADER = /* glsl */ `
   varying float vShadeVar;
   varying vec3 vOutwardDir;
   varying vec3 vWorldPos;
+  varying vec3 vTreeTint;
 
   mat3 rotY(float a) {
     float c = cos(a);
@@ -458,6 +530,7 @@ const SPIRE_VERTEX_SHADER = /* glsl */ `
       vShadeVar = 1.0;
       vOutwardDir = vec3(0.0, 1.0, 0.0);
       vWorldPos = vec3(0.0);
+      vTreeTint = vec3(1.0);
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
       return;
     }
@@ -466,8 +539,10 @@ const SPIRE_VERTEX_SHADER = /* glsl */ `
     vHeightNorm = aLayerInfo.x;
     vRadialNorm = aLayerInfo.y;
     vGlyphIdx = aLayerInfo.z;
-    vShadeVar = 0.88 + 0.24 * fract(sin(aLayerInfo.w * 43.17 + aLocalPos.y * 7.3) * 1943.7);
+    // Per-bough brightness dapple (+/-18%) so layered foliage tiers read with organic depth.
+    vShadeVar = 0.82 + 0.36 * fract(sin(aLayerInfo.w * 43.17 + aLocalPos.y * 7.3 + aLocalPos.x * 3.1) * 1943.7);
     vOutwardDir = aOutwardDir;
+    vTreeTint = aTreeTint;
 
     // Orient radial/crossed card cleanly in tree-local space.
     vec3 localQuad = vec3(position.x * aCardSize.x, position.y * aCardSize.y, 0.0);
@@ -499,6 +574,7 @@ const SPIRE_FRAGMENT_SHADER = /* glsl */ `
   uniform float uGlyphCount;
   uniform vec3 uKeyLightDir;
   uniform vec3 uOverallLightColor;
+  uniform vec3 uAmbientColor;
   uniform float uKeyLightIntensity;
   uniform vec3 uPlayerPos;
   uniform float uPlayerAuraRadius;
@@ -514,71 +590,96 @@ const SPIRE_FRAGMENT_SHADER = /* glsl */ `
   varying float vShadeVar;
   varying vec3 vOutwardDir;
   varying vec3 vWorldPos;
+  varying vec3 vTreeTint;
 
   const vec3 LUMA = vec3(0.299, 0.587, 0.114);
 
   void main() {
     vec2 atlasUv = vec2((vGlyphIdx + vUv.x) / uGlyphCount, vUv.y);
     float a = texture2D(uSpireAtlas, atlasUv).a;
-    float alphaThresh = uUnifiedFoliage > 0.5 ? 0.16 : 0.44;
+    float alphaThresh = uUnifiedFoliage > 0.5 ? 0.16 : 0.36;
     if (a < alphaThresh) discard;
 
-    // 3-plane woodcut value hierarchy driven live by Moon Azimuth / Elevation & Moonlight color:
-    //   Plane 1: Deep cool ink-pine interior core (carves silhouette cleanly against mist)
-    //   Plane 2: Sculpted mid-crown with strong directional moonlit vs shadow-side contrast
-    //   Plane 3: Calligraphic moonlit silver-blue crescent rim wrapping strictly around the moon-facing side
-    float keyStrength = clamp(uKeyLightIntensity / 2.7, 0.42, 1.65);
-    vec3 colMid      = uTreeFoliageColor * mix(vec3(1.0), uOverallLightColor, 0.24) * 1.08;
-    vec3 colInterior = mix(uTreeFoliageColor * 0.09, vec3(0.010, 0.016, 0.024), 0.52);
-    vec3 colShadow   = mix(uTreeFoliageColor * 0.36, vec3(0.022, 0.040, 0.052), 0.34);
-    vec3 colRim      = mix(uTreeFoliageColor * 1.85 + vec3(0.12), uOverallLightColor * 0.94, 0.52);
+    // Lift linear Three.js palette uniforms into rich perceptual display tones so canopies
+    // stay lush and readable across all 5 acts (from midnight pine to noon golden-sage).
+    vec3 baseFoliage = pow(max(uTreeFoliageColor, vec3(0.002)), vec3(0.54)) * vTreeTint;
+    vec3 lightCol    = pow(max(uOverallLightColor, vec3(0.002)), vec3(0.54));
+    vec3 ambFill     = pow(max(uAmbientColor, vec3(0.002)), vec3(0.54));
+
+    float keyStrength = clamp(uKeyLightIntensity / 2.7, 0.52, 1.60);
 
     vec3 outDir = normalize(vOutwardDir);
-    vec3 moonDir = normalize(uKeyLightDir);
-    // Combine full 3D dot with horizontal azimuth alignment so rotating Moon Azimuth
-    // visibly sweeps light and silver crescent rims 360° around every tree crown.
+    vec3 lightDir = normalize(uKeyLightDir);
     vec2 outHoriz = normalize(outDir.xz + vec2(0.0001, 0.0));
-    vec2 moonHoriz = normalize(moonDir.xz + vec2(0.0001, 0.0));
-    float horizAlign = dot(outHoriz, moonHoriz);
-    float fullDot = dot(outDir, moonDir);
-    float dirMix = mix(fullDot, horizAlign, 0.45);
-    float rawLight = smoothstep(-0.48, 0.85, dirMix);
-    // Gentle 4-step woodblock value banding keeps crowns sculpted & painterly rather than smooth plastic.
-    float steppedLight = mix(rawLight, floor(rawLight * 3.5 + 0.5) / 3.5, 0.52);
+    vec2 lightHoriz = normalize(lightDir.xz + vec2(0.0001, 0.0));
+    float horizAlign = dot(outHoriz, lightHoriz);
+    float fullDot = dot(outDir, lightDir);
+    // Blend 3D normal dot with horizontal azimuth alignment so 28°..75° light elevations
+    // all carve rich windward vs leeward canopy volume without flattening at high noon.
+    float dirDot = mix(fullDot, horizAlign, 0.36);
 
-    float radialMix = smoothstep(0.14, 0.90, vRadialNorm);
-    float heightBand = smoothstep(0.04, 0.88, vHeightNorm);
-    float strokeCore = smoothstep(alphaThresh, 0.88, a);
+    // Half-Lambert wrap lighting: wrap = dot(N, L) * 0.5 + 0.5 shaped with pow(wrap, 1.35)
+    // blended with the act's ambient/sky fill so shaded boughs hold rich pine/slate/amber value.
+    float wrap = clamp(dirDot * 0.5 + 0.5, 0.0, 1.0);
+    float halfLambert = pow(wrap, 1.35);
+    float sculptedLight = mix(halfLambert, floor(halfLambert * 4.5 + 0.5) / 4.5, 0.30);
 
-    // Shadow-side drops into deep woodcut ink while moonlit side pops crisply.
-    float shadeField = clamp(radialMix * (0.20 + 0.84 * steppedLight) * (0.52 + 0.54 * heightBand), 0.0, 1.0);
-    vec3 col = mix(colInterior, colShadow, smoothstep(0.06, 0.40, shadeField));
-    col = mix(col, colMid, smoothstep(0.36, 0.80, shadeField));
-    col *= mix(0.84, 1.12, strokeCore) * mix(0.88, 1.06, vUv.y) * vShadeVar;
+    float radialMix = smoothstep(0.12, 0.92, vRadialNorm);
+    float heightBand = smoothstep(0.02, 0.92, vHeightNorm);
+    float strokeCore = smoothstep(alphaThresh, 0.86, a);
 
-    // Crisp calligraphic moonlit crown crescent rim tracking live Moon Azimuth & Elevation.
-    float moonFace = smoothstep(0.12, 0.86, dirMix);
-    float contourWeight = pow(moonFace, 1.38)
-      * smoothstep(0.42, 0.94, vRadialNorm)
-      * (0.36 + 0.64 * heightBand)
-      * clamp(uSilverTreeContour * 1.24 * keyStrength, 0.0, 1.38);
-    col = mix(col, colRim, clamp(contourWeight * 0.92, 0.0, 0.92));
+    // 3-tier canopy value gradient driven by height (yNorm), radial distance, and uKeyLightDir:
+    //   Tier 1: Shaded lower boughs -> deep rich treeFoliageColor * 0.55 blended with ambient fill
+    //   Tier 2: Mid-canopy body     -> full treeFoliageColor with per-bough brightness dapple (±18%)
+    //   Tier 3: Upper crown & lit windward side -> bright lifted foliage + silverTreeContour rim
+    vec3 colLower = mix(baseFoliage * 0.55, baseFoliage * 0.46 + ambFill * 0.24, 0.44);
+    vec3 colMid   = baseFoliage * mix(vec3(1.0), lightCol, 0.24) * 1.06;
+    vec3 colUpper = mix(baseFoliage * 1.42 + lightCol * 0.16, lightCol * 0.96, 0.28);
+    vec3 colRim   = mix(baseFoliage * 1.65 + vec3(0.12), lightCol * 1.02, 0.54);
+
+    float tierCoord = clamp(
+      0.16 + 0.38 * heightBand + 0.52 * sculptedLight * (0.48 + 0.52 * radialMix),
+      0.0,
+      1.0
+    );
+    vec3 col = mix(colLower, colMid, smoothstep(0.08, 0.52, tierCoord));
+    col = mix(col, colUpper, smoothstep(0.50, 0.94, tierCoord));
+    col *= mix(0.88, 1.10, strokeCore) * mix(0.92, 1.06, vUv.y) * vShadeVar;
+
+    // Crisp moonlit/sunlit grazing rim wrapping the upper windward silhouette.
+    float rimFace = smoothstep(0.06, 0.84, dirDot);
+    float contourWeight = pow(rimFace, 1.35)
+      * smoothstep(0.38, 0.94, vRadialNorm)
+      * (0.34 + 0.66 * heightBand)
+      * clamp(uSilverTreeContour * 1.10 * keyStrength, 0.0, 1.25);
+    col = mix(col, colRim, clamp(contourWeight * 0.78, 0.0, 0.78));
 
     // Subtle local player proximity lift on lower skirts when standing near a tree.
     float distP = length(vWorldPos.xz - uPlayerPos.xz);
     float pAura = 1.0 - smoothstep(0.6, max(1.6, uPlayerAuraRadius + 0.8), distP);
     pAura *= pAura * (1.0 - smoothstep(0.15, 0.72, vHeightNorm));
-    col += colMid * pAura * uPlayerAuraIntensity * 0.22;
+    col += colMid * pAura * uPlayerAuraIntensity * 0.20;
 
-    // Hard luma cap <= 0.74 guarantees zero white popping or bloom blowouts.
+    // Enforce clean minimum lit-core floor (>= 0.14 on outer boughs, >= 0.09 on deep interior shadow)
+    // so canopies never collapse to black silhouette cutouts at any light elevation or black-crush.
+    float minFloor = mix(0.098, 0.152, smoothstep(0.24, 0.76, vRadialNorm));
+    float curLuma = dot(col, LUMA);
+    if (curLuma < minFloor) {
+      vec3 floorTint = max(baseFoliage * 0.62 + ambFill * 0.26, vec3(0.05, 0.08, 0.06));
+      float tintLuma = max(dot(floorTint, LUMA), 0.001);
+      vec3 floorCol = floorTint * (minFloor / tintLuma);
+      col = mix(floorCol, col * (minFloor / max(curLuma, 0.001)), smoothstep(0.015, minFloor, curLuma));
+    }
+
+    // Clamp safely <= 1.08 linear luma so grazing rims stay crisp without bloom blowouts.
     float lum = dot(col, LUMA);
-    if (lum > 0.74) {
-      col *= 0.74 / max(lum, 0.0001);
+    if (lum > 1.08) {
+      col *= 1.08 / max(lum, 0.0001);
     }
 
     if (uUnifiedFoliage > 0.5) {
       // Soft-edged canopy silhouette so unified ASCII quantization steps smoothly
-      // from moonlit ridges (F Y T L J \ /) down to sparse dots (.) in deep shadow.
+      // from lit ridges (F Y T L J \ /) down to sparse dots (.) in deep shadow.
       float strokeSoft = smoothstep(0.14, 0.68, a);
       float uvMargin = min(min(vUv.x, 1.0 - vUv.x), min(vUv.y, 1.0 - vUv.y));
       float uvFeather = smoothstep(0.0, 0.16, uvMargin);
@@ -591,15 +692,255 @@ const SPIRE_FRAGMENT_SHADER = /* glsl */ `
 `;
 
 /**
- * Create the dark charred-bark material (`#181c20`) for gnarled blight trees:
+ * Create the procedural bark material for live tree trunks:
+ * - World/object-space vertical fluted bark furrows (`sin(angle * 14.0 + noise)`),
+ * - Subtle vertical mossy/earthy root gradient transitioning to lighter lit bark grain upward,
+ * - High-contrast pale silver-white bark with dark horizontal lenticel dashes for `birch` trunks,
+ * - Half-Lambert wrap lighting (`pow(dot(N, L) * 0.5 + 0.5, 1.35)`) + clean minimum wood floor
+ *   so trunks read as textured wood (`| : r d b`) instead of featureless dark pillars.
+ */
+function createTrunkMaterial(): THREE.MeshStandardMaterial {
+  const mat = new THREE.MeshStandardMaterial({
+    color: 0x4d3a2a,
+    roughness: 0.88,
+    metalness: 0.03,
+    flatShading: true,
+  });
+  applyV2SurfacePatch(mat, {
+    normalKind: 'bark',
+    normalScale: 1.85,
+    isCharacter: false,
+    isTreeCanopy: false,
+  });
+
+  const prevCompile = mat.onBeforeCompile;
+  const prevKey = mat.customProgramCacheKey;
+  mat.customProgramCacheKey = () => `${prevKey.call(mat)}|v22-proc-bark-birch-hl-v1`;
+  mat.onBeforeCompile = (shader, renderer) => {
+    prevCompile.call(mat, shader, renderer);
+
+    shader.vertexShader = shader.vertexShader.replace(
+      '#include <common>',
+      `#include <common>
+      attribute vec4 aTrunkMeta; // (isBirch, treeHash, speciesCode, 0.0)
+      varying vec3 vTrunkLocalPos;
+      varying vec4 vTrunkMeta;`,
+    );
+    shader.vertexShader = shader.vertexShader.replace(
+      '#include <begin_vertex>',
+      `#include <begin_vertex>
+      vTrunkLocalPos = position;
+      vTrunkMeta = aTrunkMeta;`,
+    );
+
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <common>',
+      `#include <common>
+      varying vec3 vTrunkLocalPos;
+      varying vec4 vTrunkMeta;
+      float v22BarkHash(vec2 p) {
+        return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+      }
+      float v22BarkNoise(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        return mix(
+          mix(v22BarkHash(i), v22BarkHash(i + vec2(1.0, 0.0)), f.x),
+          mix(v22BarkHash(i + vec2(0.0, 1.0)), v22BarkHash(i + vec2(1.0, 1.0)), f.x),
+          f.y
+        );
+      }`,
+    );
+
+    // Procedural bark albedo: fluted vertical grain + root moss OR silver-white birch with dark horizontal lenticels.
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <color_fragment>',
+      `#include <color_fragment>
+      {
+        float tAngle = atan(vTrunkLocalPos.z, vTrunkLocalPos.x);
+        float tYNorm = clamp((vTrunkLocalPos.y + 0.18) / 2.53, 0.0, 1.0);
+        float tSeed = vTrunkMeta.y * 17.3;
+        float tNoise = v22BarkNoise(vec2(tAngle * 2.4 + tSeed, vV22WorldPos.y * 1.9 + tSeed * 0.5));
+        float tFineNoise = v22BarkNoise(vec2(tAngle * 6.5 - tSeed, vV22WorldPos.y * 5.2));
+
+        if (vTrunkMeta.x > 0.5) {
+          // Silver Birch: unmistakable pale silver-white bark with dark horizontal lenticel dashes.
+          vec3 birchPaper = mix(vec3(0.58, 0.62, 0.66), vec3(0.76, 0.80, 0.84), tYNorm * 0.65 + tNoise * 0.35);
+          float bandRow = floor((vTrunkLocalPos.y + 1.5) * 9.5 + tSeed);
+          float rowHash = v22BarkHash(vec2(bandRow, vTrunkMeta.y * 31.7));
+          float bandPhase = fract((vTrunkLocalPos.y + 1.5) * 9.5 + rowHash * 0.65);
+          float horizSlice = smoothstep(0.18, 0.34, bandPhase) * (1.0 - smoothstep(0.56, 0.72, bandPhase));
+          float dashSeg = sin(tAngle * 4.0 + rowHash * 25.0 + tNoise * 1.8) * 0.5 + 0.5;
+          float lenticel = horizSlice * smoothstep(0.52, 0.82, dashSeg) * step(0.28, rowHash);
+          // Darker fissured root collar near the base of birch trunks.
+          float rootFissure = smoothstep(0.20, 0.0, tYNorm) * smoothstep(0.32, 0.76, sin(tAngle * 14.0 + tNoise * 3.5) * 0.5 + 0.5);
+          vec3 darkLenticel = vec3(0.036, 0.040, 0.046);
+          diffuseColor.rgb = mix(birchPaper, darkLenticel, clamp(lenticel * 0.88 + rootFissure * 0.65, 0.0, 0.90));
+        } else {
+          // Fluted vertical bark streaks + earthy mossy root base transitioning upward to lighter lit wood grain.
+          float furrow = sin(tAngle * 14.0 + tNoise * 4.2 + tSeed) * 0.5 + 0.5;
+          float microRidge = sin(tAngle * 28.0 + tFineNoise * 3.2 + vTrunkLocalPos.y * 2.4) * 0.5 + 0.5;
+          float grain = furrow * 0.72 + microRidge * 0.28;
+          vec3 baseWood = max(diffuseColor.rgb, vec3(0.055, 0.040, 0.028));
+          vec3 litWood = baseWood * mix(0.68, 1.46, grain) * mix(0.84, 1.28, tYNorm);
+          float rootMoss = smoothstep(0.34, 0.0, tYNorm) * (0.45 + 0.55 * tNoise);
+          vec3 mossTint = mix(vec3(0.06, 0.11, 0.05), vec3(0.11, 0.14, 0.07), tFineNoise);
+          diffuseColor.rgb = mix(litWood, mossTint, clamp(rootMoss * 0.58, 0.0, 0.62));
+        }
+      }`,
+    );
+
+    // Replace harsh dark collapse with Half-Lambert wrap fill + clean minimum wood floor.
+    const trunkWrapSnippet = `
+      {
+        vec3 tWorldN = normalize(vV22WorldNormal);
+        vec3 tLightDir = normalize(uKeyLightDir);
+        float tWrap = clamp(dot(tWorldN, tLightDir) * 0.5 + 0.5, 0.0, 1.0);
+        float tHalfLambert = pow(tWrap, 1.35);
+        vec3 tAmbFill = mix(uAmbientTintColor, vec3(0.14, 0.18, 0.22), 0.35);
+        vec3 tWrapBounce = diffuseColor.rgb * (
+          tAmbFill * (0.42 + 0.58 * tHalfLambert) +
+          uOverallLightColor * (0.28 * tHalfLambert)
+        );
+        vec3 tCol = max(outgoingLight, vec3(0.0)) * 0.72 + tWrapBounce;
+
+        // Clean minimum lit-wood floor (>= 0.10 crevices, >= 0.15 outer lit ridges; higher for silver birch)
+        // so trunks never collapse to pitch-black pillars under high shadowBlackCrush.
+        float tMinLuma = vTrunkMeta.x > 0.5
+          ? mix(0.18, 0.34, tHalfLambert)
+          : mix(0.095, 0.155, tHalfLambert);
+        float tCurLuma = dot(tCol, vec3(0.299, 0.587, 0.114));
+        if (tCurLuma < tMinLuma) {
+          vec3 tFloorHue = max(diffuseColor.rgb + tAmbFill * 0.14, vec3(0.07, 0.06, 0.05));
+          float tHueL = max(dot(tFloorHue, vec3(0.299, 0.587, 0.114)), 0.001);
+          tCol = mix(tFloorHue * (tMinLuma / tHueL), tCol * (tMinLuma / max(tCurLuma, 0.001)), smoothstep(0.01, tMinLuma, tCurLuma));
+        }
+        float tCap = vTrunkMeta.x > 0.5 ? 1.02 : 0.92;
+        float tOutL = dot(tCol, vec3(0.299, 0.587, 0.114));
+        if (tOutL > tCap) {
+          tCol *= tCap / max(tOutL, 0.001);
+        }
+        outgoingLight = tCol;
+      }
+    `;
+    if (shader.fragmentShader.includes('#include <opaque_fragment>')) {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <opaque_fragment>',
+        `${trunkWrapSnippet}\n#include <opaque_fragment>`,
+      );
+    }
+  };
+  mat.needsUpdate = true;
+  return mat;
+}
+
+/**
+ * Create the lit mid-tone volumetric canopy core material rendered in `worldRT` underneath the
+ * crisp ASCII leaf cards: uses Half-Lambert wrap lighting (`pow(wrap, 1.35)`), 3-tier vertical
+ * bough gradient, per-tree `instanceColor` tinting, and a clean minimum lit-core floor so gaps
+ * between leaf cards show rich volumetric foliage rather than a black cone.
+ */
+function createCoreMaterial(): THREE.MeshStandardMaterial {
+  const mat = new THREE.MeshStandardMaterial({
+    color: 0x2c5c3e,
+    roughness: 0.94,
+    metalness: 0.0,
+    flatShading: true,
+  });
+
+  mat.customProgramCacheKey = () => 'v22-canopy-core-halflambert-v1';
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uKeyLightDir = V2_SURFACE_UNIFORMS.uKeyLightDir;
+    shader.uniforms.uOverallLightColor = V2_SURFACE_UNIFORMS.uOverallLightColor;
+    shader.uniforms.uAmbientTintColor = V2_SURFACE_UNIFORMS.uAmbientTintColor;
+
+    shader.vertexShader = shader.vertexShader.replace(
+      '#include <common>',
+      `#include <common>
+      varying vec3 vCoreLocalPos;
+      varying vec3 vCoreWorldNormal;`,
+    );
+    shader.vertexShader = shader.vertexShader.replace(
+      '#include <beginnormal_vertex>',
+      `#include <beginnormal_vertex>
+      vec3 coreNormLocal = objectNormal;
+      #ifdef USE_INSTANCING
+        coreNormLocal = mat3( instanceMatrix ) * coreNormLocal;
+      #endif
+      vCoreWorldNormal = normalize( mat3( modelMatrix ) * coreNormLocal );`,
+    );
+    shader.vertexShader = shader.vertexShader.replace(
+      '#include <begin_vertex>',
+      `#include <begin_vertex>
+      vCoreLocalPos = position;`,
+    );
+
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <common>',
+      `#include <common>
+      varying vec3 vCoreLocalPos;
+      varying vec3 vCoreWorldNormal;
+      uniform vec3 uKeyLightDir;
+      uniform vec3 uOverallLightColor;
+      uniform vec3 uAmbientTintColor;`,
+    );
+
+    const coreWrapSnippet = `
+      {
+        vec3 cNorm = normalize(vCoreWorldNormal);
+        vec3 cLightDir = normalize(uKeyLightDir);
+        float cWrap = clamp(dot(cNorm, cLightDir) * 0.5 + 0.5, 0.0, 1.0);
+        float cHalfLambert = pow(cWrap, 1.35);
+        float cYNorm = clamp((vCoreLocalPos.y - 1.15) / 4.25, 0.0, 1.0);
+
+        // 3-tier canopy mass shading: shaded lower boughs (0.55x) -> mid-canopy -> sunlit crown.
+        float cTierMul = mix(0.55, 1.24, cYNorm * 0.55 + cHalfLambert * 0.45);
+        vec3 cAmb = mix(uAmbientTintColor, vec3(0.16, 0.22, 0.20), 0.36);
+        vec3 cBase = max(diffuseColor.rgb, vec3(0.035, 0.058, 0.042));
+        vec3 cLit = cBase * (
+          cAmb * (0.48 + 0.52 * cHalfLambert) +
+          uOverallLightColor * (0.44 * cHalfLambert)
+        ) * cTierMul;
+        vec3 cCol = max(outgoingLight, vec3(0.0)) * 0.38 + cLit;
+
+        // Enforce clean minimum lit-core floor (>= 0.09 interior/lower, >= 0.14 sunlit outer mass)
+        // so the inner canopy volume reads as volumetric foliage rather than a black silhouette.
+        float cMinFloor = mix(0.095, 0.145, cHalfLambert * 0.65 + cYNorm * 0.35);
+        float cLuma = dot(cCol, vec3(0.299, 0.587, 0.114));
+        if (cLuma < cMinFloor) {
+          vec3 cFloorHue = max(cBase + cAmb * 0.18, vec3(0.05, 0.08, 0.06));
+          float cHueL = max(dot(cFloorHue, vec3(0.299, 0.587, 0.114)), 0.001);
+          cCol = mix(cFloorHue * (cMinFloor / cHueL), cCol * (cMinFloor / max(cLuma, 0.001)), smoothstep(0.01, cMinFloor, cLuma));
+        }
+        float cOutL = dot(cCol, vec3(0.299, 0.587, 0.114));
+        if (cOutL > 0.72) {
+          cCol *= 0.72 / max(cOutL, 0.001);
+        }
+        outgoingLight = cCol;
+      }
+    `;
+    if (shader.fragmentShader.includes('#include <opaque_fragment>')) {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <opaque_fragment>',
+        `${coreWrapSnippet}\n#include <opaque_fragment>`,
+      );
+    }
+  };
+  mat.needsUpdate = true;
+  return mat;
+}
+
+/**
+ * Create the dark-ash gnarled deadwood material for `wilted` blight trees:
  * uses `ProceduralNormals.ts` (`bark`), `vertexColors: true` for branch-fork crevice AO,
- * faint silver grazing rim highlight, and a strict V2.2 highlight shoulder cap (`<= 0.65` luma)
- * so blight trees read as sculptural dark-slate skeletons instead of solid white shapes.
+ * Half-Lambert wrap lighting, procedural twisted ash-bark grain, sparse pale-lichen &
+ * warm-ember knot accents, silver grazing rim, and readable ash-wood floor (`>= 0.095..0.14`).
  */
 function createBlightDeadwoodMaterial(): THREE.MeshStandardMaterial {
   const mat = new THREE.MeshStandardMaterial({
-    color: 0x181c20,
-    roughness: 0.90,
+    color: 0x3b3e42,
+    roughness: 0.88,
     metalness: 0.04,
     flatShading: true,
     vertexColors: true,
@@ -613,23 +954,71 @@ function createBlightDeadwoodMaterial(): THREE.MeshStandardMaterial {
 
   const prevCompile = mat.onBeforeCompile;
   const prevKey = mat.customProgramCacheKey;
-  mat.customProgramCacheKey = () => `${prevKey.call(mat)}|v22-blight-deadwood-cap065`;
+  mat.customProgramCacheKey = () => `${prevKey.call(mat)}|v22-blight-deadwood-hl-lichen-v2`;
   mat.onBeforeCompile = (shader, renderer) => {
     prevCompile.call(mat, shader, renderer);
+
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <common>',
+      `#include <common>
+      float v22BlightHash(vec2 p) {
+        return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+      }
+      float v22BlightNoise(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        return mix(
+          mix(v22BlightHash(i), v22BlightHash(i + vec2(1.0, 0.0)), f.x),
+          mix(v22BlightHash(i + vec2(0.0, 1.0)), v22BlightHash(i + vec2(1.0, 1.0)), f.x),
+          f.y
+        );
+      }`,
+    );
+
     const blightSnippet = `
       {
-        vec3 barkCol = max(outgoingLight, vec3(0.0));
-        // Moon-facing silver moonlight grazing rim along crooked branch silhouettes.
+        vec3 bWorldN = normalize(vV22WorldNormal);
+        vec3 bLightDir = normalize(uKeyLightDir);
+        float bWrap = clamp(dot(bWorldN, bLightDir) * 0.5 + 0.5, 0.0, 1.0);
+        float bHalfLambert = pow(bWrap, 1.35);
+
+        // Procedural twisted dark-ash bark furrows in world space.
+        float bNoise = v22BlightNoise(vV22WorldPos.xz * 1.65 + vec2(vV22WorldPos.y * 0.85, -vV22WorldPos.y * 0.55));
+        float bGrain = sin((vV22WorldPos.x * 7.0 + vV22WorldPos.z * 7.0) + vV22WorldPos.y * 2.6 + bNoise * 4.5) * 0.5 + 0.5;
+        vec3 ashBase = max(diffuseColor.rgb, vec3(0.065, 0.068, 0.074)) * mix(0.76, 1.34, bGrain);
+        vec3 ashAmb = mix(uAmbientTintColor, vec3(0.16, 0.19, 0.22), 0.40);
+        vec3 barkCol = max(outgoingLight, vec3(0.0)) * 0.68
+          + ashBase * (ashAmb * (0.45 + 0.55 * bHalfLambert) + uOverallLightColor * (0.28 * bHalfLambert));
+
+        // Sparse pale-sage lichen flecks on upward branch shoulders & faint ember knots on upper deadwood.
+        float patchN = v22BlightNoise(vV22WorldPos.xz * 2.8 + vec2(vV22WorldPos.y * 2.4, 3.1));
+        float lichenMask = smoothstep(0.68, 0.84, patchN) * smoothstep(0.32, 0.72, bWorldN.y) * smoothstep(0.65, 2.2, vV22WorldPos.y);
+        vec3 lichenCol = vec3(0.28, 0.36, 0.30) * (0.65 + 0.55 * bHalfLambert);
+        barkCol = mix(barkCol, lichenCol, lichenMask * 0.72);
+
+        float emberN = v22BlightNoise(vV22WorldPos.xz * 4.4 - vec2(vV22WorldPos.y * 3.8, -7.2));
+        float emberMask = smoothstep(0.84, 0.94, emberN) * smoothstep(1.35, 3.0, vV22WorldPos.y);
+        barkCol += vec3(0.62, 0.26, 0.07) * emberMask * 0.52;
+
+        // Moonlit/sunlit silver grazing rim along crooked branch silhouettes.
         float blightNdotV = clamp(abs(dot(normalize(nonPerturbedNormal), geometryViewDir)), 0.0, 1.0);
-        float blightMoonFace = smoothstep(-0.12, 0.82, dot(normalize(vV22WorldNormal), normalize(uKeyLightDir)));
-        float silverRim = pow(1.0 - blightNdotV, 2.2) * (0.04 + 0.24 * blightMoonFace);
+        float blightMoonFace = smoothstep(-0.18, 0.82, dot(bWorldN, bLightDir));
+        float silverRim = pow(1.0 - blightNdotV, 2.1) * (0.05 + 0.26 * blightMoonFace);
         barkCol += mix(vec3(0.68, 0.78, 0.88), uOverallLightColor, 0.5) * silverRim;
-        // Readable dark-slate shadow floor + strict highlight shoulder cap (<= 0.65 linear luma).
-        barkCol = max(barkCol, vec3(0.011, 0.013, 0.016));
-        barkCol = barkCol / (vec3(1.0) + barkCol * 0.68);
+
+        // Clean readable dark-ash shadow floor (>= 0.095 crevices, >= 0.14 outer limbs) + shoulder cap (<= 0.76).
+        float bMinFloor = mix(0.095, 0.142, bHalfLambert);
+        float bCurL = dot(barkCol, vec3(0.299, 0.587, 0.114));
+        if (bCurL < bMinFloor) {
+          vec3 bFloorHue = max(ashBase + ashAmb * 0.16, vec3(0.075, 0.080, 0.088));
+          float bHueL = max(dot(bFloorHue, vec3(0.299, 0.587, 0.114)), 0.001);
+          barkCol = mix(bFloorHue * (bMinFloor / bHueL), barkCol * (bMinFloor / max(bCurL, 0.001)), smoothstep(0.01, bMinFloor, bCurL));
+        }
+        barkCol = barkCol / (vec3(1.0) + barkCol * 0.52);
         float barkLuma = dot(barkCol, vec3(0.299, 0.587, 0.114));
-        if (barkLuma > 0.65) {
-          barkCol *= 0.65 / max(barkLuma, 0.001);
+        if (barkLuma > 0.76) {
+          barkCol *= 0.76 / max(barkLuma, 0.001);
         }
         outgoingLight = barkCol;
       }
@@ -662,12 +1051,13 @@ export class ForestLayer implements IRenderLayer {
   private readonly spireAtlasCount: number;
   private readonly trunkGeo: THREE.BufferGeometry;
   private readonly skirtGeo: THREE.ConeGeometry;
-  private readonly coreGeo: THREE.ConeGeometry;
+  private readonly coreGeo: THREE.BufferGeometry;
   private readonly trunkMat: THREE.MeshStandardMaterial;
   private readonly skirtMat: THREE.MeshStandardMaterial;
   private readonly coreMat: THREE.MeshStandardMaterial;
   private readonly blightMat: THREE.MeshStandardMaterial;
   private readonly canopyMaterial: THREE.ShaderMaterial;
+  private readonly ashFallbackColor = new THREE.Color(0x464b52);
 
   private blightMesh: THREE.Mesh | null = null;
   private blightGeo: THREE.BufferGeometry | null = null;
@@ -687,52 +1077,51 @@ export class ForestLayer implements IRenderLayer {
     this.spireAtlas = atlas.texture;
     this.spireAtlasCount = atlas.count;
 
-    // Shared World-ASCII trunk with subtle flared root-buttress profile, shadow skirt, and dark inner core.
+    // Shared World-ASCII trunk with flared root-buttress profile and procedural bark furrows.
     this.trunkGeo = new THREE.LatheGeometry(
       [
-        new THREE.Vector2(0.42, -0.18),
-        new THREE.Vector2(0.34, 0.06),
-        new THREE.Vector2(0.24, 0.42),
-        new THREE.Vector2(0.19, 1.05),
-        new THREE.Vector2(0.13, 1.88),
-        new THREE.Vector2(0.08, 2.35),
+        new THREE.Vector2(0.44, -0.18),
+        new THREE.Vector2(0.35, 0.08),
+        new THREE.Vector2(0.24, 0.44),
+        new THREE.Vector2(0.19, 1.08),
+        new THREE.Vector2(0.14, 1.88),
+        new THREE.Vector2(0.08, 2.38),
       ],
       7,
     );
     this.trunkGeo.computeVertexNormals();
 
-    this.skirtGeo = new THREE.ConeGeometry(0.76, 0.22, 9);
-    this.skirtGeo.translate(0, 0.08, 0);
+    this.skirtGeo = new THREE.ConeGeometry(0.72, 0.20, 9);
+    this.skirtGeo.translate(0, 0.07, 0);
 
-    this.coreGeo = new THREE.ConeGeometry(0.46, 4.35, 7);
-    this.coreGeo.translate(0, 3.45, 0);
+    // Organic softly stepped volumetric canopy mass rendered underneath ASCII leaf cards
+    // (replaces the harsh geometric black cone with a lit mid-tone volumetric crown core).
+    this.coreGeo = new THREE.LatheGeometry(
+      [
+        new THREE.Vector2(0.04, 1.20),
+        new THREE.Vector2(0.56, 1.55),
+        new THREE.Vector2(0.42, 2.10),
+        new THREE.Vector2(0.54, 2.55),
+        new THREE.Vector2(0.38, 3.25),
+        new THREE.Vector2(0.44, 3.72),
+        new THREE.Vector2(0.28, 4.45),
+        new THREE.Vector2(0.14, 5.05),
+        new THREE.Vector2(0.02, 5.45),
+      ],
+      7,
+    );
+    this.coreGeo.computeVertexNormals();
 
-    this.trunkMat = new THREE.MeshStandardMaterial({
-      color: 0x3b2a1e,
-      roughness: 0.9,
-      metalness: 0.03,
-      flatShading: true,
-    });
-    applyV2SurfacePatch(this.trunkMat, {
-      normalKind: 'bark',
-      normalScale: 1.85,
-      isCharacter: false,
-      isTreeCanopy: false,
-    });
+    this.trunkMat = createTrunkMaterial();
 
     this.skirtMat = new THREE.MeshStandardMaterial({
-      color: 0x060c09,
-      roughness: 0.98,
+      color: 0x1e261c,
+      roughness: 0.96,
       metalness: 0.0,
       flatShading: true,
     });
 
-    this.coreMat = new THREE.MeshStandardMaterial({
-      color: 0x040d08,
-      roughness: 0.95,
-      metalness: 0.0,
-      flatShading: true,
-    });
+    this.coreMat = createCoreMaterial();
 
     this.blightMat = createBlightDeadwoodMaterial();
 
@@ -754,6 +1143,7 @@ export class ForestLayer implements IRenderLayer {
         uWindSpeed: { value: config.windSpeed },
         uKeyLightDir: { value: keyDir },
         uOverallLightColor: { value: new THREE.Color(config.overallLightColor) },
+        uAmbientColor: V2_SURFACE_UNIFORMS.uAmbientTintColor,
         uKeyLightIntensity: { value: config.keyLightIntensity },
         uPlayerPos: { value: new THREE.Vector3(0, 0, 0) },
         uPlayerAuraRadius: { value: config.playerAuraRadius },
@@ -793,8 +1183,11 @@ export class ForestLayer implements IRenderLayer {
     this.canopyMaterial.uniforms.uUnifiedFoliage.value = config.asciiUnifiedFoliage ? 1.0 : 0.0;
   }
 
-  public setLightingColors(overall: THREE.Color): void {
+  public setLightingColors(overall: THREE.Color, ambient?: THREE.Color): void {
     (this.canopyMaterial.uniforms.uOverallLightColor.value as THREE.Color).copy(overall);
+    if (ambient) {
+      (this.canopyMaterial.uniforms.uAmbientColor.value as THREE.Color).copy(ambient);
+    }
   }
 
   public setKeyLightDir(dir: THREE.Vector3): void {
@@ -805,9 +1198,9 @@ export class ForestLayer implements IRenderLayer {
   public setTreeColors(foliageHex: string, barkHex: string): void {
     const foliageCol = this.canopyMaterial.uniforms.uTreeFoliageColor.value as THREE.Color;
     foliageCol.set(foliageHex);
-    this.coreMat.color.copy(foliageCol).multiplyScalar(0.18);
+    this.coreMat.color.copy(foliageCol).multiplyScalar(0.86);
     this.trunkMat.color.set(barkHex);
-    this.blightMat.color.set(barkHex).multiplyScalar(0.75);
+    this.blightMat.color.set(barkHex).lerp(this.ashFallbackColor, 0.44);
   }
 
   public update(ctx: FrameContext): void {
@@ -869,8 +1262,15 @@ export class ForestLayer implements IRenderLayer {
       sz: number;
       coreSx: number;
       coreSy: number;
+      coreSz: number;
       rotY: number;
+      leanX: number;
+      leanZ: number;
       kind: TreeKind;
+      hash: number;
+      tintR: number;
+      tintG: number;
+      tintB: number;
     }> = [];
     const origins: number[] = [];
     const treeHeights: number[] = [];
@@ -879,6 +1279,7 @@ export class ForestLayer implements IRenderLayer {
     const cardAngles: number[] = [];
     const layerInfos: number[] = [];
     const outwardDirs: number[] = [];
+    const treeTints: number[] = [];
 
     const pushCard = (
       ox: number,
@@ -900,6 +1301,9 @@ export class ForestLayer implements IRenderLayer {
       dirX: number,
       dirY: number,
       dirZ: number,
+      tintR: number,
+      tintG: number,
+      tintB: number,
     ): void => {
       origins.push(ox, oy, oz);
       treeHeights.push(treeH);
@@ -909,6 +1313,98 @@ export class ForestLayer implements IRenderLayer {
       layerInfos.push(heightNorm, radialNorm, glyphIdx, treePhase);
       const len = Math.hypot(dirX, dirY, dirZ) || 1;
       outwardDirs.push(dirX / len, dirY / len, dirZ / len);
+      treeTints.push(tintR, tintG, tintB);
+    };
+
+    // Deterministic per-tree hue, saturation & lightness variation (±15% brightness;
+    // cool blue-spruce vs warm mossy-olive vs muted russet/golden-sage accents tuned to act palette).
+    const computeFoliageTint = (
+      kind: TreeKind,
+      h1: number,
+      h2: number,
+      h3: number,
+    ): readonly [number, number, number] => {
+      const bright = 0.85 + h3 * 0.30; // ±15% lightness variance
+      let tr: number;
+      let tg: number;
+      let tb: number;
+      if (kind === 'pine') {
+        // Cool blue-spruce -> rich pine -> warm mossy-olive
+        if (h1 < 0.42) {
+          tr = 0.85 + h2 * 0.08;
+          tg = 0.98 + h2 * 0.06;
+          tb = 1.14 + h2 * 0.08;
+        } else if (h1 < 0.78) {
+          tr = 0.94 + h2 * 0.08;
+          tg = 1.03 + h2 * 0.05;
+          tb = 0.95 + h2 * 0.08;
+        } else {
+          tr = 1.10 + h2 * 0.06;
+          tg = 1.04 + h2 * 0.05;
+          tb = 0.84 + h2 * 0.06;
+        }
+      } else if (kind === 'cypress') {
+        // Noble blue-spruce -> deep slate-emerald -> warm golden-sage
+        if (h1 < 0.50) {
+          tr = 0.84 + h2 * 0.08;
+          tg = 0.97 + h2 * 0.06;
+          tb = 1.13 + h2 * 0.07;
+        } else if (h1 < 0.82) {
+          tr = 0.95 + h2 * 0.07;
+          tg = 1.02 + h2 * 0.05;
+          tb = 1.02 + h2 * 0.06;
+        } else {
+          tr = 1.10 + h2 * 0.06;
+          tg = 1.03 + h2 * 0.05;
+          tb = 0.85 + h2 * 0.05;
+        }
+      } else if (kind === 'oak') {
+        // Warm mossy-olive -> muted russet/golden-sage -> lush forest
+        if (h1 < 0.45) {
+          tr = 1.10 + h2 * 0.08;
+          tg = 1.05 + h2 * 0.05;
+          tb = 0.84 + h2 * 0.06;
+        } else if (h1 < 0.76) {
+          tr = 1.18 + h2 * 0.07;
+          tg = 0.98 + h2 * 0.06;
+          tb = 0.78 + h2 * 0.06;
+        } else {
+          tr = 0.93 + h2 * 0.07;
+          tg = 1.05 + h2 * 0.05;
+          tb = 0.91 + h2 * 0.07;
+        }
+      } else if (kind === 'willow') {
+        // Soft mossy-sage -> cool misty blue-willow -> warm pale sage
+        if (h1 < 0.45) {
+          tr = 1.01 + h2 * 0.07;
+          tg = 1.07 + h2 * 0.05;
+          tb = 0.89 + h2 * 0.06;
+        } else if (h1 < 0.78) {
+          tr = 0.89 + h2 * 0.07;
+          tg = 1.04 + h2 * 0.05;
+          tb = 1.08 + h2 * 0.07;
+        } else {
+          tr = 1.12 + h2 * 0.06;
+          tg = 1.08 + h2 * 0.04;
+          tb = 0.85 + h2 * 0.06;
+        }
+      } else {
+        // Birch: bright sunlit golden-sage / dappled silver-lime
+        if (h1 < 0.50) {
+          tr = 1.12 + h2 * 0.07;
+          tg = 1.14 + h2 * 0.06;
+          tb = 0.90 + h2 * 0.06;
+        } else if (h1 < 0.82) {
+          tr = 1.04 + h2 * 0.06;
+          tg = 1.12 + h2 * 0.05;
+          tb = 1.04 + h2 * 0.06;
+        } else {
+          tr = 1.18 + h2 * 0.06;
+          tg = 1.07 + h2 * 0.05;
+          tb = 0.82 + h2 * 0.05;
+        }
+      }
+      return [tr * bright, tg * bright, tb * bright];
     };
 
     const blightPieces: THREE.BufferGeometry[] = [];
@@ -923,15 +1419,31 @@ export class ForestLayer implements IRenderLayer {
       const scale = p.scale ?? 1.0;
       const baseY = p.elevation ?? 0;
 
+      // Deterministic per-tree hashes so every tree has distinct tint, lean, and asymmetric crown proportions.
+      const h1 = Math.abs(Math.sin(p.worldX * 12.9898 + p.worldY * 78.233 + tIdx * 1.37) * 43758.5453) % 1;
+      const h2 = Math.abs(Math.sin(p.worldX * 39.346 + p.worldY * 11.135 + tIdx * 2.91) * 28461.2193) % 1;
+      const h3 = Math.abs(Math.sin(p.worldX * 73.156 + p.worldY * 52.235 + tIdx * 4.19) * 19731.7311) % 1;
+
+      // Organic per-tree trunk lean (±5°..8°, i.e. 0.087..0.140 rad) unless explicitly specified.
+      const hasExplicitLean = p.leanX !== undefined || p.leanZ !== undefined;
+      const leanMag = 0.087 + h3 * 0.052;
+      const leanAzim = h2 * Math.PI * 2;
+      const leanX = hasExplicitLean ? (p.leanX ?? 0) : Math.cos(leanAzim) * leanMag;
+      const leanZ = hasExplicitLean ? (p.leanZ ?? 0) : Math.sin(leanAzim) * leanMag;
+
+      // Asymmetric crown X/Z stretch (0.85x..1.20x) so adjacent crowns never share identical footprints.
+      const stretchX = 0.85 + h1 * 0.35;
+      const stretchZ = 0.85 + h2 * 0.35;
+
       if (p.kind === 'wilted') {
         const seed = Math.round(p.worldX * 73856093) ^ Math.round(p.worldY * 19349663) ^ (tIdx * 83492791);
         const geo = buildGnarledBlightTreeGeometry(seed);
         const yaw = ((Math.abs(seed) % 360) * Math.PI) / 180;
         blightPos.set(p.worldX, baseY, -p.worldY);
-        // Apply world-space lean around Z/X after random trunk yaw so Deadwood Tunnel trees arch over the track.
-        blightEuler.set(p.leanX ?? 0, yaw, p.leanZ ?? 0, 'ZXY');
+        // Apply world-space lean around Z/X after random trunk yaw so trees arch naturally.
+        blightEuler.set(leanX, yaw, leanZ, 'ZXY');
         blightQuat.setFromEuler(blightEuler);
-        blightScale.setScalar(scale);
+        blightScale.set(scale * stretchX, scale * (0.94 + h3 * 0.14), scale * stretchZ);
         blightMat4.compose(blightPos, blightQuat, blightScale);
         geo.applyMatrix4(blightMat4);
         blightPieces.push(geo);
@@ -944,40 +1456,57 @@ export class ForestLayer implements IRenderLayer {
         continue;
       }
 
-      // Deterministic per-tree hash so each tree has natural height/slenderness & card twist.
-      const h1 = Math.abs(Math.sin(p.worldX * 12.9898 + p.worldY * 78.233 + tIdx * 1.37) * 43758.5453) % 1;
-      const h2 = Math.abs(Math.sin(p.worldX * 39.346 + p.worldY * 11.135 + tIdx * 2.91) * 28461.2193) % 1;
       const kind = p.kind;
+      const [tintR, tintG, tintB] = computeFoliageTint(kind, h1, h2, h3);
       const widthMul =
         kind === 'oak'
-          ? 1.44 + h1 * 0.14
+          ? 1.56 + h1 * 0.16
           : kind === 'willow'
-            ? 1.52 + h1 * 0.16
+            ? 1.62 + h1 * 0.18
             : kind === 'cypress'
-              ? 0.66 + h1 * 0.08
+              ? 0.56 + h1 * 0.08
               : kind === 'birch'
-                ? 0.92 + h1 * 0.14
-                : 0.96 + h1 * 0.12;
+                ? 0.88 + h1 * 0.14
+                : 1.02 + h1 * 0.14;
       const heightMul =
         kind === 'cypress'
-          ? 1.38 + (h2 - 0.5) * 0.16
+          ? 1.48 + (h2 - 0.5) * 0.18
           : kind === 'oak'
-            ? 0.90 + (h2 - 0.5) * 0.12
+            ? 0.88 + (h2 - 0.5) * 0.12
             : kind === 'willow'
               ? 0.94 + (h2 - 0.5) * 0.12
               : kind === 'birch'
-                ? 1.14 + (h2 - 0.5) * 0.16
-                : 1.08 + (h2 - 0.5) * 0.16;
+                ? 1.18 + (h2 - 0.5) * 0.16
+                : 1.10 + (h2 - 0.5) * 0.16;
       const trunkScaleXZ =
-        kind === 'oak' ? 1.32 : kind === 'willow' ? 1.18 : kind === 'birch' ? 0.66 : kind === 'cypress' ? 0.82 : 1.0;
+        kind === 'oak' ? 1.38 : kind === 'willow' ? 1.16 : kind === 'birch' ? 0.58 : kind === 'cypress' ? 0.76 : 0.98;
       const treePhase = h1 * Math.PI * 2;
 
       const isAncient = scale >= 1.55;
       const ancientTrunkBoost = isAncient ? 1.18 : 1.0;
-      const ancientCoreWBoost = isAncient ? 1.24 : 1.0;
-      const ancientCoreHBoost = isAncient ? 1.08 : 1.0;
+      const ancientCoreWBoost = isAncient ? 1.20 : 1.0;
+      const ancientCoreHBoost = isAncient ? 1.06 : 1.0;
 
-      // 1. Record transform for instanced World-ASCII trunk, dark base shadow skirt, and opaque inner core.
+      const coreWidthScale =
+        kind === 'oak'
+          ? 1.34
+          : kind === 'willow'
+            ? 1.24
+            : kind === 'cypress'
+              ? 0.82
+              : kind === 'birch'
+                ? 0.72
+                : 0.96;
+      const coreHeightScale =
+        kind === 'oak'
+          ? 0.74
+          : kind === 'willow'
+            ? 0.76
+            : kind === 'birch'
+              ? 0.82
+              : 0.96;
+
+      // 1. Record transform for instanced World-ASCII trunk, mossy root skirt, and lit mid-tone inner core.
       spireTrees.push({
         x: p.worldX,
         y: baseY,
@@ -985,10 +1514,17 @@ export class ForestLayer implements IRenderLayer {
         sx: scale * trunkScaleXZ * ancientTrunkBoost,
         sy: scale * heightMul,
         sz: scale * trunkScaleXZ * ancientTrunkBoost,
-        coreSx: scale * widthMul * (kind === 'oak' || kind === 'willow' ? 1.25 : 0.95) * ancientCoreWBoost,
-        coreSy: scale * heightMul * (kind === 'oak' || kind === 'willow' ? 0.72 : 1.0) * ancientCoreHBoost,
+        coreSx: scale * widthMul * coreWidthScale * ancientCoreWBoost * stretchX,
+        coreSy: scale * heightMul * coreHeightScale * ancientCoreHBoost,
+        coreSz: scale * widthMul * coreWidthScale * ancientCoreWBoost * stretchZ,
         rotY: treePhase,
+        leanX,
+        leanZ,
         kind,
+        hash: h3,
+        tintR,
+        tintG,
+        tintB,
       });
 
       this.colliders.push({
@@ -1001,227 +1537,344 @@ export class ForestLayer implements IRenderLayer {
       });
 
       // 2. Species-distinct ASCII foliage canopy geometry (all batched into 1 instanced draw call).
+      //    Tighter leaf-card scale (~0.70x-0.74x) packed into stepped, cohesive bough tiers.
       const ox = p.worldX;
       const oy = baseY;
       const oz = -p.worldY;
       const totalHeight = 5.75 * scale * heightMul;
       const cullHeight = totalHeight + 0.65 * scale * heightMul;
       const canopyStart =
-        (kind === 'willow' ? 0.95 : kind === 'oak' ? 1.48 : kind === 'birch' ? 1.68 : 1.18) * scale * heightMul;
+        (kind === 'willow' ? 1.10 : kind === 'oak' ? 1.66 : kind === 'birch' ? 2.02 : kind === 'cypress' ? 0.98 : 1.18) *
+        scale *
+        heightMul;
       const canopySpan = totalHeight - canopyStart;
-      const baseRadius = 1.08 * scale * widthMul * (isAncient ? 1.12 : 1.0);
+      const baseRadius = 1.06 * scale * widthMul * (isAncient ? 1.12 : 1.0);
 
-      if (kind === 'oak' || kind === 'birch') {
-        // Broadleaf Oak (wide spreading dome, cells 6-7) & Silver Birch (airy multi-tuft cloud, cells 10-11).
-        const isBirch = kind === 'birch';
-        const glyphA = isBirch ? 10 : 6;
-        const glyphB = isBirch ? 11 : 7;
-        const tiers = (isBirch ? 6 : 7) + (isAncient ? 2 : 0);
+      // Helper applying consistent per-tree lean & asymmetric X/Z crown stretch to each leaf card.
+      const sinLeanX = Math.sin(leanX);
+      const sinLeanZ = Math.sin(leanZ);
+      const cosLean = Math.cos(Math.hypot(leanX, leanZ));
+      const emitCard = (
+        rawLx: number,
+        rawLy: number,
+        rawLz: number,
+        w: number,
+        h: number,
+        yaw: number,
+        pitch: number,
+        roll: number,
+        heightNorm: number,
+        radialNorm: number,
+        glyphIdx: number,
+        phaseVal: number,
+        dirX: number,
+        dirY: number,
+        dirZ: number,
+      ): void => {
+        const sx = rawLx * stretchX - sinLeanZ * rawLy;
+        const sy = rawLy * cosLean;
+        const sz = rawLz * stretchZ + sinLeanX * rawLy;
+        pushCard(
+          ox, oy, oz, cullHeight,
+          sx, sy, sz,
+          w, h,
+          yaw, pitch, roll,
+          heightNorm, radialNorm, glyphIdx, phaseVal,
+          dirX, dirY, dirZ,
+          tintR, tintG, tintB,
+        );
+      };
+
+      if (kind === 'oak') {
+        // Broad, gnarled multi-lobed spreading oak crown (cells 6-7) with thick exposed lower trunk/boughs.
+        const tiers = 7 + (isAncient ? 2 : 0);
+        // 3 asymmetric crown lobes radiating from the trunk fork so silhouette reads gnarled & multi-lobed.
+        const lobeCount = 3;
+        for (let lobe = 0; lobe < lobeCount; lobe++) {
+          const lobeAng = treePhase + (lobe / lobeCount) * Math.PI * 2 + (h2 - 0.5) * 0.45;
+          const lobeReach = baseRadius * (0.34 + 0.14 * ((lobe + tIdx) % 2));
+          const lobeCx = Math.cos(lobeAng) * lobeReach;
+          const lobeCz = Math.sin(lobeAng) * lobeReach;
+          const lobeYOff = (lobe === 0 ? 0.18 : lobe === 1 ? -0.10 : 0.04) * canopySpan;
+          const lobeR = baseRadius * (0.58 + 0.10 * (lobe % 2));
+
+          for (let sub = 0; sub < 3; sub++) {
+            const st = sub / 2;
+            const ly = canopyStart + canopySpan * (0.28 + st * 0.46) + lobeYOff;
+            const ringR = lobeR * (0.86 - st * 0.24);
+            const ringCount = sub === 2 ? 4 : 5;
+            const cardW = Math.max(0.62, ringR * 0.84);
+            const cardH = 0.72 * scale * heightMul;
+            for (let c = 0; c < ringCount; c++) {
+              const ang = lobeAng + sub * 0.75 + (c / ringCount) * Math.PI * 2;
+              const r = sub === 2 ? ringR * 0.36 : ringR * (0.78 + 0.24 * (((c * 3 + sub) % 4) / 3));
+              const lx = lobeCx + Math.cos(ang) * r;
+              const lz = lobeCz + Math.sin(ang) * r;
+              const outX = Math.cos(ang) * 0.8 + Math.cos(lobeAng) * 0.35;
+              const outZ = Math.sin(ang) * 0.8 + Math.sin(lobeAng) * 0.35;
+              emitCard(
+                lx, ly, lz,
+                cardW, cardH,
+                Math.atan2(lx, lz),
+                sub === 2 ? -0.44 : -0.22 - st * 0.12,
+                (c % 2 === 0 ? 1 : -1) * 0.10,
+                Math.min(1, Math.max(0, (ly - canopyStart) / Math.max(0.1, canopySpan))),
+                0.72 + 0.28 * (r / Math.max(0.2, lobeR)),
+                (lobe + sub + c) % 2 === 0 ? 6 : 7,
+                treePhase + lobe * 1.1 + c * 0.37,
+                outX, 0.38 + st * 0.44, outZ,
+              );
+            }
+          }
+        }
+        // Central gnarled crown dome bridging the lobes.
         for (let tier = 0; tier < tiers; tier++) {
           const t = tier / (tiers - 1);
           const ly = canopyStart + t * canopySpan;
-          // Rounded broadleaf dome profile: fullest around mid-crown (t ~ 0.45), rounded top.
-          const dome = Math.sin(Math.min(1, 0.22 + t * 0.78) * Math.PI);
-          const tierRadius = Math.max(0.22 * scale, baseRadius * (0.42 + 0.76 * dome));
-          const tierTwist = treePhase + tier * 1.18;
-          const ringCount = (tier === tiers - 1 ? 4 : isBirch ? 5 : 6) + (isAncient ? 2 : 0);
-          const cardW = Math.max(0.86, tierRadius * (isBirch ? 1.05 : 1.16));
-          const cardH = (isBirch ? 0.92 : 1.04) * scale * heightMul;
+          const dome = Math.sin(Math.min(1, 0.20 + t * 0.80) * Math.PI);
+          const tierRadius = Math.max(0.20 * scale, baseRadius * (0.34 + 0.56 * dome));
+          const ringCount = tier === tiers - 1 ? 4 : 5;
+          const cardW = Math.max(0.60, tierRadius * 0.82);
+          const cardH = 0.72 * scale * heightMul;
+          for (let c = 0; c < ringCount; c++) {
+            const ang = treePhase + tier * 1.15 + (c / ringCount) * Math.PI * 2;
+            const r = tier === tiers - 1 ? tierRadius * 0.30 : tierRadius * 0.64;
+            const lx = Math.cos(ang) * r;
+            const lz = Math.sin(ang) * r;
+            emitCard(
+              lx, ly, lz,
+              cardW, cardH,
+              Math.atan2(lx, lz),
+              tier === tiers - 1 ? -0.46 : -0.18,
+              (c % 2 === 0 ? 1 : -1) * 0.08,
+              t,
+              0.42 + 0.44 * dome,
+              (tier + c) % 2 === 0 ? 6 : 7,
+              treePhase + tier * 0.61 + c * 0.43,
+              Math.cos(ang), 0.50 + t * 0.42, Math.sin(ang),
+            );
+          }
+        }
+      } else if (kind === 'birch') {
+        // Silver Birch: tall slender white trunk prominently exposed below airy, bright dappled upper sprays (cells 10-11).
+        const tiers = 7 + (isAncient ? 2 : 0);
+        for (let tier = 0; tier < tiers; tier++) {
+          const t = tier / (tiers - 1);
+          const ly = canopyStart + t * canopySpan;
+          // Graceful tapered oval birch crown with delicate offset sprays.
+          const oval = Math.sin(Math.min(1, 0.16 + t * 0.84) * Math.PI);
+          const tierRadius = Math.max(0.18 * scale, baseRadius * (0.28 + 0.72 * oval));
+          const tierTwist = treePhase + tier * 1.24;
+          const ringCount = (tier === tiers - 1 ? 4 : 6) + (isAncient ? 1 : 0);
+          // Tighter delicate leaf-card scale (~0.68x) so birch foliage reads as fine dappled leaves.
+          const cardW = Math.max(0.54, tierRadius * 0.74);
+          const cardH = 0.64 * scale * heightMul;
 
           for (let c = 0; c < ringCount; c++) {
             const ang = tierTwist + (c / ringCount) * Math.PI * 2;
-            const jitterR = 0.80 + 0.28 * (((c * 3 + tier) % 5) / 4);
-            const r = tier === tiers - 1 ? tierRadius * 0.35 : tierRadius * jitterR;
+            const jitterR = 0.74 + 0.34 * (((c * 3 + tier) % 5) / 4);
+            const r = tier === tiers - 1 ? tierRadius * 0.30 : tierRadius * jitterR;
             const lx = Math.cos(ang) * r;
             const lz = Math.sin(ang) * r;
-            const yaw = Math.atan2(lx, lz);
-            const pitch = tier === tiers - 1 ? -0.45 : -0.22 - t * 0.14;
-            const roll = (c % 2 === 0 ? 1 : -1) * 0.10;
-            const glyph = (tier + c) % 2 === 0 ? glyphA : glyphB;
-            pushCard(
-              ox, oy, oz, cullHeight,
+            const glyph = t > 0.55 || (tier + c) % 2 === 1 ? 11 : 10;
+            emitCard(
               lx, ly, lz,
               cardW, cardH,
-              yaw, pitch, roll,
+              Math.atan2(lx, lz),
+              tier === tiers - 1 ? -0.38 : -0.18 - t * 0.14,
+              (c % 2 === 0 ? 1 : -1) * 0.12,
               t,
-              0.72 + 0.28 * jitterR,
+              0.68 + 0.30 * jitterR,
               glyph,
-              treePhase + c * 0.41,
-              Math.cos(ang),
-              0.42 + t * 0.45,
-              Math.sin(ang),
+              treePhase + tier * 0.52 + c * 0.41,
+              Math.cos(ang), 0.46 + t * 0.44, Math.sin(ang),
             );
           }
 
-          // Inner shadow-leaf cluster for dense oak volume.
-          if (!isBirch && tier >= 1 && tier <= tiers - 2) {
+          // Light inner crown dapple tufts so canopy feels airy yet cohesive over the white trunk.
+          if (tier >= 1 && tier <= tiers - 2) {
             for (let c = 0; c < 3; c++) {
-              const ang = tierTwist + 0.65 + (c / 3) * Math.PI * 2;
-              const r = tierRadius * 0.42;
-              pushCard(
-                ox, oy, oz, cullHeight,
-                Math.cos(ang) * r, ly - 0.10 * scale, Math.sin(ang) * r,
-                cardW * 0.9, cardH * 0.92,
-                ang, -0.14, 0,
-                t, 0.28 + t * 0.18,
-                glyphA,
-                treePhase + c * 0.77,
-                Math.cos(ang) * 0.7, 0.35, Math.sin(ang) * 0.7,
+              const ang = tierTwist + 0.72 + (c / 3) * Math.PI * 2;
+              const r = tierRadius * 0.38;
+              emitCard(
+                Math.cos(ang) * r, ly - 0.06 * scale, Math.sin(ang) * r,
+                cardW * 0.88, cardH * 0.88,
+                ang, -0.12, 0,
+                t, 0.32 + t * 0.22,
+                10,
+                treePhase + c * 0.73,
+                Math.cos(ang) * 0.7, 0.44, Math.sin(ang) * 0.7,
               );
             }
           }
         }
       } else if (kind === 'willow') {
-        // Weeping Willow: rounded umbrella crown + long cascading vertical curtain fronds (cells 8-9).
-        const crownTopY = canopyStart + canopySpan * 0.88;
+        // Weeping Willow: wide umbrella crown + long cascading vertical frond curtains (cells 8-9).
+        const crownTopY = canopyStart + canopySpan * 0.90;
         const crownMidY = canopyStart + canopySpan * 0.56;
-        // 1. Upper umbrella bough dome (3 tiers)
-        for (let tier = 0; tier < 3; tier++) {
-          const t = tier / 2;
+        // 1. Wide umbrella dome (4 tight tiers)
+        for (let tier = 0; tier < 4; tier++) {
+          const t = tier / 3;
           const ly = crownMidY + t * (crownTopY - crownMidY);
-          const tierR = baseRadius * (1.0 - t * 0.38);
-          const count = tier === 2 ? 4 : 6;
+          const tierR = baseRadius * (1.06 - t * 0.46);
+          const count = tier === 3 ? 5 : 7;
+          const cardW = Math.max(0.64, tierR * 0.80);
+          const cardH = 0.74 * scale * heightMul;
           for (let c = 0; c < count; c++) {
-            const ang = treePhase + tier * 0.9 + (c / count) * Math.PI * 2;
-            const r = tier === 2 ? tierR * 0.32 : tierR * 0.84;
-            pushCard(
-              ox, oy, oz, cullHeight,
-              Math.cos(ang) * r, ly, Math.sin(ang) * r,
-              Math.max(0.95, tierR * 1.15), 1.05 * scale,
-              Math.atan2(Math.cos(ang), Math.sin(ang)), -0.32, 0,
-              0.68 + t * 0.32, 0.75 + t * 0.2,
+            const ang = treePhase + tier * 0.88 + (c / count) * Math.PI * 2;
+            const r = tier === 3 ? tierR * 0.30 : tierR * (0.78 + 0.16 * (c % 2));
+            const lx = Math.cos(ang) * r;
+            const lz = Math.sin(ang) * r;
+            emitCard(
+              lx, ly, lz,
+              cardW, cardH,
+              Math.atan2(lx, lz), -0.34, 0,
+              0.66 + t * 0.34, 0.72 + t * 0.24,
               9,
-              treePhase + c * 0.35,
+              treePhase + tier * 0.45 + c * 0.35,
               Math.cos(ang), 0.62, Math.sin(ang),
             );
           }
         }
-        // 2. Cascading vertical weeping frond curtains draping down around the umbrella rim
-        const frondCount = 9;
+        // 2. Long cascading vertical weeping frond curtains draping down in 3 overlapping tiers
+        const frondCount = 12 + (isAncient ? 3 : 0);
         for (let c = 0; c < frondCount; c++) {
           const ang = treePhase + (c / frondCount) * Math.PI * 2;
-          const drapeR = baseRadius * (0.86 + 0.16 * ((c * 3) % 4) / 3);
+          const drapeR = baseRadius * (0.84 + 0.18 * (((c * 3) % 4) / 3));
           const lx = Math.cos(ang) * drapeR;
           const lz = Math.sin(ang) * drapeR;
           const yaw = Math.atan2(lx, lz);
-          // Upper curtain segment
-          pushCard(
-            ox, oy, oz, cullHeight,
-            lx, canopyStart + canopySpan * 0.44, lz,
-            0.96 * scale * widthMul * 0.72, 1.55 * scale * heightMul,
-            yaw, -0.05, 0,
-            0.55, 0.88,
-            c % 2 === 0 ? 8 : 9,
+          const frondW = 0.68 * scale * widthMul * 0.52;
+          // Upper curtain shoulder
+          emitCard(
+            lx * 0.94, canopyStart + canopySpan * 0.50, lz * 0.94,
+            frondW * 1.06, 1.12 * scale * heightMul,
+            yaw, -0.06, 0,
+            0.54, 0.84,
+            c % 2 === 0 ? 9 : 8,
             treePhase + c * 0.53,
-            Math.cos(ang), 0.25, Math.sin(ang),
+            Math.cos(ang), 0.30, Math.sin(ang),
           );
-          // Lower trailing curtain tips swaying gently near ground
-          pushCard(
-            ox, oy, oz, cullHeight,
-            lx * 1.05, canopyStart + canopySpan * 0.15, lz * 1.05,
-            0.92 * scale * widthMul * 0.68, 1.38 * scale * heightMul,
-            yaw, 0.04, 0,
-            0.78, 0.94,
+          // Mid hanging curtain
+          emitCard(
+            lx, canopyStart + canopySpan * 0.22, lz,
+            frondW, 1.18 * scale * heightMul,
+            yaw, 0.01, 0,
+            0.68, 0.92,
             8,
-            treePhase + c * 0.53 + 0.4,
-            Math.cos(ang), 0.15, Math.sin(ang),
+            treePhase + c * 0.53 + 0.28,
+            Math.cos(ang), 0.18, Math.sin(ang),
+          );
+          // Lower trailing curtain tips sweeping near ground
+          emitCard(
+            lx * 1.04, canopyStart * 0.48 + canopySpan * 0.02, lz * 1.04,
+            frondW * 0.92, 1.04 * scale * heightMul,
+            yaw, 0.05, 0,
+            0.84, 0.96,
+            8,
+            treePhase + c * 0.53 + 0.55,
+            Math.cos(ang), 0.12, Math.sin(ang),
           );
         }
       } else {
-        // Conifer Pine & Tall Flame Cypress spires (cells 0-5).
+        // Conifer Pine (notched horizontal bough shelves -> crisp spire) & Flame Cypress (tall narrow vertical column).
         const isCypress = kind === 'cypress';
-        const tiers = (isCypress ? 10 : 9) + (isAncient ? 3 : 0);
+        const tiers = (isCypress ? 12 : 11) + (isAncient ? 3 : 0);
         for (let tier = 0; tier < tiers; tier++) {
           const t = tier / (tiers - 1); // 0 = lower boughs, 1 = spire apex
           const ly = canopyStart + t * canopySpan;
-          const profile = isCypress
-            ? Math.pow(1.0 - t, 0.62) * (0.78 + 0.34 * Math.sin(Math.min(1, t * 1.65) * Math.PI))
-            : Math.pow(1.0 - t, 0.78) * (0.86 + 0.24 * Math.sin(Math.min(1, t * 2.2) * Math.PI));
+
+          // Distinct silhouette profiles:
+          // - Cypress: slender vertical flame swelling gently around t = 0.28 then tapering narrowly.
+          // - Pine: pronounced notched horizontal bough shelves (4-5 projecting whorls with clear recesses).
+          let profile: number;
+          if (isCypress) {
+            profile = Math.pow(1.0 - t, 0.58) * (0.72 + 0.38 * Math.sin(Math.min(1, 0.12 + t * 1.35) * Math.PI));
+          } else {
+            const shelfCycle = (t * 4.6) % 1.0;
+            const shelfNotch = 0.66 + 0.44 * (1.0 - shelfCycle); // broad lower shelf edge -> notched waist
+            profile = Math.pow(1.0 - t, 0.72) * shelfNotch;
+          }
           const tierRadius = Math.max(0.08 * scale, baseRadius * profile);
-          const tierTwist = treePhase + tier * 0.92;
+          const tierTwist = treePhase + tier * 0.96;
 
           if (tier >= tiers - 2) {
-            const crownCards = 3;
-            const cardW = (tier === tiers - 1 ? 0.62 : 0.86) * scale * widthMul;
-            const cardH = (tier === tiers - 1 ? 1.12 : 1.05) * scale * heightMul;
+            const crownCards = 4;
+            const cardW = (tier === tiers - 1 ? 0.44 : 0.62) * scale * widthMul;
+            const cardH = (tier === tiers - 1 ? 0.84 : 0.78) * scale * heightMul;
             const glyph = tier === tiers - 1 ? 5 : 4;
             for (let c = 0; c < crownCards; c++) {
               const ang = tierTwist + (c / crownCards) * Math.PI;
-              const rOff = tier === tiers - 1 ? 0.04 * scale : tierRadius * 0.35;
+              const rOff = tier === tiers - 1 ? 0.03 * scale : tierRadius * 0.34;
               const lx = Math.cos(ang) * rOff;
               const lz = Math.sin(ang) * rOff;
-              pushCard(
-                ox, oy, oz, cullHeight,
+              emitCard(
                 lx, ly, lz,
                 cardW, cardH,
                 ang + Math.PI * 0.5,
                 0.04,
-                (c - 1) * 0.04,
+                (c - 1.5) * 0.03,
                 t,
                 0.78 + t * 0.22,
                 glyph,
                 treePhase + c * 0.4,
-                Math.cos(ang) * 0.6,
-                0.75,
-                Math.sin(ang) * 0.6,
+                Math.cos(ang) * 0.6, 0.78, Math.sin(ang) * 0.6,
               );
             }
             continue;
           }
 
-          const outerCount = (isCypress ? 5 : tier < 4 ? 6 : 5) + (isAncient ? 2 : 0);
-          const outerCardW = Math.max(0.64, tierRadius * 1.18) * (0.94 + 0.12 * ((tier + tIdx) % 2));
-          const outerCardH = (0.92 + (1.0 - t) * 0.26) * scale * heightMul;
-          const glyphBase = isCypress ? (tier >= 4 ? 4 : 2) : tier >= 5 ? 4 : (tier + tIdx) % 4;
+          const outerCount = (isCypress ? 6 : tier < 5 ? 7 : 6) + (isAncient ? 2 : 0);
+          // Tighter leaf-card scale (~0.70x-0.74x) packed closely into cohesive stepped tiers.
+          const outerCardW = Math.max(0.46, tierRadius * (isCypress ? 0.96 : 0.86)) * (0.94 + 0.12 * ((tier + tIdx) % 2));
+          const outerCardH = (isCypress ? 0.72 : 0.66 + (1.0 - t) * 0.18) * scale * heightMul;
+          const glyphBase = isCypress ? (tier >= 5 ? 4 : 2) : tier >= 7 ? 4 : (tier + tIdx) % 4;
 
           for (let c = 0; c < outerCount; c++) {
             const ang = tierTwist + (c / outerCount) * Math.PI * 2;
-            const jitterR = 0.86 + 0.18 * (((c * 3 + tier) % 5) / 4);
+            const jitterR = isCypress
+              ? 0.88 + 0.14 * (((c * 3 + tier) % 4) / 3)
+              : 0.84 + 0.22 * (((c * 3 + tier) % 5) / 4);
             const r = tierRadius * jitterR;
             const lx = Math.cos(ang) * r;
             const lz = Math.sin(ang) * r;
             const yaw = Math.atan2(lx, lz);
-            const pitch = isCypress ? -0.08 : -0.18 - (1.0 - t) * 0.08;
-            const roll = ((c % 2 === 0 ? 1 : -1) * 0.07);
-            const glyph = tier >= 5 ? 4 : (glyphBase + c) % 4;
+            // Pines sweep flatter outward like notched horizontal bough shelves; cypress stays upright.
+            const pitch = isCypress ? -0.05 : -0.26 - (1.0 - t) * 0.10;
+            const roll = (c % 2 === 0 ? 1 : -1) * 0.07;
+            const glyph = tier >= 7 ? 4 : isCypress ? (c % 2 === 0 ? 2 : 4) : (glyphBase + c) % 4;
 
-            pushCard(
-              ox, oy, oz, cullHeight,
+            emitCard(
               lx, ly, lz,
               outerCardW, outerCardH,
               yaw, pitch, roll,
               t,
-              0.78 + 0.22 * jitterR,
+              0.76 + 0.24 * jitterR,
               glyph,
-              treePhase + c * 0.37,
-              Math.cos(ang),
-              0.34 + t * 0.28,
-              Math.sin(ang),
+              treePhase + tier * 0.41 + c * 0.37,
+              Math.cos(ang), isCypress ? 0.30 + t * 0.24 : 0.42 + t * 0.30, Math.sin(ang),
             );
           }
 
-          if (tier < 6) {
+          if (tier < tiers - 3) {
             const innerCount = 3;
             const innerR = tierRadius * 0.46;
-            const innerW = Math.max(0.54, tierRadius * 1.05);
-            const innerH = outerCardH * 0.94;
+            const innerW = Math.max(0.42, tierRadius * 0.78);
+            const innerH = outerCardH * 0.92;
             for (let c = 0; c < innerCount; c++) {
               const ang = tierTwist + 0.52 + (c / innerCount) * Math.PI * 2;
               const lx = Math.cos(ang) * innerR;
               const lz = Math.sin(ang) * innerR;
               const yaw = Math.atan2(lx, lz);
-              pushCard(
-                ox, oy, oz, cullHeight,
-                lx, ly - 0.08 * scale, lz,
+              emitCard(
+                lx, ly - 0.07 * scale, lz,
                 innerW, innerH,
-                yaw, -0.10, 0.0,
+                yaw, isCypress ? -0.04 : -0.14, 0.0,
                 t,
-                0.24 + t * 0.14,
-                (c + tier) % 4,
+                0.28 + t * 0.16,
+                isCypress ? 2 : (c + tier) % 4,
                 treePhase + c * 0.71,
-                Math.cos(ang) * 0.7,
-                0.25,
-                Math.sin(ang) * 0.7,
+                Math.cos(ang) * 0.7, 0.28, Math.sin(ang) * 0.7,
               );
             }
           }
@@ -1245,9 +1898,21 @@ export class ForestLayer implements IRenderLayer {
       }
     }
 
-    // Build 3 instanced meshes (trunks, base shadow skirts, dark opaque inner cores) in worldScene.
+    // Build 3 instanced meshes (trunks, mossy base skirts, lit volumetric inner cores) in worldScene.
     if (spireTrees.length > 0) {
       const count = spireTrees.length;
+      const trunkMeta = new Float32Array(count * 4);
+      for (let i = 0; i < count; i++) {
+        const st = spireTrees[i];
+        const off = i * 4;
+        trunkMeta[off + 0] = st.kind === 'birch' ? 1.0 : 0.0;
+        trunkMeta[off + 1] = st.hash;
+        trunkMeta[off + 2] =
+          st.kind === 'oak' ? 1.0 : st.kind === 'willow' ? 2.0 : st.kind === 'cypress' ? 3.0 : 0.0;
+        trunkMeta[off + 3] = 0.0;
+      }
+      this.trunkGeo.setAttribute('aTrunkMeta', new THREE.InstancedBufferAttribute(trunkMeta, 4));
+
       const trunkMesh = new THREE.InstancedMesh(this.trunkGeo, this.trunkMat, count);
       trunkMesh.castShadow = true;
       trunkMesh.receiveShadow = true;
@@ -1264,36 +1929,40 @@ export class ForestLayer implements IRenderLayer {
       coreMesh.frustumCulled = false;
 
       const dummy = new THREE.Object3D();
-      const birchTint = new THREE.Color(0xdbe2e8);
-      const oakTint = new THREE.Color(0x8c7764);
-      const defaultTint = new THREE.Color(0xffffff);
+      const tintScratch = new THREE.Color();
+      const oakBarkTint = new THREE.Color(0xa68e74);
+      const willowBarkTint = new THREE.Color(0x948c78);
+      const defaultBarkTint = new THREE.Color(0xffffff);
       for (let i = 0; i < count; i++) {
         const st = spireTrees[i];
         dummy.position.set(st.x, st.y, st.z);
         dummy.scale.set(st.sx, st.sy, st.sz);
 
-        dummy.rotation.set(0, st.rotY, 0);
+        dummy.rotation.set(st.leanX, st.rotY, st.leanZ, 'ZXY');
         dummy.updateMatrix();
         trunkMesh.setMatrixAt(i, dummy.matrix);
         trunkMesh.setColorAt(
           i,
-          st.kind === 'birch' ? birchTint : st.kind === 'oak' ? oakTint : defaultTint,
+          st.kind === 'oak' ? oakBarkTint : st.kind === 'willow' ? willowBarkTint : defaultBarkTint,
         );
 
-        dummy.rotation.set(0, 0, 0);
-        dummy.scale.set(st.coreSx, st.sy, st.coreSx);
+        dummy.rotation.set(0, 0, 0, 'XYZ');
+        dummy.scale.set(st.coreSx * 0.72, st.sy, st.coreSz * 0.72);
         dummy.updateMatrix();
         skirtMesh.setMatrixAt(i, dummy.matrix);
 
-        dummy.rotation.set(0, st.rotY * 0.7, 0);
-        dummy.scale.set(st.coreSx, st.coreSy, st.coreSx);
+        dummy.rotation.set(st.leanX, st.rotY * 0.7, st.leanZ, 'ZXY');
+        dummy.scale.set(st.coreSx, st.coreSy, st.coreSz);
         dummy.updateMatrix();
         coreMesh.setMatrixAt(i, dummy.matrix);
+        tintScratch.setRGB(st.tintR, st.tintG, st.tintB);
+        coreMesh.setColorAt(i, tintScratch);
       }
       trunkMesh.instanceMatrix.needsUpdate = true;
       if (trunkMesh.instanceColor) trunkMesh.instanceColor.needsUpdate = true;
       skirtMesh.instanceMatrix.needsUpdate = true;
       coreMesh.instanceMatrix.needsUpdate = true;
+      if (coreMesh.instanceColor) coreMesh.instanceColor.needsUpdate = true;
 
       this.trunkInstanced = trunkMesh;
       this.skirtInstanced = skirtMesh;
@@ -1316,6 +1985,7 @@ export class ForestLayer implements IRenderLayer {
     geo.setAttribute('aCardAngles', new THREE.InstancedBufferAttribute(new Float32Array(cardAngles), 3));
     geo.setAttribute('aLayerInfo', new THREE.InstancedBufferAttribute(new Float32Array(layerInfos), 4));
     geo.setAttribute('aOutwardDir', new THREE.InstancedBufferAttribute(new Float32Array(outwardDirs), 3));
+    geo.setAttribute('aTreeTint', new THREE.InstancedBufferAttribute(new Float32Array(treeTints), 3));
     geo.instanceCount = instanceCount;
 
     const mesh = new THREE.Mesh(geo, this.canopyMaterial);
@@ -1335,7 +2005,7 @@ function seededRand(seed: number): () => number {
   };
 }
 
-/** Generates a sparse perimeter forest ring for custom/legacy maps */
+/** Generates a sparse perimeter forest ring for custom/legacy maps with rich multi-species mix */
 export function generateRiversideForest(terrain: TerrainGrid, seed = 42): TreePlacement[] {
   const rand = seededRand(seed);
   const placements: TreePlacement[] = [];
@@ -1361,13 +2031,20 @@ export function generateRiversideForest(terrain: TerrainGrid, seed = 42): TreePl
     if (isBlocked(x, y)) continue;
 
     const roll = rand();
+    const nearWater = terrain.getRiverSDF(x, y) < 5.5;
     let kind: TreeKind;
-    if (y > 14 && roll < 0.45) {
+    if (nearWater && roll < 0.36) {
+      kind = 'willow';
+    } else if (y > 14 && roll < 0.28) {
       kind = 'wilted';
-    } else if (roll < 0.62) {
+    } else if (roll < 0.44) {
       kind = 'pine';
-    } else if (roll < 0.9) {
+    } else if (roll < 0.66) {
+      kind = 'birch';
+    } else if (roll < 0.84) {
       kind = 'oak';
+    } else if (roll < 0.94) {
+      kind = 'cypress';
     } else {
       kind = 'wilted';
     }

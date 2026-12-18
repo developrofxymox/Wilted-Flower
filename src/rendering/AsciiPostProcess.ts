@@ -1025,9 +1025,12 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
     // 6B. TYPOGRAPHIC \ | / SPIRE TREE CANOPY (Level 1 depth-tested over world & chars)
     //     When uUnifiedFoliage > 0.5, quantize spire canopies into the locked monospace
     //     uWorldCell grid using Row 10 cascading foliage letters with subtle wind flicker.
+    //     Softened shadowBlackCrush (0.35x) keeps foliage volumetric even in high-crush acts.
     // ------------------------------------------------------------
     float canopyAlpha = 0.0;
     if (uHasCanopy > 0.5) {
+      float canopyCrush = uShadowBlackCrush * 0.35;
+      float canopyExpScale = mix(1.0, clamp(expScale, 0.80, 1.32), 0.60);
       if (uUnifiedFoliage > 0.5) {
         vec2 tOff = wCellSize * 0.24;
         vec4 tSC = texture2D(uCanopyTex, clampPx(wBase));
@@ -1044,12 +1047,13 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
             tS1.rgb * tS1.a +
             tS2.rgb * tS2.a +
             tS3.rgb * tS3.a
-          ) / max(tAlphaSum, 0.0001)) * mix(1.0, expScale, 0.80);
+          ) / max(tAlphaSum, 0.0001)) * canopyExpScale;
           float tL = dot(tAvg, LUMA);
           // Smooth density-and-luminance gradient: moonlit canopy ridges -> F Y T L J,
           // mid boughs -> r v | \ /, deep shadow & soft outer edges -> ; ' , .
           float tEdgeGrad = smoothstep(0.07, 0.62, tCov);
-          float tBaseMapped = pow(clamp(tL / 0.54, 0.0, 1.0), 0.62) * (0.28 + 0.72 * tEdgeGrad);
+          float tLAdj = max(0.0, tL - canopyCrush * 0.40);
+          float tBaseMapped = pow(clamp(tLAdj / max(0.24, 0.62 - canopyCrush * 0.40), 0.0, 1.0), 0.62) * (0.34 + 0.66 * tEdgeGrad);
 
           vec2 tCellId = floor((wBase - uWorldOriginPx) / wCellSize);
           float tHash = staticHash(tCellId);
@@ -1060,7 +1064,7 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
             tHash * 6.28318
           );
           float tJitterAmt = (uAsciiStyleMode == 4) ? max(0.12, uAsciiGlyphJitter) : 0.12;
-          float tMapped = clamp(tBaseMapped + tWind * 0.07 + (tHash - 0.5) * tJitterAmt, 0.0, 1.0);
+          float tMapped = clamp(tBaseMapped + tWind * 0.07 + (tHash - 0.5) * tJitterAmt, 0.05, 1.0);
           tMapped = quantizeTone(tMapped, activeToneSteps);
 
           vec2 tGlyphUv = wCellUv;
@@ -1070,19 +1074,20 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
           }
           float tGlyph = tPadMask * sampleFoliageGlyph(tMapped, tGlyphUv, wCellSize, uGlyphSmoothing * 0.28);
 
-          vec3 canopyBacking = mix(vec3(0.006, 0.011, 0.010), uBgColor * 0.70, 0.45);
+          vec3 canopyBacking = mix(max(tAvg * 0.34, vec3(0.024, 0.036, 0.030)), uBgColor * 0.65, 0.32);
           vec3 tInk = max(
-            tAvg * (1.36 + max(0.0, tWind) * 0.08),
-            vec3(0.032, 0.052, 0.044) * smoothstep(0.02, 0.26, tMapped)
+            tAvg * (1.28 + max(0.0, tWind) * 0.08),
+            vec3(0.068, 0.095, 0.078) * smoothstep(0.02, 0.24, tMapped)
           );
           float tInkL = dot(tInk, LUMA);
-          if (tInkL > 0.88) tInk *= 0.88 / max(tInkL, 0.0001);
+          if (tInkL > 1.04) tInk *= 1.04 / max(tInkL, 0.0001);
 
           vec3 canopyCellCol = mix(canopyBacking, tInk, tGlyph);
           if (uOuterEdgeDarkening > 0.01) {
-            float cDepthSeam = evalDepthSeam(uCanopyDepthTex, wBase, wCellSize, 0.016);
-            float cSeamMix = cDepthSeam * clamp(uOuterEdgeDarkening * 0.86, 0.0, 0.90);
-            canopyCellCol = mix(canopyCellCol, vec3(0.003, 0.006, 0.008), cSeamMix);
+            float cDepthSeam = evalDepthSeam(uCanopyDepthTex, wBase, wCellSize, 0.024);
+            float cSeamMix = cDepthSeam * clamp(uOuterEdgeDarkening * 0.40, 0.0, 0.44);
+            vec3 seamTone = max(canopyCellCol * 0.42, vec3(0.022, 0.032, 0.028));
+            canopyCellCol = mix(canopyCellCol, seamTone, cSeamMix);
           }
           canopyAlpha = smoothstep(0.07, 0.40, tCov);
           comp = mix(comp, canopyCellCol, canopyAlpha);
@@ -1090,14 +1095,22 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
       } else {
         vec4 canopySample = texture2D(uCanopyTex, vUv);
         canopyAlpha = canopySample.a;
-        vec3 canopyExp = canopySample.rgb * mix(1.0, expScale, 0.80);
+        vec3 canopyExp = canopySample.rgb * canopyExpScale;
         float cExpL = dot(canopyExp, LUMA);
+        if (canopyCrush > 0.001 && canopyAlpha > 0.05) {
+          // Softened shadowBlackCrush (0.35x) deepens extreme canopy crevices slightly
+          // while preserving volumetric foliage color even in Act V (0.225 crush).
+          float cCrushGain = mix(0.72, 1.0, smoothstep(canopyCrush * 0.40, canopyCrush * 1.65, cExpL));
+          canopyExp *= cCrushGain;
+          cExpL = dot(canopyExp, LUMA);
+        }
         if (cExpL > 1.08) canopyExp *= 1.08 / max(cExpL, 0.0001);
         if (canopyAlpha > 0.05 && uOuterEdgeDarkening > 0.01) {
           vec2 canopyStep = max(vec2(2.0), wCellSize * 0.65);
-          float cDepthSeam = evalDepthSeam(uCanopyDepthTex, gl_FragCoord.xy, canopyStep, 0.016);
-          float cSeamMix = cDepthSeam * clamp(uOuterEdgeDarkening * 0.88, 0.0, 0.92);
-          canopyExp = mix(canopyExp, vec3(0.003, 0.007, 0.009), cSeamMix);
+          float cDepthSeam = evalDepthSeam(uCanopyDepthTex, gl_FragCoord.xy, canopyStep, 0.024);
+          float cSeamMix = cDepthSeam * clamp(uOuterEdgeDarkening * 0.42, 0.0, 0.46);
+          vec3 seamTone = max(canopyExp * 0.42, vec3(0.022, 0.032, 0.028));
+          canopyExp = mix(canopyExp, seamTone, cSeamMix);
         }
         comp = mix(comp, canopyExp, canopyAlpha);
       }

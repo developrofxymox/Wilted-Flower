@@ -649,6 +649,7 @@ function pickRuinKind(weights: RuinKitWeights, rand: () => number): RuinPadKind 
 }
 
 interface ValleyTreeOpts {
+  levelIndex: number;
   config: Level1GenConfig;
   blightTreeRatio: number;
   resolution: number;
@@ -675,6 +676,7 @@ interface ValleyTreeOpts {
  */
 function generateValleyTrees(opts: ValleyTreeOpts): TreePlacement[] {
   const {
+    levelIndex,
     config,
     blightTreeRatio,
     resolution,
@@ -881,26 +883,68 @@ function generateValleyTrees(opts: ValleyTreeOpts): TreePlacement[] {
     }
 
     const blight = sampleChannel(wx, wy, 1);
-    const effectiveBlightProb = clamp(blightTreeRatio + blight * 0.18, 0, 0.92);
+    // Keep Act II's orchard unmistakably blighted while reserving ~40-48% living willows/pines/birches
+    // so every grove vista mixes 3-4 biome-appropriate species cleanly.
+    const baseBlight = levelIndex === 2 ? Math.min(blightTreeRatio, 0.52) : blightTreeRatio;
+    const effectiveBlightProb = clamp(baseBlight + blight * (levelIndex === 2 ? 0.10 : 0.16), 0, 0.72);
     const roll = rand();
     let kind: TreeKind;
     if (roll < effectiveBlightProb) {
       kind = 'wilted';
     } else {
       const rem = (roll - effectiveBlightProb) / Math.max(0.05, 1 - effectiveBlightProb);
-      const nearWater = h < 0.72 && elevNorm < 0.28;
-      if (nearWater && rem < 0.44) {
-        kind = 'willow';
-      } else if (wallBoost > 0.35 && rem < 0.30) {
-        kind = 'cypress';
-      } else if (maturity > 0.56 && rem < 0.34) {
-        kind = 'oak';
-      } else if (rem < 0.50) {
-        kind = 'birch';
-      } else if (rem < 0.64) {
-        kind = 'cypress';
+      const nearWater = h < 0.78 && elevNorm < 0.30;
+
+      if (levelIndex === 1) {
+        // Act I (Hollow Crossing): Pines + Birches + Oaks + riverside Willows (+ sentinel Cypress)
+        if (nearWater && rem < 0.42) {
+          kind = 'willow';
+        } else if (rem < 0.36) {
+          kind = 'pine';
+        } else if (rem < 0.62) {
+          kind = 'birch';
+        } else if (rem < 0.86) {
+          kind = 'oak';
+        } else {
+          kind = wallBoost > 0.25 ? 'cypress' : 'willow';
+        }
+      } else if (levelIndex === 2) {
+        // Act II (Ashen Orchard): Wilted + drooping Willows + dark Pines + pale Birches/Oaks
+        if (rem < 0.40) {
+          kind = 'willow';
+        } else if (rem < 0.76) {
+          kind = 'pine';
+        } else if (rem < 0.90) {
+          kind = 'birch';
+        } else {
+          kind = 'oak';
+        }
+      } else if (levelIndex === 4 || levelIndex === 5) {
+        // Acts IV–V (High Colonnade & Sunlit Citadel): Golden Oaks + flame Cypress + silver Birches + Pines
+        if (wallBoost > 0.32 && rem < 0.42) {
+          kind = 'cypress';
+        } else if (rem < 0.34) {
+          kind = 'oak';
+        } else if (rem < 0.66) {
+          kind = 'cypress';
+        } else if (rem < 0.90) {
+          kind = 'birch';
+        } else {
+          kind = 'pine';
+        }
       } else {
-        kind = 'pine';
+        // Balanced fallback multi-species forest mix
+        if (nearWater && rem < 0.36) {
+          kind = 'willow';
+        } else if (rem < 0.30) {
+          kind = 'pine';
+        } else if (rem < 0.56) {
+          kind = 'birch';
+        } else if (rem < 0.80) {
+          kind = 'oak';
+        } else {
+          kind = 'cypress';
+        }
       }
     }
 
@@ -1981,6 +2025,7 @@ export function generateGuidedValley(
   }
 
   const trees = generateValleyTrees({
+    levelIndex: def.index,
     config,
     blightTreeRatio: f.blightTreeRatio,
     resolution,
