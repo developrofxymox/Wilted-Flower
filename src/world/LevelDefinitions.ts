@@ -8,9 +8,10 @@ export type LevelId =
   | 'act2_orchard'
   | 'act3_wheatfield'
   | 'act4_colonnade'
-  | 'act5_citadel';
+  | 'act5_citadel'
+  | 'test_lvl1';
 
-export type LevelGeneratorKind = 'guided_valley' | 'wheatfield' | 'tutorial';
+export type LevelGeneratorKind = 'guided_valley' | 'wheatfield' | 'tutorial' | 'terraced_crags';
 
 export type BossRunUpStyle =
   | 'sunken_causeway'
@@ -166,6 +167,8 @@ export interface LevelDefinition {
   roadsideShrine?: RoadsideShrineDefinition;
   /** Optional portal override for non-valley levels (e.g. Act 3 wheatfield). */
   fixedPortalPos?: { x: number; z: number };
+  /** Optional explicit per-level playable world footprint (defaults to standard campaign bounds). */
+  worldBounds?: { width: number; depth: number };
 }
 
 function sunPosFromAngle(angleDeg: number, elevationY: number, radius = 24): { x: number; y: number; z: number } {
@@ -1088,11 +1091,175 @@ export const LEVEL_DEFINITIONS: readonly LevelDefinition[] = [
     },
     dungeon: null,
   },
+
+  // ---------------------------------------------------------------------------
+  // TESTLVL1 — Heavy Storm Open-World Prototype: The Storm Crags (240 x 240)
+  // ---------------------------------------------------------------------------
+  {
+    id: 'test_lvl1',
+    index: 6,
+    name: 'TESTLVL1 — The Storm Crags',
+    shortLabel: 'TESTLVL1',
+    timeOfDay: 'Heavy Storm',
+    arrivalWhisper: 'Storm-swept crags rise above dark waters.',
+    generatorKind: 'terraced_crags',
+    seed: 7331,
+    worldBounds: {
+      width: 240,
+      depth: 240,
+    },
+    terrain: {
+      length: 240,
+      width: 240,
+      worldSize: 240,
+      resolution: 512,
+      hillMaxHeight: 13.5,
+      hillWavelength: 54.0,
+      maxSlopeDeg: 78,
+      cliffHeight: 13.5,
+      hasRiver: true,
+      riverMeanderAmp: 28.0,
+      riverBaseWidth: 22.0,
+      riverWidthVar: 5.0,
+      riverDepth: 1.75,
+      pathWidth: 2.6,
+      pathFrayStrength: 0.9,
+      bossArenaRadius: 0,
+      bossRunUpLength: 0,
+      bossRunUpStyle: 'sunken_causeway',
+      skirmishCount: 0,
+      hasDungeonEntrance: false,
+      blightIntensity: 0.0,
+    },
+    flora: {
+      groveDensity: 0.24,
+      minTreeSpacing: 6.4,
+      blightTreeRatio: 0.20,
+      flowerDensity: 0.48,
+      flowerScale: 0.96,
+      flowerTint: '#b8d0e6',
+      grassHeightScale: 1.0,
+      foliageHeightScale: 1.0,
+      foliageSwayAmp: 1.35,
+      warmWildflowers: false,
+    },
+    ruinKitWeights: {
+      keep: 0.0,
+      wreck: 0.25,
+      pillars: 0.50,
+      arch: 0.25,
+    },
+    renderOverrides: {
+      asciiStyleMode: 'alphanumeric_ink',
+      asciiEdgeStrength: 0.75,
+      asciiToneSteps: 6,
+      asciiCellScale: 0.9,
+      asciiGlyphJitter: 0.14,
+      asciiUnifiedFoliage: false,
+      grassStyleMode: 'typographic_strokes',
+      worldExposure: 1.1,
+      shadowBlackCrush: 0.04,
+      chiaroscuroContrast: 1.32,
+      specularGlint: 0.34,
+      keyLightElevation: 38,
+      keyLightAzimuth: 195,
+      keyLightAngle: 195,
+      worldCellSize: 6,
+      charDensity: 2,
+      groundDensity: 1.5,
+      groundDetail: 1.5,
+      grassFineness: 2.35,
+      grassPacking: 8,
+      fogMode: 'micro-ascii',
+      fogMicroScale: 2,
+      gridLockMode: 'entity-world',
+      glyphSmoothing: 1,
+      contrastBlackPoint: 0.03,
+      blackBloomStrength: 1.2,
+      blackBloomRadius: 1.35,
+      whiteBloomStrength: 1.05,
+      whiteBloomThreshold: 0.99,
+      keyLightIntensity: 2.75,
+      playerAuraRadius: 2.4,
+      playerAuraIntensity: 1.1,
+      proximityDecay: 0.08,
+      localShadowLift: 0.2,
+      normalBumpStrength: 1.26,
+      outerEdgeDarkening: 0.95,
+      silverTreeContour: 0.78,
+      windSpeed: 1.35,
+      fogOpacity: 0.82,
+      waterFlowSpeed: 0.22,
+      wakeStrength: 0.55,
+      waterMode: 'true-ascii',
+      waterDensity: 0.5,
+      groundColor: '#141e28',
+      grassBaseColor: '#000502',
+      grassTipColor: '#296b3c',
+      flowerColor: '#b8d0e6',
+      flowerAccentColor: '#8ca6bd',
+      overallLightColor: '#adbfc7',
+      ambientTintColor: '#544040',
+    },
+    atmosphere: {
+      palette: {
+        asciiVoidColor: '#323c4e',
+        fogColor: '#192434',
+        groundColor: '#141e28',
+        pathColor: '#687482',
+        sunColor: '#adbfc7',
+        ambientColor: '#544040',
+        skyFillColor: '#0d4687',
+        hemiGroundColor: '#27425d',
+        bloomTint: '#c8dcf8',
+        dungeonTorchColor: '#ff7a2e',
+        dungeonAmbientColor: '#48526a',
+        foliageBase: '#000502',
+        foliageTip: '#296b3c',
+        flowerColor: '#b8d0e6',
+        flowerAccentColor: '#8ca6bd',
+        treeFoliageColor: '#2c5c3e',
+        treeBarkColor: '#28231f',
+        waterColor: '#122233',
+        waterDeepColor: '#060e18',
+        weatherTintColor: '#8ca6c4',
+        structureColor: '#596169',
+        rockColor: '#6a7581',
+      },
+      sunIntensity: 2.75,
+      skyFillIntensity: 0.96,
+      hemiGroundColor: '#27425d',
+      sunPosition: sunPosFromAngle(195, 22, 26),
+      weatherMode: 'rain',
+      clearingRadius: 0,
+      groundTint: { r: 0.98, g: 1.02, b: 1.12 },
+    },
+    boss: {
+      id: 'test_lvl1_none',
+      bossId: 'hollow_sentinel',
+      assetId: 'hollow_sentinel',
+      name: 'Open Exploration',
+      barTitle: 'THE STORM CRAGS',
+      barSubtitle: '— Open-World Prototype',
+      maxHp: 100,
+      scale: 1.0,
+    },
+    dungeon: null,
+  },
 ] as const;
 
 const LEVEL_MAP = new Map<string, LevelDefinition>(
   LEVEL_DEFINITIONS.map((def) => [def.id, def]),
 );
+
+const CAMPAIGN_LEVEL_IDS: readonly LevelId[] = [
+  'act0_tutorial',
+  'act1_hollow',
+  'act2_orchard',
+  'act3_wheatfield',
+  'act4_colonnade',
+  'act5_citadel',
+];
 
 /** Resolve any canonical LevelId (plus legacy aliases `act1_harbor` / `act2_wheatfield`). */
 export function resolveLevelId(id: string): LevelId | null {
@@ -1107,10 +1274,11 @@ export function getLevelDefinition(id: string): LevelDefinition | undefined {
   return canonical ? LEVEL_MAP.get(canonical) : undefined;
 }
 
-/** Return the next sequential LevelDefinition in the 5-level arc, or null after Level 5. */
+/** Return the next sequential LevelDefinition in the 5-level campaign arc, or null after Level 5 / on test maps. */
 export function getNextLevelDefinition(id: string): LevelDefinition | null {
   const current = getLevelDefinition(id);
   if (!current) return null;
-  const nextIdx = LEVEL_DEFINITIONS.findIndex((d) => d.id === current.id) + 1;
-  return nextIdx > 0 && nextIdx < LEVEL_DEFINITIONS.length ? LEVEL_DEFINITIONS[nextIdx] : null;
+  const campaignIdx = CAMPAIGN_LEVEL_IDS.indexOf(current.id);
+  if (campaignIdx < 0 || campaignIdx + 1 >= CAMPAIGN_LEVEL_IDS.length) return null;
+  return LEVEL_MAP.get(CAMPAIGN_LEVEL_IDS[campaignIdx + 1]) ?? null;
 }

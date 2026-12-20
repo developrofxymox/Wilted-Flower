@@ -4073,7 +4073,10 @@ export function buildLevel1ProceduralStructures(
     buildRoadPillars(ctx, world.roadPillars, rand);
 
     // 3A. Biome-specific Boss Run-Up (28-32u) & Bespoke Boss Arena (merged into <= 5 draw calls).
-    buildBossRunUpAndArena(ctx, world.bossArena, world.bossRunUp, world.dungeonEntrance, rand);
+    //     Skipped cleanly on open-world exploration levels (`hasBossArena === false`).
+    if (world.hasBossArena !== false) {
+      buildBossRunUpAndArena(ctx, world.bossArena, world.bossRunUp, world.dungeonEntrance, rand);
+    }
   } else if (options?.standaloneBossArena) {
     // 3A (Level 3 Wheatfield). Lantern Walk waystones + north shrine steps & broken torii lintel.
     buildBossRunUpAndArena(

@@ -374,9 +374,9 @@ export function applyV2SurfacePatch(
   const isCharU = { value: isCharacter ? 1.0 : 0.0 };
   const isCanopyU = { value: isTreeCanopy ? 1.0 : 0.0 };
   const charRimScaleU = {
-    value: charMatKind === 'metal' ? 0.76 : charMatKind === 'leather' ? 0.18 : 0.0,
+    value: charMatKind === 'metal' ? 0.76 : 0.0,
   };
-  const cacheTag = `v22-proxnorm-v3-${mat.type}-${isCharacter ? `char-${charMatKind}` : isTreeCanopy ? 'canopy' : 'world'}-${normalKind ?? 'none'}`;
+  const cacheTag = `v22-proxnorm-v4-${mat.type}-${isCharacter ? `char-${charMatKind}` : isTreeCanopy ? 'canopy' : 'world'}-${normalKind ?? 'none'}`;
 
   mat.customProgramCacheKey = () => cacheTag;
   mat.onBeforeCompile = (shader) => {
@@ -544,12 +544,14 @@ export function applyV2SurfacePatch(
         }
       } else {
         // Glossy dark-steel Fresnel rim tinted by overall scene light + gentle backside fill.
-        // Cloth & ribbed leather skip the harsh steel rim (uCharRimScale == 0 / 0.18) so their
-        // dedicated velvet-sheen & ribbed-leather shaders control highlight richness cleanly.
+        // Cloth & obsidian leather skip the bright steel rim (uCharRimScale == 0.0) and keep a
+        // deep grounded shadow floor so their dedicated velvet/leather shaders control sheen cleanly.
         float fresnel = pow(1.0 - v22GeoNdotV, 2.2);
         vec3 rimTint = mix(vec3(0.92, 0.96, 1.0), uOverallLightColor, 0.52);
         float normalUp = clamp(normal.y * 0.5 + 0.5, 0.0, 1.0);
-        vec3 charBackBounce = diffuseColor.rgb * (uAmbientTintColor * 0.32 + vec3(0.025, 0.032, 0.044)) * (0.5 + 0.5 * normalUp);
+        float backFillWeight = mix(0.10, 0.32, step(0.5, uCharRimScale));
+        vec3 backFloorTint = mix(vec3(0.008, 0.010, 0.014), vec3(0.025, 0.032, 0.044), step(0.5, uCharRimScale));
+        vec3 charBackBounce = diffuseColor.rgb * (uAmbientTintColor * backFillWeight + backFloorTint) * (0.5 + 0.5 * normalUp);
         outgoingLight += charBackBounce + rimTint * fresnel * uCharRimScale;
       }
       #include <opaque_fragment>`,

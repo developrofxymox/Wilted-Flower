@@ -118,6 +118,8 @@ export interface ModalServices {
   setBodyConfig(patch: Partial<CharacterBodyConfig>): Readonly<CharacterBodyConfig>;
   applyBodyPreset(presetId: BodyPresetId): Readonly<CharacterBodyConfig>;
   resetBodyConfig(): Readonly<CharacterBodyConfig>;
+  getBodyPreviewYawDeg(): number;
+  setBodyPreviewYawDeg(deg: number): void;
   returnToTitle(): void;
   onClose?: () => void;
 }
@@ -494,6 +496,9 @@ export class InventoryModal {
 
   public close(): void {
     this.stopRebindListening();
+    if (this.services.getBodyPreviewYawDeg() !== 0) {
+      this.services.setBodyPreviewYawDeg(0);
+    }
     this.visible = false;
     this.element.hidden = true;
   }
@@ -834,13 +839,13 @@ export class InventoryModal {
       },
       {
         id: 'woven_knit',
-        label: 'Woven Knit',
-        hint: 'Sculpted 3D velvet cloak with procedural UV-wrapped knit/chain-weave surface texture',
+        label: 'ASCII Weave',
+        hint: 'Flowing dark ASCII drapery glyphs woven seamlessly over 3D pleated cloth folds',
       },
       {
         id: 'ascii_cloth',
         label: 'ASCII Cloth',
-        hint: 'Quantize cloth cape & hood through the 2x character ASCII grid',
+        hint: 'High-contrast full typographic ASCII drapery across cape, hood, stole & surcoat',
       },
     ];
     addMatSelector('CAPE FINISH', capeFinishOptions, cfg.capeFinish, (capeFinish) => {
@@ -910,6 +915,50 @@ export class InventoryModal {
 
     const slidersGrid = document.createElement('div');
     slidersGrid.className = 'inventory-modal__v2-grid';
+
+    // Rotate Preview slider (live 360° turnaround while paused; double-click resets to 0°).
+    {
+      const row = document.createElement('div');
+      row.className = 'inventory-modal__stat-slider';
+      row.title = 'Spin character 360° live while paused (double-click to reset to 0°)';
+
+      const head = document.createElement('div');
+      head.className = 'inventory-modal__stat-slider-head';
+
+      const labelEl = document.createElement('span');
+      labelEl.className = 'inventory-modal__stat-slider-label';
+      labelEl.textContent = 'Rotate Preview';
+
+      const curDeg = Math.round(this.services.getBodyPreviewYawDeg());
+      const valueEl = document.createElement('span');
+      valueEl.className = 'inventory-modal__stat-slider-value';
+      valueEl.textContent = `${curDeg}°`;
+
+      head.append(labelEl, valueEl);
+
+      const input = document.createElement('input');
+      input.type = 'range';
+      input.min = '0';
+      input.max = '360';
+      input.step = '2';
+      input.value = String(curDeg);
+
+      input.addEventListener('input', () => {
+        const nextDeg = Number(input.value);
+        valueEl.textContent = `${Math.round(nextDeg)}°`;
+        this.services.setBodyPreviewYawDeg(nextDeg);
+      });
+
+      input.addEventListener('dblclick', () => {
+        input.value = '0';
+        valueEl.textContent = '0°';
+        this.services.setBodyPreviewYawDeg(0);
+      });
+
+      row.append(head, input);
+      slidersGrid.appendChild(row);
+    }
+
     for (const spec of propSliders) {
       const row = document.createElement('div');
       row.className = 'inventory-modal__stat-slider';
@@ -1856,7 +1905,8 @@ export class InventoryModal {
       btn.type = 'button';
       btn.className = 'inventory-modal__level';
       btn.classList.toggle('is-active', def.id === activeId);
-      btn.textContent = def.name;
+      btn.textContent = def.id === 'test_lvl1' ? 'TESTLVL1' : def.name;
+      btn.title = def.name;
       btn.addEventListener('click', () => {
         if (def.id !== this.world.getActiveLevelId()) {
           this.world.loadLevel(def.id);

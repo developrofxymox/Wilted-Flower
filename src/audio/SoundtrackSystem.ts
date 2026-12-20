@@ -700,6 +700,7 @@ function resolveMood(state: Readonly<SoundtrackUpdateState>): SoundtrackMood {
     case 'act1_hollow':
       return 'act1_hollow';
     case 'act2_orchard':
+    case 'test_lvl1':
       return 'act2_orchard';
     case 'act3_wheatfield':
       return 'act3_wheatfield';

@@ -15,6 +15,8 @@ interface GroundUniforms {
   uBaseTint: { value: THREE.Color };
   uGroundColor: { value: THREE.Color };
   uPathColor: { value: THREE.Color };
+  uRockColor: { value: THREE.Color };
+  uStructureColor: { value: THREE.Color };
   uGroundDetail: { value: number };
   uKeyLightDir: { value: THREE.Vector3 };
   uKeyLightIntensity: { value: number };
@@ -53,6 +55,8 @@ export class GroundLayer implements IRenderLayer {
       uBaseTint: { value: new THREE.Color(1, 1, 1) },
       uGroundColor: { value: new THREE.Color(config.groundColor) },
       uPathColor: { value: new THREE.Color('#667486') },
+      uRockColor: { value: new THREE.Color('#6a7581') },
+      uStructureColor: { value: new THREE.Color('#596169') },
       uGroundDetail: { value: config.groundDetail },
       uKeyLightDir: { value: keyDir },
       uKeyLightIntensity: { value: config.keyLightIntensity },
@@ -71,7 +75,7 @@ export class GroundLayer implements IRenderLayer {
       depthWrite: true,
     });
 
-    this.material.customProgramCacheKey = () => 'v23-ground-stylized-woodcut-elev';
+    this.material.customProgramCacheKey = () => 'v24-ground-triplanar-cliffs-elev';
     this.material.onBeforeCompile = (shader) => {
       shader.uniforms.uTerrainMap = this.uniforms.uTerrainMap;
       shader.uniforms.uHeightMap = this.uniforms.uHeightMap;
@@ -83,6 +87,8 @@ export class GroundLayer implements IRenderLayer {
       shader.uniforms.uBaseTint = this.uniforms.uBaseTint;
       shader.uniforms.uGroundColor = this.uniforms.uGroundColor;
       shader.uniforms.uPathColor = this.uniforms.uPathColor;
+      shader.uniforms.uRockColor = this.uniforms.uRockColor;
+      shader.uniforms.uStructureColor = this.uniforms.uStructureColor;
       shader.uniforms.uGroundDetail = this.uniforms.uGroundDetail;
       shader.uniforms.uKeyLightDir = this.uniforms.uKeyLightDir;
       shader.uniforms.uKeyLightIntensity = this.uniforms.uKeyLightIntensity;
@@ -121,6 +127,8 @@ export class GroundLayer implements IRenderLayer {
         uniform vec3 uBaseTint;
         uniform vec3 uGroundColor;
         uniform vec3 uPathColor;
+        uniform vec3 uRockColor;
+        uniform vec3 uStructureColor;
         uniform float uGroundDetail;
         uniform vec3 uKeyLightDir;
         uniform float uKeyLightIntensity;
@@ -235,15 +243,55 @@ export class GroundLayer implements IRenderLayer {
           vec3 contourTint = mix(meadowFloor * 0.42, meadowFloor * 1.44 + uOverallLightColor * 0.012, steppedHill);
           meadowFloor = mix(meadowFloor, contourTint, contourMask * 0.62 * detailAmt);
 
-          // Exposed rocky hillside cliff-stone on steep rolling shoulders (slope > 0.34):
-          // pairs with GrassLayer's slope thinning so lit alphanumeric stone (Q 8 p d #) pokes naturally through meadows.
-          float gradSlope = length(wN.xz) / max(wN.y, 0.25);
+          // Exposed rocky hillside cliff-stone on steep rolling shoulders (slope > 0.34)
+          // plus high-contrast triplanar vertical striated cliff faces on sheer terraced bluffs (wN.y < 0.72):
+          // pairs with GrassLayer's slope exclusion so sheer bluffs print as dense vertical ASCII rock (Q 8 p d #).
+          float gradSlope = length(wN.xz) / max(wN.y, 0.18);
           float rockExpose = smoothstep(0.30, 0.58, gradSlope + (midMoss - 0.5) * 0.09);
-          if (rockExpose > 0.001) {
+          float sheerCliffMask = smoothstep(0.76, 0.54, wN.y);
+          if (rockExpose > 0.001 || sheerCliffMask > 0.001) {
             float strata = 0.78 + 0.40 * gNoise(vec2(gameplayPos.x * 0.95 + elev * 2.4, gameplayPos.y * 0.95 - elev * 1.6));
             vec3 cliffStone = mix(uPathColor * 1.02, vec3(0.42, 0.48, 0.56), 0.32) * flagInfo.y * strata;
             cliffStone *= lightBias * mix(0.32, 1.36, steppedHill);
-            meadowFloor = mix(meadowFloor, cliffStone, rockExpose * 0.92);
+
+            if (sheerCliffMask > 0.001) {
+              // Triplanar world-space vertical striated fissures + horizontal sedimentary bedding ledges.
+              vec3 triW = pow(abs(wN), vec3(4.0));
+              triW /= max(triW.x + triW.y + triW.z, 0.0001);
+
+              float fWarpX = gFbm(vec2(vGPos.z * 0.42, vGPos.y * 0.24)) * 3.4;
+              float fWarpZ = gFbm(vec2(vGPos.x * 0.42, vGPos.y * 0.24)) * 3.4;
+              float fWarpY = gFbm(gameplayPos * 0.42) * 3.0;
+
+              float vertRibX = sin(vGPos.z * 3.6 + fWarpX) * 0.5 + 0.5;
+              float vertRibZ = sin(vGPos.x * 3.6 + fWarpZ) * 0.5 + 0.5;
+              float vertRibY = sin((gameplayPos.x + gameplayPos.y) * 2.4 + fWarpY) * 0.5 + 0.5;
+              float vertRib = vertRibX * triW.x + vertRibZ * triW.z + vertRibY * triW.y;
+
+              // Deep dark vertical rock crevices vs bright moonlit vertical rib edges.
+              float fineCrackX = sin(vGPos.z * 8.4 - fWarpX * 1.3 + vGPos.y * 0.55) * 0.5 + 0.5;
+              float fineCrackZ = sin(vGPos.x * 8.4 - fWarpZ * 1.3 + vGPos.y * 0.55) * 0.5 + 0.5;
+              float fineCrack = fineCrackX * triW.x + fineCrackZ * triW.z + 0.5 * triW.y;
+              float fissureCrevice = smoothstep(0.14, 0.54, pow(vertRib, 1.35) * 0.72 + pow(fineCrack, 1.8) * 0.28);
+
+              // Subtle horizontal stepped strata ledges breaking up tall sheer crag faces.
+              float ledgeBand = 0.74 + 0.34 * smoothstep(0.28, 0.78, sin(vGPos.y * 2.15 + (fWarpX + fWarpZ) * 0.28) * 0.5 + 0.5);
+              float baseCreviceAO = mix(0.46, 1.08, smoothstep(0.15, 3.6, elev));
+
+              vec3 cliffBaseTint = mix(uStructureColor, uRockColor, 0.58 + 0.32 * vertRib);
+              // Strong directional moonlight raking across vertical rock ribs for bold ASCII chiaroscuro.
+              float cliffDirect = clamp(dot(wN, moonDir), 0.0, 1.0);
+              float cliffWrap = clamp(dot(wN, moonDir) * 0.5 + 0.5, 0.0, 1.0);
+              float cliffLight = mix(0.18, 1.48, pow(cliffWrap, 1.45)) + pow(cliffDirect, 1.25) * 0.55 * keyScale;
+              vec3 striatedCliff = cliffBaseTint * mix(0.22, 1.28, fissureCrevice) * ledgeBand * baseCreviceAO * lightBias * cliffLight;
+              // Crisp moonlit ridge glint along vertical rock edges.
+              float ridgeGlint = smoothstep(0.72, 0.96, vertRib) * pow(cliffDirect, 1.4) * 0.14;
+              striatedCliff += uOverallLightColor * ridgeGlint;
+
+              cliffStone = mix(cliffStone, striatedCliff, sheerCliffMask);
+            }
+
+            meadowFloor = mix(meadowFloor, cliffStone, max(rockExpose * 0.92, sheerCliffMask * 0.98));
           }
 
           // Frayed ancient stone-and-earth trail: recessed mortar + moon-sculpted slate flagstones.
@@ -310,7 +358,7 @@ export class GroundLayer implements IRenderLayer {
     };
 
     const size = areaSize ?? terrain.worldSize;
-    const segments = terrain.hasElevation ? 128 : 1;
+    const segments = terrain.hasElevation ? (size > 200 ? 224 : 128) : 1;
     const geometry = new THREE.PlaneGeometry(size, size, segments, segments);
     if (terrain.hasElevation) {
       // PlaneGeometry lies in local XY; after rotation.x = -PI/2, local (px, py, pz)
@@ -349,6 +397,16 @@ export class GroundLayer implements IRenderLayer {
   /** Palette Road / Path Dirt channel: tints the frayed earth trail live. */
   public setPathColor(color: THREE.Color): void {
     this.uniforms.uPathColor.value.copy(color);
+  }
+
+  /** Palette Rock / Cliff channel: tints triplanar striated cliff faces live. */
+  public setRockColor(color: THREE.Color): void {
+    this.uniforms.uRockColor.value.copy(color);
+  }
+
+  /** Palette Ruins / Structure channel: blends into sheer rock crevice shading live. */
+  public setStructureColor(color: THREE.Color): void {
+    this.uniforms.uStructureColor.value.copy(color);
   }
 
   /** Live-update overall directional & ambient light tints from the active theme/palette. */

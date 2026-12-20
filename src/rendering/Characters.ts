@@ -123,6 +123,155 @@ export function createSculptedDrapeCapeGeometry(
   return geo;
 }
 
+/**
+ * Build a deeply pleated, ragged-hem gothic surcoat / long-robe front apron (`12x10` subdivisions)
+ * hanging from the waist belt (`y = 0`) down to mid-shin (`-length`), curving gracefully around
+ * the front thighs/hips so gleaming metallic sabaton boots peek cleanly out beneath the dark cloth.
+ */
+export function createSculptedSurcoatFrontGeometry(
+  length = 0.74,
+  topHalfW = 0.165,
+  botHalfW = 0.255,
+): THREE.BufferGeometry {
+  const widthSegs = 12;
+  const heightSegs = 10;
+  const cols = widthSegs + 1;
+  const rows = heightSegs + 1;
+  const positions = new Float32Array(cols * rows * 3);
+  const uvs = new Float32Array(cols * rows * 2);
+  const indices: number[] = [];
+
+  let pi = 0;
+  let ui = 0;
+  for (let iy = 0; iy <= heightSegs; iy++) {
+    const v = iy / heightSegs; // 0 = waist belt, 1 = ragged lower hem
+    const flare = Math.pow(v, 0.85);
+    const halfW = topHalfW + (botHalfW - topHalfW) * flare;
+    const hemBlend = Math.pow(v, 1.35);
+
+    for (let ix = 0; ix <= widthSegs; ix++) {
+      const u = ix / widthSegs;
+      const uC = u * 2.0 - 1.0; // -1..+1
+      // Asymmetric ragged gothic hem matching tattered dark-fantasy robes.
+      const hemFactor =
+        1.0 +
+        0.072 * Math.sin(uC * Math.PI * 2.5 + 0.55) -
+        0.058 * Math.abs(Math.sin(uC * Math.PI * 4.0)) -
+        0.035 * uC * uC;
+
+      // Wrap smoothly around the front thighs (+Z center curving back toward the hips at +-X).
+      const wrapAng = uC * 1.18;
+      const rX = halfW * 1.05;
+      const rZ = 0.118 + 0.088 * flare;
+      const pleat = Math.sin(u * Math.PI * 5.0) * 0.024 * Math.pow(v, 0.72);
+
+      const x = Math.sin(wrapAng) * (rX + pleat * 0.55);
+      const y = -v * length * (1.0 + (hemFactor - 1.0) * hemBlend);
+      const z = Math.cos(wrapAng) * rZ + pleat + 0.022 * (1.0 - v * 0.35);
+
+      positions[pi++] = x;
+      positions[pi++] = y;
+      positions[pi++] = z;
+      uvs[ui++] = u;
+      uvs[ui++] = v;
+    }
+  }
+
+  // Outward winding (+Z front face)
+  for (let iy = 0; iy < heightSegs; iy++) {
+    const r0 = iy * cols;
+    const r1 = (iy + 1) * cols;
+    for (let ix = 0; ix < widthSegs; ix++) {
+      const a = r0 + ix;
+      const b = r0 + ix + 1;
+      const c = r1 + ix;
+      const d = r1 + ix + 1;
+      indices.push(a, c, b);
+      indices.push(b, c, d);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Build a deeply pleated side-and-back wrap gothic coat skirt (`16x10` subdivisions)
+ * pivoted at waist `y = 0`, designed for the `capeMat` vertex shader so the side and rear
+ * tattered panels billow organically behind strides and dashes.
+ */
+export function createSculptedSurcoatBackWrapGeometry(
+  length = 0.78,
+): THREE.BufferGeometry {
+  const widthSegs = 16;
+  const heightSegs = 10;
+  const cols = widthSegs + 1;
+  const rows = heightSegs + 1;
+  const positions = new Float32Array(cols * rows * 3);
+  const uvs = new Float32Array(cols * rows * 2);
+  const indices: number[] = [];
+
+  let pi = 0;
+  let ui = 0;
+  // Sweeps from right-front hip (+0.92 rad) around the entire back (PI) to left-front hip (2*PI - 0.92 rad).
+  const startAng = 0.92;
+  const endAng = Math.PI * 2 - 0.92;
+
+  for (let iy = 0; iy <= heightSegs; iy++) {
+    const v = iy / heightSegs;
+    const flare = Math.pow(v, 0.86);
+    const hemBlend = Math.pow(v, 1.35);
+
+    for (let ix = 0; ix <= widthSegs; ix++) {
+      const u = ix / widthSegs;
+      const uC = u * 2.0 - 1.0;
+      const ang = startAng + (endAng - startAng) * u;
+      const hemFactor =
+        1.0 +
+        0.075 * Math.cos(uC * Math.PI * 3.5) -
+        0.062 * Math.abs(Math.sin(uC * Math.PI * 5.0));
+
+      const rX = 0.168 + 0.118 * flare;
+      const rZ = 0.145 + 0.125 * flare;
+      const pleat = Math.sin(u * Math.PI * 7.0) * 0.022 * Math.pow(v, 0.75);
+
+      const x = Math.sin(ang) * (rX + pleat);
+      const y = -v * length * (1.0 + (hemFactor - 1.0) * hemBlend);
+      const z = Math.cos(ang) * (rZ + pleat) - 0.035 * flare;
+
+      positions[pi++] = x;
+      positions[pi++] = y;
+      positions[pi++] = z;
+      uvs[ui++] = u;
+      uvs[ui++] = v;
+    }
+  }
+
+  for (let iy = 0; iy < heightSegs; iy++) {
+    const r0 = iy * cols;
+    const r1 = (iy + 1) * cols;
+    for (let ix = 0; ix < widthSegs; ix++) {
+      const a = r0 + ix;
+      const b = r0 + ix + 1;
+      const c = r1 + ix;
+      const d = r1 + ix + 1;
+      indices.push(a, c, b);
+      indices.push(b, c, d);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
 export interface VelvetClothUniforms {
   uVelvetSheenColor: { value: THREE.Color };
   uVelvetRimSheen: { value: number };
@@ -273,13 +422,14 @@ export function applyVelvetClothShader(
       '#include <color_fragment>',
       `#include <color_fragment>
       {
-        // Procedural UV-space woven knit / chain-weave surface texture that curves naturally with 3D folds.
-        float wWarp = sin(vClothUv.x * 70.0 + sin(vClothUv.y * 35.0) * 1.35);
-        float wWeft = sin(vClothUv.y * 84.0 + cos(vClothUv.x * 35.0) * 0.95);
-        float wKnit = (wWarp * 0.56 + wWeft * 0.44) * 0.5 + 0.5;
-        float wMod = mix(1.0, mix(0.84, 1.18, wKnit), clamp(uWeaveStrength, 0.0, 1.0));
-        // Subtle fold-valley AO deepens the 3 vertical pleats on sculpted capes.
-        float pleatAo = mix(1.0, mix(0.76, 1.14, clamp(vCapePleat * 0.5 + 0.5, 0.0, 1.0)), ${isCapeLit});
+        // Fine diagonal velvet twill / chain-weave surface texture that curves smoothly with 3D folds
+        // without creating coarse polka-dot artifacts at 3/4 gameplay distance.
+        float wWarp = sin(vClothUv.x * 110.0 + vClothUv.y * 55.0 + sin(vClothUv.y * 42.0) * 0.85);
+        float wWeft = sin(vClothUv.y * 124.0 - vClothUv.x * 48.0);
+        float wKnit = (wWarp * 0.60 + wWeft * 0.40) * 0.5 + 0.5;
+        float wMod = mix(1.0, mix(0.91, 1.09, wKnit), clamp(uWeaveStrength, 0.0, 1.0));
+        // Deep fold-valley chiaroscuro AO carves the 3 vertical pleats on sculpted capes.
+        float pleatAo = mix(1.0, mix(0.62, 1.16, clamp(vCapePleat * 0.5 + 0.5, 0.0, 1.0)), ${isCapeLit});
         diffuseColor.rgb *= wMod * pleatAo;
       }`,
     );
@@ -290,15 +440,13 @@ export function applyVelvetClothShader(
         vec3 vN = normalize(normal);
         vec3 vV = normalize(vViewPosition);
         // View-space Fresnel velvet rim sheen along vertical fold crests and silhouette edges.
-        float vFresnel = pow(1.0 - clamp(abs(dot(vN, vV)), 0.0, 1.0), 2.2);
-        float wThread = sin(vClothUv.x * 70.0 + sin(vClothUv.y * 35.0) * 1.35) * 0.5 + 0.5;
-        float wSheenMod = mix(1.0, mix(0.88, 1.16, wThread), clamp(uWeaveStrength, 0.0, 1.0));
-        float ridgeBoost = mix(1.0, mix(0.62, 1.38, clamp(vCapePleat * 0.5 + 0.5, 0.0, 1.0)), ${isCapeLit});
-        float hemGraze = smoothstep(0.56, 1.0, vClothUv.y) * ${isCapeLit};
-        vec3 velvetGlow = uVelvetSheenColor * (vFresnel * ridgeBoost * 0.72 + hemGraze * 0.24) * uVelvetRimSheen * wSheenMod;
-        // Soft silky micro-lift along woven knit crests so dark velvet reads richly from the 3/4 camera.
-        vec3 knitLift = (diffuseColor.rgb * 0.24 + uVelvetSheenColor * 0.08) * (0.28 + 0.72 * wThread) * clamp(uWeaveStrength, 0.0, 1.0) * 0.35;
-        outgoingLight += velvetGlow + knitLift;
+        float vFresnel = pow(1.0 - clamp(abs(dot(vN, vV)), 0.0, 1.0), 2.35);
+        float wThread = sin(vClothUv.x * 110.0 + vClothUv.y * 55.0) * 0.5 + 0.5;
+        float wSheenMod = mix(1.0, mix(0.93, 1.07, wThread), clamp(uWeaveStrength, 0.0, 1.0));
+        float ridgeBoost = mix(1.0, mix(0.52, 1.42, clamp(vCapePleat * 0.5 + 0.5, 0.0, 1.0)), ${isCapeLit});
+        float hemGraze = smoothstep(0.62, 1.0, vClothUv.y) * ${isCapeLit};
+        vec3 velvetGlow = uVelvetSheenColor * (vFresnel * ridgeBoost * 0.62 + hemGraze * 0.20) * uVelvetRimSheen * wSheenMod;
+        outgoingLight = outgoingLight * 0.88 + velvetGlow;
         float clLuma = dot(max(outgoingLight, vec3(0.0)), vec3(0.299, 0.587, 0.114));
         if (clLuma > 1.05) {
           outgoingLight *= 1.05 / max(clLuma, 0.0001);
@@ -311,8 +459,8 @@ export function applyVelvetClothShader(
 }
 
 /**
- * Patch a character leather leg/boot material with sleek dark specular shading and
- * horizontal ribbed normal-sheen (`sin(vUv.y * 55.0)`) so legs & boots read as fitted dark leather.
+ * Patch a character leather leg/arm/boot material with deep obsidian/charcoal leather (`#0e1015`),
+ * tight horizontal ribbing (`sin(vUv.y * 64.0)`), and narrow grazing specular highlights.
  * Tags `mat.userData.charMaterialKind = 'leather'` for `charMaskRT` Blue-channel separation.
  */
 export function applyRibbedLeatherShader(
@@ -323,7 +471,7 @@ export function applyRibbedLeatherShader(
 
   const prevCompile = mat.onBeforeCompile;
   const prevKey = mat.customProgramCacheKey;
-  mat.customProgramCacheKey = () => `${prevKey.call(mat)}|ribbed-leather-v1`;
+  mat.customProgramCacheKey = () => `${prevKey.call(mat)}|ribbed-leather-v2`;
 
   mat.onBeforeCompile = (shader, renderer) => {
     prevCompile.call(mat, shader, renderer);
@@ -350,20 +498,21 @@ export function applyRibbedLeatherShader(
       '#include <color_fragment>',
       `#include <color_fragment>
       {
-        float ribWave = sin(vLeatherUv.y * 55.0);
-        diffuseColor.rgb *= mix(0.84, 1.14, ribWave * 0.5 + 0.5);
+        float ribWave = sin(vLeatherUv.y * 64.0);
+        diffuseColor.rgb *= mix(0.68, 1.08, ribWave * 0.5 + 0.5);
       }`,
     );
     shader.fragmentShader = shader.fragmentShader.replace(
       '#include <opaque_fragment>',
       `{
-        float ribWave = sin(vLeatherUv.y * 55.0);
-        vec3 lNorm = normalize(normal + vec3(0.0, ribWave * 0.22, 0.0));
+        float ribWave = sin(vLeatherUv.y * 64.0);
+        vec3 lNorm = normalize(normal + vec3(0.0, ribWave * 0.24, 0.0));
         vec3 lView = normalize(vViewPosition);
-        float lFresnel = pow(1.0 - clamp(abs(dot(lNorm, lView)), 0.0, 1.0), 2.5);
-        float ribCrest = smoothstep(-0.2, 0.95, ribWave);
-        vec3 leatherSheen = vec3(0.32, 0.38, 0.50) * (lFresnel * (0.48 + 0.36 * ribCrest) + ribCrest * 0.06) * uLeatherRimBright;
-        outgoingLight += leatherSheen;
+        // Tight, sharp grazing specular rim so obsidian leather stays deep #0e1015 with sleek edge gleam.
+        float lFresnel = pow(1.0 - clamp(abs(dot(lNorm, lView)), 0.0, 1.0), 4.4);
+        float ribCrest = smoothstep(-0.1, 0.92, ribWave);
+        vec3 leatherSheen = vec3(0.20, 0.25, 0.34) * (lFresnel * (0.38 + 0.62 * ribCrest) + ribCrest * 0.018) * uLeatherRimBright;
+        outgoingLight = outgoingLight * 0.44 + leatherSheen;
         float ltLuma = dot(max(outgoingLight, vec3(0.0)), vec3(0.299, 0.587, 0.114));
         if (ltLuma > 1.05) {
           outgoingLight *= 1.05 / max(ltLuma, 0.0001);
@@ -555,21 +704,56 @@ export function createPlayerTravelerModel(): THREE.Group {
   hips.add(lantern);
   root.add(hips);
 
-  // --- Torso (armored cuirass + broad curved pauldrons), child of hips ---
+  // --- Torso (sculpted V-tapered LatheGeometry cuirass + layered curved pauldrons), child of hips ---
   const torso = new THREE.Group();
   torso.position.set(0, 0.14, 0);
-  addPart(torso, new THREE.CylinderGeometry(0.21, 0.16, 0.38, 10), steelMat, [0, 0.19, 0]);
-  addPart(torso, new THREE.SphereGeometry(0.17, 12, 10), steelMat, [0, 0.22, 0.09]);
-  addPart(torso, new THREE.SphereGeometry(0.14, 12, 10), steelMat, [-0.28, 0.39, 0.02]);
-  addPart(torso, new THREE.SphereGeometry(0.14, 12, 10), steelMat, [0.28, 0.39, 0.02]);
+  const torsoLathePts = [
+    new THREE.Vector2(0.13, 0.0),
+    new THREE.Vector2(0.16, 0.14),
+    new THREE.Vector2(0.21, 0.30),
+    new THREE.Vector2(0.22, 0.38),
+    new THREE.Vector2(0.14, 0.43),
+  ];
+  const torsoGeo = new THREE.LatheGeometry(torsoLathePts, 12);
+  torsoGeo.scale(1.0, 1.0, 0.76);
+  torsoGeo.computeVertexNormals();
+  addPart(torso, torsoGeo, steelMat, [0, 0, 0]);
+  const pauldronShape = new THREE.Shape();
+  pauldronShape.moveTo(-0.11, 0.06);
+  pauldronShape.lineTo(0.11, 0.08);
+  pauldronShape.lineTo(0.14, -0.07);
+  pauldronShape.lineTo(0.0, -0.11);
+  pauldronShape.lineTo(-0.13, -0.06);
+  pauldronShape.closePath();
+  const pauldronGeo = new THREE.ExtrudeGeometry(pauldronShape, {
+    depth: 0.13,
+    bevelEnabled: true,
+    bevelThickness: 0.025,
+    bevelSize: 0.02,
+    bevelSegments: 2,
+  });
+  pauldronGeo.translate(0, 0, -0.065);
+  addPart(torso, pauldronGeo, steelMat, [-0.27, 0.39, 0.01], [0, 0, 0.24]);
+  addPart(torso, pauldronGeo, steelMat, [0.27, 0.39, 0.01], [0, 0, -0.24]);
   hips.add(torso);
 
-  // --- Head (rounded hooded helm/visor with a crisp pointed hood ridge) ---
+  // --- Head (sculpted narrow gothic draped hood cowl, zero spheres) ---
   const head = new THREE.Group();
   head.position.set(0, 0.44, 0);
-  addPart(head, new THREE.SphereGeometry(0.16, 12, 10), steelMat, [0, 0.1, 0.05]);
-  addPart(head, new THREE.BoxGeometry(0.15, 0.05, 0.05), clothMat, [0, 0.08, 0.17]);
-  addPart(head, new THREE.ConeGeometry(0.13, 0.32, 8), steelMat, [0, 0.26, -0.1], [-0.4, 0, 0]);
+  const cowlGeo = new THREE.LatheGeometry(
+    [
+      new THREE.Vector2(0.135, -0.02),
+      new THREE.Vector2(0.155, 0.08),
+      new THREE.Vector2(0.138, 0.20),
+      new THREE.Vector2(0.078, 0.27),
+      new THREE.Vector2(0.012, 0.30),
+    ],
+    10,
+  );
+  cowlGeo.scale(0.84, 1.0, 1.08);
+  cowlGeo.computeVertexNormals();
+  addPart(head, cowlGeo, clothMat, [0, 0.0, 0.0]);
+  addPart(head, new THREE.ConeGeometry(0.11, 0.28, 7), clothMat, [0, 0.26, -0.10], [-0.42, 0, 0]);
   torso.add(head);
 
   // --- Cape (sculpted 14x12 curved drapery cloak hanging down the back) ---
@@ -588,16 +772,16 @@ export function createPlayerTravelerModel(): THREE.Group {
   capeMesh.userData.capeAnimUniforms = toCapeAnimRefs(capeUniforms);
   torso.add(cape);
 
-  // --- Legs (hip + knee pivots, glossy ribbed dark leather) ---
+  // --- Legs (hip + knee pivots, deep obsidian ribbed leather) ---
   const leatherMat = new THREE.MeshPhongMaterial({
-    color: 0x1b1e28,
-    specular: 0x7888a4,
-    shininess: 46,
+    color: 0x0e1015,
+    specular: 0x2e3646,
+    shininess: 96,
     flatShading: false,
   });
   applyRibbedLeatherShader(leatherMat);
-  const leftLeg = buildLeg(-1, leatherMat, clothMat);
-  const rightLeg = buildLeg(1, leatherMat, clothMat);
+  const leftLeg = buildLeg(-1, leatherMat, steelMat);
+  const rightLeg = buildLeg(1, leatherMat, steelMat);
   hips.add(leftLeg.thigh);
   hips.add(rightLeg.thigh);
 
@@ -639,19 +823,61 @@ interface LegParts {
   knee: THREE.Group;
 }
 
-function buildLeg(side: number, steel: THREE.Material, cloth: THREE.Material): LegParts {
-  const thigh = new THREE.Group();
-  thigh.position.set(side * 0.17, 0, 0);
-  // Thigh, pivoting at the hip.
-  addPart(thigh, new THREE.CapsuleGeometry(0.075, 0.26, 6, 10), steel, [0, -0.22, 0]);
+function createTaperedBootGeometry(scale = 1.0): THREE.BufferGeometry {
+  const pts = [
+    new THREE.Vector2(0.056 * scale, 0.0),
+    new THREE.Vector2(0.062 * scale, 0.05 * scale),
+    new THREE.Vector2(0.052 * scale, 0.14 * scale),
+    new THREE.Vector2(0.048 * scale, 0.22 * scale),
+  ];
+  const geo = new THREE.LatheGeometry(pts, 10);
+  // Stretch forward along +Z with a smooth almond toe taper (zero rectangular brick feet).
+  const pos = geo.attributes.position as THREE.BufferAttribute;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    let z = pos.getZ(i);
+    const lowT = Math.max(0, 1.0 - y / (0.14 * scale));
+    if (z > 0) {
+      z *= 1.0 + lowT * 1.45;
+    }
+    const toeNarrow = z > 0.03 * scale ? Math.max(0.45, 1.0 - (z / (0.18 * scale)) * 0.55) : 1.0;
+    pos.setXYZ(i, x * toeNarrow, y, z);
+  }
+  pos.needsUpdate = true;
+  geo.computeVertexNormals();
+  return geo;
+}
 
-  // Knee joint; the shin, greave and boot hang below it so the lower leg can
-  // bend backward independently of the thigh swing.
+function buildLeg(side: number, leather: THREE.Material, steel: THREE.Material): LegParts {
+  const thigh = new THREE.Group();
+  thigh.position.set(side * 0.13, 0, 0);
+  // Sculpted anatomical LatheGeometry thigh.
+  const thighGeo = new THREE.LatheGeometry(
+    [
+      new THREE.Vector2(0.058, -0.42),
+      new THREE.Vector2(0.078, -0.22),
+      new THREE.Vector2(0.094, -0.07),
+      new THREE.Vector2(0.078, 0.0),
+    ],
+    10,
+  );
+  addPart(thigh, thighGeo, leather, [0, 0, 0]);
+
+  // Knee joint with teardrop poleyn + anatomical calf + tapered medieval boot (zero BoxGeometry feet).
   const knee = new THREE.Group();
   knee.position.set(0, -0.42, 0);
-  addPart(knee, new THREE.CapsuleGeometry(0.055, 0.26, 6, 10), cloth, [0, -0.18, 0]);
-  addPart(knee, new THREE.BoxGeometry(0.1, 0.24, 0.12), steel, [0, -0.14, 0.05]);
-  addPart(knee, new THREE.BoxGeometry(0.13, 0.14, 0.24), steel, [0, -0.42, 0.06]);
+  const shinGeo = new THREE.LatheGeometry(
+    [
+      new THREE.Vector2(0.042, -0.42),
+      new THREE.Vector2(0.072, -0.14),
+      new THREE.Vector2(0.058, 0.0),
+    ],
+    10,
+  );
+  addPart(knee, shinGeo, leather, [0, 0, 0]);
+  addPart(knee, new THREE.ConeGeometry(0.056, 0.11, 5), steel, [0, -0.01, 0.048], [0.22, 0, 0]);
+  addPart(knee, createTaperedBootGeometry(0.95), steel, [0, -0.48, 0.01]);
   thigh.add(knee);
 
   return { thigh, knee };
@@ -664,16 +890,46 @@ interface ArmParts {
 
 function buildArm(side: number, steel: THREE.Material, cloth: THREE.Material): ArmParts {
   const upperArm = new THREE.Group();
-  upperArm.position.set(side * 0.34, 0.39, 0);
-  // Upper arm, pivoting at the shoulder.
-  addPart(upperArm, new THREE.CapsuleGeometry(0.06, 0.18, 6, 10), steel, [0, -0.16, 0]);
+  upperArm.position.set(side * 0.30, 0.39, 0);
+  const bicepGeo = new THREE.LatheGeometry(
+    [
+      new THREE.Vector2(0.044, -0.29),
+      new THREE.Vector2(0.062, -0.12),
+      new THREE.Vector2(0.056, 0.0),
+    ],
+    10,
+  );
+  addPart(upperArm, bicepGeo, cloth, [0, 0, 0]);
 
-  // Elbow joint; the forearm, gauntlet and hand hang below it.
   const elbow = new THREE.Group();
-  elbow.position.set(0, -0.31, 0);
-  addPart(elbow, new THREE.CapsuleGeometry(0.05, 0.2, 6, 10), cloth, [0, -0.15, 0]);
-  addPart(elbow, new THREE.BoxGeometry(0.1, 0.2, 0.11), steel, [0, -0.13, 0.03]);
-  addPart(elbow, new THREE.SphereGeometry(0.055, 8, 6), steel, [0, -0.31, 0.06]);
+  elbow.position.set(0, -0.29, 0);
+  const forearmGeo = new THREE.LatheGeometry(
+    [
+      new THREE.Vector2(0.036, -0.27),
+      new THREE.Vector2(0.052, -0.09),
+      new THREE.Vector2(0.045, 0.0),
+    ],
+    10,
+  );
+  addPart(elbow, forearmGeo, cloth, [0, 0, 0]);
+  const vambraceGeo = new THREE.LatheGeometry(
+    [
+      new THREE.Vector2(0.042, -0.26),
+      new THREE.Vector2(0.058, -0.10),
+    ],
+    10,
+  );
+  addPart(elbow, vambraceGeo, steel, [0, 0, 0]);
+  const gauntletGeo = new THREE.LatheGeometry(
+    [
+      new THREE.Vector2(0.036, 0.02),
+      new THREE.Vector2(0.046, -0.04),
+      new THREE.Vector2(0.022, -0.09),
+      new THREE.Vector2(0.005, -0.10),
+    ],
+    8,
+  );
+  addPart(elbow, gauntletGeo, steel, [0, -0.26, 0.02]);
   upperArm.add(elbow);
 
   return { upperArm, elbow };
@@ -747,10 +1003,10 @@ export function createFerrymanModel(): THREE.Group {
   const paleMat = createFlatMaterial(PALETTE.paleStone, 0.78, 'metal');
   const woodMat = createFlatMaterial(PALETTE.warmUmber, 0.80, 'metal');
 
-  // Heavy sea boots in wide dock stance
-  const bootGeo = new THREE.CylinderGeometry(0.12, 0.14, 0.34, 6);
-  addPart(root, bootGeo, darkMat, [-0.2, 0.17, 0.02]);
-  addPart(root, bootGeo, darkMat, [0.2, 0.17, 0.02]);
+  // Heavy tapered sea boots in wide dock stance
+  const bootGeo = createTaperedBootGeometry(1.25);
+  addPart(root, bootGeo, darkMat, [-0.2, 0.0, 0.02]);
+  addPart(root, bootGeo, darkMat, [0.2, 0.0, 0.02]);
 
   // Bulky heavy coat (boxy lower skirt + wide torso)
   const coatPoints = [
@@ -817,10 +1073,10 @@ export function createLanternKeeperModel(): THREE.Group {
   const metalMat = createFlatMaterial(PALETTE.midSlate, 0.55, 'metal');
   const lanternGlowMat = createEmissiveMaterial(PALETTE.lanternWarm, PALETTE.lanternWarm);
 
-  // Boots at y = 0
-  const bootGeo = new THREE.BoxGeometry(0.18, 0.22, 0.28);
-  addPart(root, bootGeo, darkMat, [-0.14, 0.11, 0.04]);
-  addPart(root, bootGeo, darkMat, [0.14, 0.11, 0.04]);
+  // Sculpted tapered leather boots at y = 0 (zero BoxGeometry feet)
+  const bootGeo = createTaperedBootGeometry(1.15);
+  addPart(root, bootGeo, darkMat, [-0.14, 0.0, 0.02]);
+  addPart(root, bootGeo, darkMat, [0.14, 0.0, 0.02]);
 
   // Tall, narrow dramatic trench coat
   const coatPoints = [
@@ -881,10 +1137,11 @@ export function createHerbalistModel(): THREE.Group {
   const basketMat = createFlatMaterial(PALETTE.weatheredOchre, 0.80, 'metal');
   const herbGlowMat = createEmissiveMaterial(PALETTE.herbGreen, PALETTE.herbGreen);
 
-  // Grounded boots & lower robe
+  // Grounded tapered boots & lower robe (zero BoxGeometry feet)
+  const bootGeo = createTaperedBootGeometry(1.05);
   addPart(root, new THREE.CylinderGeometry(0.32, 0.44, 0.68, 8), robeMat, [0, 0.34, 0]);
-  addPart(root, new THREE.BoxGeometry(0.18, 0.18, 0.26), darkMat, [-0.15, 0.09, 0.1]);
-  addPart(root, new THREE.BoxGeometry(0.18, 0.18, 0.26), darkMat, [0.15, 0.09, 0.1]);
+  addPart(root, bootGeo, darkMat, [-0.15, 0.0, 0.08]);
+  addPart(root, bootGeo, darkMat, [0.15, 0.0, 0.08]);
 
   // Hunched upper torso group pitched forward (+X rotation)
   const hunchGroup = new THREE.Group();

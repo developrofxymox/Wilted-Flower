@@ -181,7 +181,7 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
   uniform int uFogMode;   // 0/1: smooth mist + static 8px overlay, 2: smooth mist only
   uniform int uAsciiStyleMode; // 0: classic_fine, 1: edge_ink, 2: material_ramps, 3: bold_terminal, 4: alphanumeric_ink
   uniform int uCharGlyphMode;  // 0: forged_symbols (Row 11), 1: alphanumeric (Row 1/9)
-  uniform float uAsciiClothMode; // 0.0: smooth 3D velvet/woven cloth, 1.0: 2x ASCII cloth
+  uniform int uCapeFinishMode; // 0: velvet_smooth, 1: woven_knit (flowing ASCII weave), 2: ascii_cloth (full ASCII drapery)
   uniform float uAsciiEdgeStrength;
   uniform float uAsciiToneSteps;
   uniform float uAsciiGlyphJitter;
@@ -434,11 +434,11 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
     return sampleGlyphAASmooth(10.0, colIdx, cellUv, cellSize, smoothing);
   }
 
-  // Returns 1.0 when a charMaskRT texel belongs to an ASCII-quantized character material
-  // (Metal/Armor/Weapons on R, or Cloth on G when uAsciiClothMode > 0.5).
+  // Returns 1.0 when a charMaskRT texel belongs to forged-metal armor/weapons (R channel).
+  // Cloth (G) and ribbed leather (B) are composited in dedicated pixel-exact branches to prevent
+  // bright metallic plate highlights from bleeding across seams into dark flowing cloth.
   float evalAsciiCharMask(vec4 m) {
-    float isAsciiMat = max(m.r, m.g * step(0.5, uAsciiClothMode));
-    return step(0.22, m.a) * isAsciiMat;
+    return step(0.22, m.a) * m.r;
   }
 
   void main() {
@@ -928,9 +928,10 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
     // ------------------------------------------------------------
     // 6. MIXED-MATERIAL 2x CHARACTER COMPOSITING (Zero Extra Passes!)
     //    charMaskRT channels:
-    //      R = 1.0 -> Metal / Armor / Helm / Weapons (2x Forged-Symbol ASCII)
-    //      G = 1.0 -> Cloth Cape / Hood / Scarf (Smooth 3D Velvet/Woven, or ASCII when uAsciiClothMode > 0.5)
-    //      B = 1.0 -> Glossy Ribbed Leather Legs / Boots (Smooth High-Res Shaded 3D Leather)
+    //      R = 1.0 -> Metal / Armor / Helm / Sabatons / Weapons (2x Forged-Symbol ASCII)
+    //      G = 1.0 -> Cloth Cape / Hood / Chest Stole / Pleated Surcoat
+    //                 (uCapeFinishMode 0 = Velvet Smooth, 1 = Flowing ASCII Weave, 2 = Full ASCII Drapery)
+    //      B = 1.0 -> Obsidian Ribbed Leather Limbs (Smooth High-Res Shaded 3D Leather)
     //      A = 1.0 -> Player (player-locked uCharAnchorPx), A = 0.5 -> Enemies/NPCs (world-locked)
     // ------------------------------------------------------------
     vec4 pxCharMask = texture2D(uCharMaskTex, snapPx(gl_FragCoord.xy));
@@ -938,8 +939,6 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
     bool pxIsSolidChar = (pxCharMask.a > 0.22) && (pxMaskMax > 0.22);
     bool pxIsCloth = pxIsSolidChar && (pxCharMask.g > pxCharMask.r) && (pxCharMask.g >= pxCharMask.b);
     bool pxIsLeather = pxIsSolidChar && (pxCharMask.b > pxCharMask.r) && (pxCharMask.b > pxCharMask.g);
-    bool pxUseSmoothCloth = pxIsCloth && (uAsciiClothMode < 0.5);
-    bool pxUseSmoothLeather = pxIsLeather;
 
     vec2 cCellSize = quantizeCell(uCharCell);
     vec2 cOff = cCellSize * 0.25;
@@ -992,25 +991,72 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
     vec3 cSum = cS0.rgb + cS1.rgb + cS2.rgb + cS3.rgb;
     float cAlpha = (cS0.a + cS1.a + cS2.a + cS3.a) * 0.25;
 
-    bool isSolidCharAscii = (!pxUseSmoothCloth) && (!pxUseSmoothLeather) && (cMaskPresent > 0.22) && (cAlpha > 0.12);
-    bool isSolidChar = isSolidCharAscii || pxUseSmoothCloth || pxUseSmoothLeather;
-    bool isCharVfx = (!isSolidChar) && (!pxIsSolidChar) && (cAlpha > 0.04);
+    bool isSolidCharAscii = (!pxIsCloth) && (!pxIsLeather) && (cMaskPresent > 0.22) && (cAlpha > 0.12);
+    bool isSolidChar = isSolidCharAscii || pxIsCloth || pxIsLeather;
+    // Prevent translucent VFX branch from firing on opaque cloth or leather cape/leg edge cells.
+    float anyMaskInCell = max(mC.a, max(max(m0.a, m1.a), max(m2.a, m3.a)));
+    bool isCharVfx = (!isSolidChar) && (!pxIsSolidChar) && (anyMaskInCell < 0.22) && (cAlpha > 0.04);
     float charSmooth = clamp(uGlyphSmoothing + 0.20, 0.0, 1.0);
 
-    if (pxUseSmoothCloth || pxUseSmoothLeather) {
-      // Smooth high-resolution 3D velvet/woven cloth cape/hood OR glossy ribbed dark leather legs/boots.
+    if (pxIsCloth || pxIsLeather) {
+      // Pixel-exact Cloth (cape/hood/stole/pleated surcoat) OR deep obsidian Ribbed Leather limbs.
       // Preserves the quarter-res black bloom outer silhouette halo already applied to bg underneath.
       vec4 rawChar = texture2D(uCharTex, vUv);
-      vec3 smoothLin = rawChar.rgb * (pxUseSmoothLeather ? 1.40 : 1.36);
+      vec3 smoothLin = rawChar.rgb * (pxIsLeather ? 0.78 : 1.18);
       vec3 smoothTn = tonemap(smoothLin);
       float sL = dot(smoothTn, LUMA);
-      float sCurveL = mix(sL, sL * sL * (3.0 - 2.0 * clamp(sL, 0.0, 1.0)), 0.16);
+      float sCurveL = pxIsLeather
+        ? pow(clamp(sL, 0.0, 1.0), 1.38)
+        : mix(sL, sL * sL * (3.0 - 2.0 * clamp(sL, 0.0, 1.0)), 0.22);
       vec3 smoothCol = smoothTn * (sCurveL / max(sL, 0.0005));
-      // Keep deep indigo/velvet/crimson cloth chroma rich against bright forged-metal ASCII.
+      // Keep deep indigo/charcoal cloth rich and dark obsidian leather grounded & sleek.
       vec3 sGray = vec3(dot(smoothCol, LUMA));
-      smoothCol = mix(sGray, smoothCol, pxUseSmoothCloth ? 1.20 : 1.08);
+      smoothCol = mix(sGray, smoothCol, pxIsCloth ? 1.22 : 1.04);
+
+      if (pxIsCloth && uCapeFinishMode >= 1) {
+        // Flowing ASCII-based cloth compositing (Row 12 drapery ramp: ' :;|/\|!iIl|+=-=#%88##@@##')
+        // locked cleanly to the character's screen anchor at full legible character cell resolution
+        // so vertical drapery glyphs trace every 3D fold without collapsing into tiny dots.
+        bool isFullAsciiCloth = (uCapeFinishMode == 2);
+        vec2 clCellSize = cCellSize;
+        vec2 clAnchor = (pxCharMask.a > 0.75) ? uCharAnchorPx : uWorldAnchorPx;
+        vec2 clCellUv;
+        vec2 clBase;
+        evalLockedGrid(clAnchor, clCellSize, clCellUv, clBase);
+
+        // Blend cell-center shading (only when cell center is also cloth, preventing armor bleed)
+        // with pixel-local fold shading so deep vertical drapery pleats remain razor-sharp.
+        vec4 clCenterMask = texture2D(uCharMaskTex, clampPx(clBase));
+        bool clCenterIsCloth = (clCenterMask.a > 0.22) && (clCenterMask.g > clCenterMask.r);
+        vec3 clSampleCol = smoothCol;
+        if (clCenterIsCloth) {
+          vec3 clCellTn = tonemap(texture2D(uCharTex, clampPx(clBase)).rgb * 1.18);
+          clSampleCol = mix(smoothCol, clCellTn, isFullAsciiCloth ? 0.65 : 0.42);
+        }
+        float clL = dot(clSampleCol, LUMA);
+        float clMapped = clamp(pow(clamp(clL * 1.55, 0.0, 1.0), 0.86), 0.14, 0.96);
+        clMapped = quantizeTone(clMapped, activeToneSteps);
+        float clGlyph = sampleGlyphSmooth(
+          12.0,
+          clMapped,
+          clCellUv,
+          clCellSize,
+          uGlyphSmoothing * 0.24,
+          0.36,
+          0.64
+        );
+
+        vec3 clChroma = clSampleCol / max(max(clSampleCol.r, max(clSampleCol.g, clSampleCol.b)), 0.001);
+        vec3 clInk = mix(clSampleCol * 1.44, clChroma * clamp(clL * 1.42 + 0.08, 0.14, 0.86), 0.22);
+        clInk *= mix(0.46, 1.18, clMapped);
+        vec3 clBacking = isFullAsciiCloth
+          ? vec3(0.006, 0.008, 0.014)
+          : smoothCol * 0.38;
+        smoothCol = mix(clBacking, clInk, clGlyph * (isFullAsciiCloth ? 0.96 : 0.84));
+      }
+
       if (uLightningFlash > 0.001) {
-        float lCatch = pxUseSmoothLeather ? (0.14 + 0.30 * sL) : (0.10 + 0.24 * sL);
+        float lCatch = pxIsLeather ? (0.08 + 0.24 * sL) : (0.10 + 0.22 * sL);
         smoothCol = min(smoothCol + vec3(0.52, 0.68, 0.92) * uLightningFlash * lCatch, vec3(0.96, 0.98, 1.0));
       }
       float smOutL = dot(smoothCol, LUMA);
@@ -1034,7 +1080,7 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
         }
       }
 
-      vec3 cTn = tonemap(cAvg * (uCharGlyphMode == 0 ? 1.48 : 1.40));
+      vec3 cTn = tonemap(cAvg * (uCharGlyphMode == 0 ? 1.54 : 1.40));
       float cL = dot(cTn, LUMA);
       vec3 inkBg = uAsciiStyleMode == 3 ? vec3(0.004, 0.006, 0.011) : vec3(0.007, 0.009, 0.015);
       float cBP = uBlackPoint * 0.72;
@@ -1044,7 +1090,7 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
 
       bool cEdgeHit = false;
       float cContourCol = 0.0;
-      if (useEdgeOutline) {
+      if (useEdgeOutline && uCharGlyphMode != 0) {
         float cEdgeMag;
         evalSobelEdge(uCharTex, cBase, cCellSize, cEdgeMag, cContourCol);
         cEdgeHit = cEdgeMag > edgeThresh * 1.15;
@@ -1055,10 +1101,14 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
         if (uAsciiStyleMode == 4 && uAsciiGlyphJitter > 0.0005) {
           vec2 cOrigin = isPlayerChar ? uCharOriginPx : uWorldOriginPx;
           vec2 cCellId = floor((cBase - cOrigin) / cCellSize);
-          float cJitter = (staticHash(cCellId) - 0.5) * uAsciiGlyphJitter * (uCharGlyphMode == 0 ? 0.45 : 0.70);
+          float cJitter = (staticHash(cCellId) - 0.5) * uAsciiGlyphJitter * (uCharGlyphMode == 0 ? 0.35 : 0.70);
           cLGlyph = clamp(cLGlyph + cJitter, cBP + 0.01, 0.74);
         }
-        float mapped = clamp((cLGlyph - cBP) / max(0.05, 0.74 - cBP), 0.0, 1.0);
+        float ceilingL = (uCharGlyphMode == 0) ? 0.66 : 0.74;
+        float mapped = clamp((cLGlyph - cBP) / max(0.05, ceilingL - cBP), 0.0, 1.0);
+        if (uCharGlyphMode == 0) {
+          mapped = pow(mapped, 0.84);
+        }
         mapped = quantizeTone(mapped, activeToneSteps);
 
         float gAlpha;
@@ -1075,9 +1125,9 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
           if (uAsciiStyleMode == 3) {
             float fmInBounds;
             vec2 fmPadUv = applyTerminalPad(cCellUv, fmInBounds);
-            gAlpha = fmInBounds * sampleGlyphSmooth(11.0, mapped, fmPadUv, cCellSize, uGlyphSmoothing * 0.22, 0.36, 0.64);
+            gAlpha = fmInBounds * sampleGlyphSmooth(11.0, mapped, fmPadUv, cCellSize, uGlyphSmoothing * 0.20, 0.38, 0.62);
           } else {
-            gAlpha = sampleGlyphSmooth(11.0, mapped, cCellUv, cCellSize, uGlyphSmoothing * 0.28, 0.36, 0.64);
+            gAlpha = sampleGlyphSmooth(11.0, mapped, cCellUv, cCellSize, uGlyphSmoothing * 0.24, 0.38, 0.62);
           }
         } else if (uAsciiStyleMode == 2) {
           // Material Ramps: crisp high-contrast character & weapon silhouettes on Row 1.
@@ -1522,7 +1572,12 @@ export class AsciiPostProcess {
     this.worldRT = new THREE.WebGLRenderTarget(1, 1, { ...linearDepth, depthTexture: this.worldDepthTex });
     this.worldMaskRT = new THREE.WebGLRenderTarget(1, 1, linearDepth);
     this.charRT = new THREE.WebGLRenderTarget(1, 1, linearDepth);
-    this.charMaskRT = new THREE.WebGLRenderTarget(1, 1, linearDepth);
+    // NearestFilter guarantees discrete one-hot RGB material IDs (Metal/Cloth/Leather) never bleed across edges.
+    this.charMaskRT = new THREE.WebGLRenderTarget(1, 1, {
+      ...linearDepth,
+      minFilter: THREE.NearestFilter,
+      magFilter: THREE.NearestFilter,
+    });
     this.grassRT = new THREE.WebGLRenderTarget(1, 1, linearDepth);
     this.canopyRT = new THREE.WebGLRenderTarget(1, 1, { ...linearDepth, depthTexture: this.canopyDepthTex });
     this.atmoRT = new THREE.WebGLRenderTarget(1, 1, linearDepth);
@@ -1621,7 +1676,7 @@ export class AsciiPostProcess {
         uFogMode: { value: this.fogModeToInt(this.config.fogMode) },
         uAsciiStyleMode: { value: this.asciiStyleModeToInt(this.config.asciiStyleMode) },
         uCharGlyphMode: { value: this.config.charGlyphMode === 'alphanumeric' ? 1 : 0 },
-        uAsciiClothMode: { value: 0.0 },
+        uCapeFinishMode: { value: 1 },
         uAsciiEdgeStrength: { value: this.config.asciiEdgeStrength },
         uAsciiToneSteps: { value: this.config.asciiToneSteps },
         uAsciiGlyphJitter: { value: this.config.asciiGlyphJitter },
@@ -1720,43 +1775,22 @@ export class AsciiPostProcess {
 
       const u = mat.uniforms;
       const capeRefs = object.userData.capeAnimUniforms as CapeAnimUniformRefs | undefined;
-      let dirty = false;
 
-      if (maskVec.x !== r || maskVec.y !== g || maskVec.z !== b || maskVec.w !== playerAlpha) {
-        maskVec.set(r, g, b, playerAlpha);
-        dirty = true;
-      }
+      maskVec.set(r, g, b, playerAlpha);
 
       if (capeRefs) {
-        if (u.uCapeActive.value !== 1.0) {
-          u.uCapeActive.value = 1.0;
-          dirty = true;
-        }
-        const t = capeRefs.uTime.value;
-        const mv = capeRefs.uMoveVel.value;
-        const ws = capeRefs.uWindSpeed.value;
-        const fd = capeRefs.uCapeFoldDepth.value;
-        if (
-          u.uCapeTime.value !== t ||
-          moveVel.x !== mv.x ||
-          moveVel.y !== mv.y ||
-          u.uCapeWindSpeed.value !== ws ||
-          u.uCapeFoldDepth.value !== fd
-        ) {
-          u.uCapeTime.value = t;
-          moveVel.copy(mv);
-          u.uCapeWindSpeed.value = ws;
-          u.uCapeFoldDepth.value = fd;
-          dirty = true;
-        }
-      } else if (u.uCapeActive.value !== 0.0) {
+        u.uCapeActive.value = 1.0;
+        u.uCapeTime.value = capeRefs.uTime.value;
+        moveVel.copy(capeRefs.uMoveVel.value);
+        u.uCapeWindSpeed.value = capeRefs.uWindSpeed.value;
+        u.uCapeFoldDepth.value = capeRefs.uCapeFoldDepth.value;
+      } else {
         u.uCapeActive.value = 0.0;
-        dirty = true;
       }
 
-      if (dirty) {
-        mat.uniformsNeedUpdate = true;
-      }
+      // Always mark uniformsNeedUpdate (WebGLUniforms.upload has its own per-program value cache,
+      // preventing stale cross-material uniform caches when player & NPC masks share one program).
+      mat.uniformsNeedUpdate = true;
     };
 
     return mat;
@@ -1768,9 +1802,10 @@ export class AsciiPostProcess {
     this.compositeMaterial.uniforms.uCharGlyphMode.value = mode === 'alphanumeric' ? 1 : 0;
   }
 
-  /** Switch character cloth compositing between smooth 3D velvet/woven cloth and 2x ASCII cloth. */
+  /** Switch character cloth compositing between Velvet Smooth (0), Flowing ASCII Weave (1), and Full ASCII Drapery (2). */
   public setCapeFinishMode(finish: CapeFinishMode): void {
-    this.compositeMaterial.uniforms.uAsciiClothMode.value = finish === 'ascii_cloth' ? 1.0 : 0.0;
+    this.compositeMaterial.uniforms.uCapeFinishMode.value =
+      finish === 'velvet_smooth' ? 0 : finish === 'ascii_cloth' ? 2 : 1;
   }
 
   private fogModeToInt(mode: V2RenderConfig['fogMode']): number {
@@ -1880,8 +1915,12 @@ export class AsciiPostProcess {
     const wY = quantize(c.worldCellSize * cellScale * 1.92 * dpr, 8);
     const wX = quantize(wY * 0.52, 4);
 
-    const cY = quantize(wY / c.charDensity, 4);
-    const cX = quantize(cY * 0.52, 2);
+    // Keep character cells large enough (>= 4x8 logical px) so forged-metal armor symbols
+    // (# @ % & 8 6 0) and vertical cloth drapery glyphs (| / \ : ; #) remain razor-sharp and readable.
+    const minCharY = quantize(8 * dpr, 8);
+    const minCharX = quantize(4 * dpr, 4);
+    const cY = quantize(Math.max(wY * 0.74, wY / c.charDensity), minCharY);
+    const cX = quantize(cY * 0.54, minCharX);
 
     const gY = quantize(wY / c.groundDensity, 4);
     const gX = quantize(gY * 0.52, 2);

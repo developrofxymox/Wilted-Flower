@@ -438,24 +438,31 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
     vec3 moonHalf = normalize(fixedViewDir + moonDirN);
     float halfAlign = max(dot(rippleNormal, moonHalf), 0.0);
 
-    // World-fixed lunar disc reflection anchored solely to the sky projection (no cameraPosition drift).
+    // World-fixed lunar disc reflection anchored solely to the sky projection (uLightDir)
+    // and perturbed by flowing horizontal water ripples (zero cameraPosition / uPlayerPos drift).
     vec2 skyAnchor = moonHoriz * moonDist;
-    float discPerp = mod(dot(vWorld - skyAnchor, moonPerp) + 18.0, 36.0) - 18.0;
-    float discAlong = mod(dot(vWorld - skyAnchor, moonHoriz) + 18.0, 36.0) - 18.0;
+    float discPerp = mod(dot(vWorld - skyAnchor, moonPerp) + 21.0, 42.0) - 21.0;
+    float discAlong = mod(dot(vWorld - skyAnchor, moonHoriz) + 21.0, 42.0) - 21.0;
     vec2 md = moonPerp * discPerp + moonHoriz * discAlong;
     // Compensate for 3/4 camera pitch foreshortening so the lunar disc reads circular on screen.
     md.y *= 0.72;
-    md.x += waveRip * 0.11 * max(0.35, uWakeStrength * 1.8);
+    // Perturb horizontally by animated dark water ripples + local wakes so the moon shimmers organically.
+    float horizRippleWave = sin(vWorld.y * 4.4 - flowPhase * 1.15 + slowInk * 4.2 + vWorld.x * 0.35);
+    float fineRippleWave  = sin(vWorld.y * 8.6 + streamCoord.x * 1.6 - flowPhase * 1.65);
+    md.x += ripNx * 0.46 + horizRippleWave * 0.16 + waveRip * 0.14 * max(0.35, uWakeStrength * 1.8);
+    md.y += ripNz * 0.10;
     float moonClip = 1.0 - smoothstep(-0.65, -0.16, edgeDist);
-    float moonCrater = evaluateMoonCraterPattern(md, 1.85, wFwMax) * moonClip * (1.0 - bankShadow * 0.88);
-    float keyStrength = clamp(uKeyLightIntensity / 2.7, 0.40, 1.65);
-    float moonLum = moonCrater * 0.58 * clamp(0.75 + 0.25 * keyStrength, 0.65, 1.15);
+    // Dark horizontal ASCII water ripple troughs slice across the bright circular moon reflection.
+    float rippleSlice = mix(0.26, 1.0, smoothstep(-0.48, 0.36, horizRippleWave * 0.68 + fineRippleWave * 0.32));
+    float moonCrater = evaluateMoonCraterPattern(md, 2.35, wFwMax) * moonClip * (1.0 - bankShadow * 0.86);
+    float keyStrength = clamp(uKeyLightIntensity / 2.7, 0.45, 1.65);
+    float moonLum = moonCrater * rippleSlice * 0.84 * clamp(0.80 + 0.22 * keyStrength, 0.72, 1.22);
 
     // Shimmering sky-locked moonlight across flowing ripples driven purely by reflect(viewDir, rippleNormal) · uLightDir.
     float rippleGlint = pow(reflAlign, 5.5) * 0.62 + pow(halfAlign, 18.0) * 0.72;
     float crestBreakup = smoothstep(0.38, 0.88, 0.5 + 0.5 * sin(dot(vWorld, moonHoriz) * 2.8 - flowPhase * 1.3 + slowInk * 4.8));
     float elevSheenMul = mix(1.24, 0.84, (moonElev - 0.22) / 0.74);
-    float moonSheen = rippleGlint * (0.45 + 0.55 * crestBreakup) * moonClip * (1.0 - bankShadow * 0.82) * 0.34 * keyStrength * elevSheenMul;
+    float moonSheen = rippleGlint * (0.45 + 0.55 * crestBreakup) * moonClip * (1.0 - bankShadow * 0.82) * 0.38 * keyStrength * elevSheenMul;
     vec3 moonSheenCol = mix(vec3(0.46, 0.68, 0.94), uOverallLightColor, 0.55) * moonSheen;
 
     float outAlpha = 1.0;

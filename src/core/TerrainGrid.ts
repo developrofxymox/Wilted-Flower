@@ -286,6 +286,29 @@ export class TerrainGrid {
     return Math.hypot(dhdx, dhdz);
   }
 
+  /**
+   * Zero-allocation central-difference height gradient `(dh/dx, dh/dz, |grad(h)|)` at `(x, z)`
+   * used for smooth slide-along-cliff collision response on terraced crags.
+   */
+  public getSlopeGradientAt(
+    x: number,
+    z: number,
+    out: { dx: number; dz: number; mag: number },
+  ): void {
+    if (!this.hasElevation) {
+      out.dx = 0;
+      out.dz = 0;
+      out.mag = 0;
+      return;
+    }
+    const eps = this.worldSize / this.resolution;
+    const dx = (this.getHeightAt(x + eps, z) - this.getHeightAt(x - eps, z)) / (2 * eps);
+    const dz = (this.getHeightAt(x, z + eps) - this.getHeightAt(x, z - eps)) / (2 * eps);
+    out.dx = dx;
+    out.dz = dz;
+    out.mag = Math.hypot(dx, dz);
+  }
+
   private index(x: number, y: number, channel: TerrainChannel): number {
     return (y * this.resolution + x) * 4 + channel;
   }

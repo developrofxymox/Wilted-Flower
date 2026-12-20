@@ -248,6 +248,7 @@ export class Engine {
   private readonly grassActorsScratch = new Float32Array(MAX_GRASS_ACTORS * 4);
   private readonly worldPickScratch = { x: 0, y: 0 };
   private readonly aimScratch = { x: 0, y: 0 };
+  private enforceCliffSlopeCollision = false;
   private readonly postRenderParams: AsciiPostRenderParams;
   private readonly frameCtx: FrameContext;
   private readonly hudStateScratch: Parameters<Hud['update']>[0];
@@ -268,6 +269,7 @@ export class Engine {
   // user-toggleable from the Settings tab.
   private readonly camFocus = new THREE.Vector2(0, 0);
   private camFocusY = 0;
+  private playerVisualY = 0;
   private cameraLeanEnabled = this.loadCameraLeanEnabled();
   private leanAmount = 0;
 
@@ -652,6 +654,8 @@ export class Engine {
         this.syncBodyRenderModes(next);
         return next;
       },
+      getBodyPreviewYawDeg: () => this.player3D.getPreviewYawDeg(),
+      setBodyPreviewYawDeg: (deg) => this.player3D.setPreviewYawDeg(deg),
       returnToTitle: () => this.returnToTitle(),
       onClose: () => this.closeInventory(),
     };
@@ -934,7 +938,12 @@ export class Engine {
 
   /** Persist current run progress & deterministic run seed to localStorage. */
   public saveCurrentRun(silent = true): boolean {
-    if (this.startScreenActive || this.victoryScreenActive || this.isTutorialLevel) {
+    if (
+      this.startScreenActive ||
+      this.victoryScreenActive ||
+      this.isTutorialLevel ||
+      this.activeTheme.id === 'test_lvl1'
+    ) {
       return false;
     }
     const def = this.levelManager?.getActiveDefinition();
@@ -1260,6 +1269,8 @@ export class Engine {
     this.victoryScreen.hide();
     this.hud.setVisible(true);
     this.levelManager?.loadLevel(data, announce);
+    this.enforceCliffSlopeCollision =
+      this.levelManager?.getActiveDefinition()?.generatorKind === 'terraced_crags';
     const boss = this.enemies.getBoss();
     this.levelHadBoss = !!boss;
     if (boss) {
@@ -1289,7 +1300,7 @@ export class Engine {
         this.levelManager?.setCheckpointBrazierLit(true);
         this.setPlayerPosition(saved.activeCheckpointX, saved.activeCheckpointZ);
       }
-    } else if (!this.isTutorialLevel) {
+    } else if (!this.isTutorialLevel && data.id !== 'test_lvl1') {
       this.saveCurrentRun(true);
     }
 
@@ -1502,7 +1513,9 @@ export class Engine {
       syncV2SurfaceLighting(this.moonLight.color, dungeonAmb, this.keyLightDirScratch);
     } else {
       const isDarkAct =
-        this.activeTheme.id === 'act1_hollow' || this.activeTheme.id === 'act2_orchard';
+        this.activeTheme.id === 'act1_hollow' ||
+        this.activeTheme.id === 'act2_orchard' ||
+        this.activeTheme.id === 'test_lvl1';
       this.moonLight.color.copy(sunColor);
       this.ambientLight.color.copy(ambientColor);
       // Restrained omnidirectional fill so directional moonlight & cast shadows carry clear chiaroscuro punch.
@@ -1546,6 +1559,7 @@ export class Engine {
     this.playerPos.set(x, y);
     this.camFocus.set(x, y);
     this.camFocusY = gy;
+    this.playerVisualY = gy;
     this.player3D.group.position.set(x, gy, -y);
     this.camera.position.set(x, CAMERA_HEIGHT + gy, -y + CAMERA_BACK);
     this.camera.lookAt(x, LOOK_HEIGHT + gy, -y);
@@ -2300,7 +2314,7 @@ export class Engine {
       // Guarantee camera world matrices are up-to-date after follow/damping/zoom
       // before surface uniforms, reflections, grid-lock offsets, or scene RTs run.
       this.camera.updateMatrixWorld(true);
-      syncV2SurfacePlayer(this.playerPos, this.camera, this.getPlayerGroundY(), elapsed);
+      syncV2SurfacePlayer(this.playerPos, this.camera, this.playerVisualY, elapsed);
 
       this.player3D.renderPortrait(
         this.renderer,
@@ -2999,6 +3013,10 @@ export class Engine {
       this.lungeVy = 0;
     }
 
+    if (this.enforceCliffSlopeCollision && !this.inDungeon && this.terrain) {
+      this.resolveSteepCliffMovement(prevPlayerX, prevPlayerY);
+    }
+
     this.collision.resolve(this.playerPos, PLAYER_RADIUS);
 
     if (this.inDungeon) {
@@ -3031,6 +3049,15 @@ export class Engine {
       }
     }
 
+    // Smooth vertical foot elevation so stepping across small bumps, lips, dips, or gaps glides cleanly.
+    const rawGroundY = this.getPlayerGroundY();
+    if (this.terrain?.hasElevation && !this.inDungeon) {
+      const yDamp = 1 - Math.exp(-20 * dt);
+      this.playerVisualY += (rawGroundY - this.playerVisualY) * yDamp;
+    } else {
+      this.playerVisualY = rawGroundY;
+    }
+
     this.updateFollowCamera(dt, state.moveX, true);
 
     // Recompute aim against the settled camera for the sword + facing.
@@ -3040,7 +3067,7 @@ export class Engine {
     this.aimX = aimX;
     this.aimY = aimY;
 
-    const playerGroundY = this.getPlayerGroundY();
+    const playerGroundY = this.playerVisualY;
     const emberCastProgress =
       this.emberCastTimer > 0 ? 1 - this.emberCastTimer / EMBER_LANCE_CAST_DURATION : 0;
     this.weapon.update(dt, aimX, aimY, this.playerPos.x, this.playerPos.y);
@@ -3322,6 +3349,83 @@ export class Engine {
     }
   }
 
+  /**
+   * Smooth C1-continuous cliff-wall resistance for terraced crags (zero heap allocations):
+   * - Never snaps backward or snags on riverbanks, ramps, small terrace steps, bumps, or gaps.
+   * - Uses a smoothed 2.4u-span macro gradient and smoothly ramps uphill/drop resistance from 0..1
+   *   strictly on genuinely towering sheer cliff walls (`slope 1.35..1.95`, `wallH 2.4..3.6u`),
+   *   so velocity glides smoothly into tangent movement along cliff rims and onto ramps.
+   */
+  private resolveSteepCliffMovement(prevX: number, prevY: number): void {
+    const terrain = this.terrain;
+    if (!terrain || !terrain.hasElevation) return;
+
+    const targetX = this.playerPos.x;
+    const targetY = this.playerPos.y;
+    const totalDx = targetX - prevX;
+    const totalDy = targetY - prevY;
+    const totalDist = Math.hypot(totalDx, totalDy);
+    if (totalDist < 1e-5) return;
+
+    const GRAD_SPAN = 1.2;
+    const smooth01 = (e0: number, e1: number, x: number): number => {
+      const t = x <= e0 ? 0 : x >= e1 ? 1 : (x - e0) / (e1 - e0);
+      return t * t * (3 - 2 * t);
+    };
+
+    // Sub-step only high-speed dashes so normal movement is a single continuous projection.
+    const steps = totalDist > 0.6 ? Math.min(3, Math.ceil(totalDist / 0.5)) : 1;
+    const subDx = totalDx / steps;
+    const subDy = totalDy / steps;
+
+    let curX = prevX;
+    let curY = prevY;
+
+    for (let s = 0; s < steps; s++) {
+      const candX = curX + subDx;
+      const candY = curY + subDy;
+      // Clamp underwater bed depth to wading floor (-0.48) so exiting rivers never triggers cliff resistance.
+      const curH = Math.max(-0.48, terrain.getHeightAt(curX, curY));
+
+      const hR = Math.max(-0.48, terrain.getHeightAt(candX + GRAD_SPAN, candY));
+      const hL = Math.max(-0.48, terrain.getHeightAt(candX - GRAD_SPAN, candY));
+      const hU = Math.max(-0.48, terrain.getHeightAt(candX, candY + GRAD_SPAN));
+      const hD = Math.max(-0.48, terrain.getHeightAt(candX, candY - GRAD_SPAN));
+      const gx = (hR - hL) / (2 * GRAD_SPAN);
+      const gz = (hU - hD) / (2 * GRAD_SPAN);
+      const slope = Math.hypot(gx, gz);
+
+      if (slope <= 1.35) {
+        curX = candX;
+        curY = candY;
+        continue;
+      }
+
+      const nx = gx / slope;
+      const nz = gz / slope;
+      const dotUphill = subDx * nx + subDy * nz;
+
+      let resist = 0;
+      if (dotUphill > 0) {
+        const wallH = Math.max(-0.48, terrain.getHeightAt(candX + nx * 1.4, candY + nz * 1.4)) - curH;
+        const slopeW = smooth01(1.35, 1.95, slope);
+        const wallW = smooth01(this.stats.isDashing ? 2.9 : 2.4, this.stats.isDashing ? 4.2 : 3.6, wallH);
+        resist = slopeW * wallW;
+      } else if (dotUphill < 0 && slope > 1.65) {
+        const dropH = curH - Math.max(-0.48, terrain.getHeightAt(candX - nx * 1.4, candY - nz * 1.4));
+        const slopeW = smooth01(1.65, 2.25, slope);
+        const dropW = smooth01(this.stats.isDashing ? 4.2 : 3.5, this.stats.isDashing ? 5.6 : 4.8, dropH);
+        resist = slopeW * dropW;
+      }
+
+      // Smoothly project out only the resisted into-cliff component (zero binary snap-back).
+      curX += subDx - nx * (dotUphill * resist);
+      curY += subDy - nz * (dotUphill * resist);
+    }
+
+    this.playerPos.set(curX, curY);
+  }
+
   /** Aim vector from the mouse cursor (world space), relative to the player (reuses scratch). */
   private computeAim(state: InputState): { x: number; y: number } {
     const world = this.ndcToWorld(state.mouseNdc.x, state.mouseNdc.y);
@@ -3337,13 +3441,14 @@ export class Engine {
    * final frame.
    */
   private updateFollowCamera(dt: number, moveX: number, advanceFollow = true): void {
-    const playerGroundY = this.getPlayerGroundY();
+    const playerGroundY = this.playerVisualY;
 
     if (advanceFollow) {
       const followDamp = 1 - Math.exp(-11.5 * dt);
+      const yFollowDamp = 1 - Math.exp(-14.5 * dt);
       this.camFocus.x += (this.playerPos.x - this.camFocus.x) * followDamp;
       this.camFocus.y += (this.playerPos.y - this.camFocus.y) * followDamp;
-      this.camFocusY += (playerGroundY - this.camFocusY) * followDamp;
+      this.camFocusY += (playerGroundY - this.camFocusY) * yFollowDamp;
 
       // Subtle continuous camera breathing pull-back inside boss arenas so the perimeter & volleys frame cleanly.
       let arenaZoomTarget = 0;
@@ -3436,7 +3541,7 @@ export class Engine {
       this.lastShadowFSnap = NaN;
     }
 
-    this.shadowCenter.set(centerX, 0, -centerY);
+    this.shadowCenter.set(centerX, this.camFocusY, -centerY);
     const rSnap = Math.floor(this.shadowCenter.dot(this.shadowRight) / texelSizeX + 0.5) * texelSizeX;
     const uSnap = Math.floor(this.shadowCenter.dot(this.shadowUp) / texelSizeY + 0.5) * texelSizeY;
     // Snap forward depth axis to 1-unit steps so walking never shifts shadow depth bias every frame.

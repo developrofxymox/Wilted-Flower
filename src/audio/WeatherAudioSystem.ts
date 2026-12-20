@@ -235,30 +235,32 @@ export class WeatherAudioSystem {
     const now = ctx.currentTime;
 
     try {
-      // 1. Rain bed: delicate meditative pink-noise patter + gentle rain body
+      // 1. Rain bed: meditative patter on standard acts, fuller heavy storm wash when rain > 0.65
       if (this.rainPatterGain && this.rainPatterBpf && this.rainShowerGain) {
-        const patterTarget = rain > 0.002 ? Math.pow(rain, 0.85) * 0.24 : 0;
-        const patterCenterHz = lerp(1650, 2650, rain);
-        const showerTarget = rain > 0.002 ? Math.pow(rain, 1.35) * 0.27 : 0;
+        const stormSurge = rain > 0.65 ? (rain - 0.65) / 0.35 : 0;
+        const patterTarget = rain > 0.002 ? Math.pow(rain, 0.85) * (0.24 + stormSurge * 0.10) : 0;
+        const patterCenterHz = lerp(1650, 2850, rain);
+        const showerTarget = rain > 0.002 ? Math.pow(rain, 1.35) * (0.27 + stormSurge * 0.16) : 0;
 
         this.rainPatterGain.gain.setTargetAtTime(patterTarget, now, 0.24);
         this.rainPatterBpf.frequency.setTargetAtTime(patterCenterHz, now, 0.28);
         this.rainShowerGain.gain.setTargetAtTime(showerTarget, now, 0.28);
       }
 
-      // 2. Subtle atmospheric breeze (soft airy breath rather than gale/tornado roar)
+      // 2. Atmospheric breeze (calm sigh on standard acts; fuller mountain gale howl when wind > 0.55)
       if (this.windHowlBpf && this.windHowlGain && this.windLowBpf && this.windLowGain) {
         const gSlow = 0.5 + 0.5 * Math.sin(this.windPhase * 0.48);
         const gMid = 0.5 + 0.5 * Math.sin(this.windPhase * 1.12 + 1.25);
         const gFast = 0.5 + 0.5 * Math.sin(this.windPhase * 2.05 + 2.6);
         const gust = gSlow * 0.58 + gMid * 0.30 + gFast * 0.12;
+        const galeSurge = wind > 0.55 ? (wind - 0.55) / 0.45 : 0;
 
-        const howlFreq = 155 + (wind * 0.55 + gust * 0.45) * 210; // gentle 155Hz..365Hz sigh
-        const lowFreq = 125 + (wind * 0.50 + gust * 0.50) * 145;  // soft 125Hz..270Hz air
+        const howlFreq = 155 + (wind * 0.55 + gust * 0.45) * (210 + galeSurge * 120);
+        const lowFreq = 125 + (wind * 0.50 + gust * 0.50) * (145 + galeSurge * 65);
 
         const gustEnvelope = 0.45 + 0.55 * gust;
-        const howlTarget = wind > 0.002 ? Math.pow(wind, 1.15) * 0.075 * gustEnvelope : 0;
-        const lowTarget = wind > 0.002 ? Math.pow(wind, 1.0) * 0.095 * (0.50 + 0.50 * gSlow) : 0;
+        const howlTarget = wind > 0.002 ? Math.pow(wind, 1.15) * (0.075 + galeSurge * 0.085) * gustEnvelope : 0;
+        const lowTarget = wind > 0.002 ? Math.pow(wind, 1.0) * (0.095 + galeSurge * 0.095) * (0.50 + 0.50 * gSlow) : 0;
 
         this.windHowlBpf.frequency.setTargetAtTime(howlFreq, now, 0.24);
         this.windHowlGain.gain.setTargetAtTime(howlTarget, now, 0.26);

@@ -29,6 +29,7 @@ import {
 import {
   generateDungeonLayout,
   generateGuidedValley,
+  generateTerracedCrags,
   type BossArena,
   type DungeonEntrance,
   type DungeonLayout,
@@ -106,6 +107,39 @@ export class LevelManager {
     }
     if (def.generatorKind === 'wheatfield') {
       return LevelManager.createSunsetWheatfieldLevel();
+    }
+    if (def.generatorKind === 'terraced_crags') {
+      const levelSeed =
+        runSeed !== undefined ? deriveLevelSeed(def.seed, runSeed, def.index) : def.seed;
+      const world = generateTerracedCrags(def, [], { seed: levelSeed });
+      const entities: PlacedEntity[] = [];
+      const roamSpots = world.roamingSpots ?? [];
+      for (let i = 0; i < roamSpots.length; i++) {
+        const spot = roamSpots[i];
+        entities.push({
+          id: `${def.id}_roam_${i + 1}`,
+          kind: 'enemy',
+          assetId: spot.assetId,
+          x: spot.x,
+          y: spot.z,
+          group: `roam_${i + 1}`,
+        });
+      }
+      const terrain = TerrainGrid.fromGeneratedLevel1(world);
+      const heightPayload = terrain.heightMapToBase64();
+      return {
+        id: def.id,
+        name: def.name,
+        worldSize: terrain.worldSize,
+        gridResolution: terrain.resolution,
+        terrainBase64: terrain.toBase64(),
+        heightMapBase64: heightPayload?.base64,
+        heightMin: heightPayload?.heightMin,
+        heightMax: heightPayload?.heightMax,
+        forestSeed: levelSeed,
+        spawn: world.spawn,
+        entities,
+      };
     }
 
     const levelSeed =
@@ -434,14 +468,18 @@ export class LevelManager {
 
   /** North portal coordinates where the Sun Seal activates upon boss defeat. */
   public getPortalPos(): PortalPos | null {
-    if (this.valleyWorld) return this.valleyWorld.portalPos;
+    if (this.valleyWorld) {
+      return this.valleyWorld.hasBossArena === false ? null : this.valleyWorld.portalPos;
+    }
     if (this.activeDef?.fixedPortalPos) return this.activeDef.fixedPortalPos;
     return null;
   }
 
   /** Active boss arena center and radius (used for camera breathing & threshold alignment). */
   public getBossArena(): BossArena | null {
-    if (this.valleyWorld) return this.valleyWorld.bossArena;
+    if (this.valleyWorld) {
+      return this.valleyWorld.hasBossArena === false ? null : this.valleyWorld.bossArena;
+    }
     if (this.activeDef?.id === 'act3_wheatfield') {
       this.standaloneBossArenaCache.x = 0;
       this.standaloneBossArenaCache.z = 0;
@@ -451,8 +489,13 @@ export class LevelManager {
     return null;
   }
 
-  /** Playable valley / tutorial glade half-extents for soft boundary backstop in Engine. */
+  /** Playable valley / tutorial glade / open-world half-extents for soft boundary backstop in Engine. */
   public getValleyBounds(): { halfWidth: number; halfLength: number } | null {
+    if (this.activeDef?.worldBounds) {
+      this.valleyBoundsCache.halfWidth = this.activeDef.worldBounds.width * 0.5 - 3.5;
+      this.valleyBoundsCache.halfLength = this.activeDef.worldBounds.depth * 0.5 - 3.5;
+      return this.valleyBoundsCache;
+    }
     if (this.valleyWorld) {
       this.valleyBoundsCache.halfWidth = this.valleyWorld.valleyWidth * 0.5 + 3.5;
       this.valleyBoundsCache.halfLength = this.valleyWorld.valleyLength * 0.5 + 3.5;
@@ -569,7 +612,10 @@ export class LevelManager {
       this.terrain.setHeightMapFromBase64(data.heightMapBase64, data.heightMin, data.heightMax);
     }
 
-    if (this.activeDef?.generatorKind === 'guided_valley') {
+    if (
+      this.activeDef?.generatorKind === 'guided_valley' ||
+      this.activeDef?.generatorKind === 'terraced_crags'
+    ) {
       const seed = data.forestSeed || this.activeDef.seed;
       const defForGen: LevelDefinition =
         data.gridResolution !== this.activeDef.terrain.resolution ||
@@ -583,11 +629,11 @@ export class LevelManager {
               },
             }
           : this.activeDef;
-      this.valleyWorld = generateGuidedValley(
-        defForGen,
-        LevelManager.buildEntityTreeExclusions(data.entities),
-        { seed },
-      );
+      const exclusions = LevelManager.buildEntityTreeExclusions(data.entities);
+      this.valleyWorld =
+        this.activeDef.generatorKind === 'terraced_crags'
+          ? generateTerracedCrags(defForGen, exclusions, { seed })
+          : generateGuidedValley(defForGen, exclusions, { seed });
       if (!this.terrain.hasElevation) {
         this.terrain.setHeightMap(this.valleyWorld.heightMap);
       }
@@ -713,11 +759,13 @@ export class LevelManager {
   /** Live-update the structural albedo tint from the palette Structure channel. */
   public setStructureColor(hex: string): void {
     this.worldModels?.setStructureTint(hex);
+    this.ground?.setStructureColor(hexToColor(hex));
   }
 
   /** Live-update sculpted rock/boulder/cliff tint. */
   public setRockColor(hex: string): void {
     this.worldModels?.setRockTint(hex);
+    this.ground?.setRockColor(hexToColor(hex));
   }
 
   /** Live-update dungeon & archway torch light + flame core colour. */
@@ -874,6 +922,7 @@ export class LevelManager {
       170,
       85,
       this.engine.renderConfig,
+      this.terrain,
     );
     const weatherPalette = this.engine.isHoldSettingsAcrossLevels()
       ? this.engine.getActivePalette()
@@ -949,6 +998,8 @@ export class LevelManager {
     );
     this.ground.setGroundColor(hexToColor(palette.groundColor));
     this.ground.setPathColor(hexToColor(palette.pathColor));
+    this.ground.setRockColor(hexToColor(palette.rockColor));
+    this.ground.setStructureColor(hexToColor(palette.structureColor));
     this.ground.setLightingColors(sunColor, ambientColor);
     this.ground.setKeyLightDir(this.engine.getKeyLightDir());
 
@@ -968,6 +1019,7 @@ export class LevelManager {
       clearingRadius: this.theme.clearingRadius,
       warmWildflowers,
       flowerDensity,
+      strictCliffExclusion: def?.generatorKind === 'terraced_crags',
       config: cfg,
     });
     this.engine.addLayer(this.ground);
@@ -1246,7 +1298,7 @@ export class LevelManager {
           worldX: t.worldX,
           worldY: t.worldY,
           scale: t.scale,
-          elevation: this.terrain.getHeightAt(t.worldX, t.worldY) - 0.12,
+          elevation: this.terrain.getHeightAt(t.worldX, t.worldY) - 0.18,
           leanX: t.leanX,
           leanZ: t.leanZ,
         });

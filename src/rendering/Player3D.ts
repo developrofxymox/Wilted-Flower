@@ -84,6 +84,7 @@ export class Player3D {
 
   // Procedural locomotion & combat state (zero per-frame heap allocations).
   private facingAngle = 0;
+  private previewYawDeg = 0;
   private legsYaw = 0;
   private smoothedTurnRate = 0;
   private lastPortraitTime = -1;
@@ -215,8 +216,8 @@ export class Player3D {
     this.portraitScene.add(new THREE.AmbientLight(0x3a4252, 0.35));
 
     this.portraitCamera = new THREE.PerspectiveCamera(30, 1, 0.1, 20);
-    this.portraitCamera.position.set(0, 1.56, 3.05);
-    this.portraitCamera.lookAt(0, 1.25, 0);
+    this.portraitCamera.position.set(0, 1.62, 3.05);
+    this.portraitCamera.lookAt(0, 1.38, 0);
 
     this.portraitRT = new THREE.WebGLRenderTarget(PORTRAIT_SIZE, PORTRAIT_SIZE, {
       minFilter: THREE.LinearFilter,
@@ -309,7 +310,25 @@ export class Player3D {
 
   /** Reset custom body edits back to the default `traveler_cloak` preset. */
   public resetBodyConfig(): Readonly<CharacterBodyConfig> {
+    this.setPreviewYawDeg(0);
     return this.applyBodyPreset('traveler_cloak');
+  }
+
+  /** Return the live Body Maker 360° preview yaw offset in degrees (0 when unrotated). */
+  public getPreviewYawDeg(): number {
+    return this.previewYawDeg;
+  }
+
+  /** Rotate the player rig live while paused in the Body Maker drawer (zero allocations). */
+  public setPreviewYawDeg(deg: number): void {
+    const wrapped = ((deg % 360) + 360) % 360;
+    this.previewYawDeg = wrapped;
+    const totalYaw = this.facingAngle + THREE.MathUtils.degToRad(wrapped);
+    this.rig.root.rotation.y = totalYaw;
+    if (this.gltfRoot) {
+      this.gltfRoot.rotation.y = totalYaw;
+    }
+    this.portraitDirty = true;
   }
 
   /** Toggle the pre-allocated off-hand handheld torch mesh and warm PointLight intensity (zero allocations, no shader recompile). */
@@ -563,7 +582,7 @@ export class Player3D {
 
     // Avoid double-sinking when riverbed elevation already dips below water level (y = 0).
     const sink = wading ? Math.min(0, -0.24 - Math.min(0, groundY)) : 0;
-    this.rig.root.rotation.y = this.facingAngle;
+    this.rig.root.rotation.y = this.facingAngle + THREE.MathUtils.degToRad(this.previewYawDeg);
     this.rig.root.position.y = sink;
 
     // Select active procedural animation state & normalized progress.

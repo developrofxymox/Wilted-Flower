@@ -149,6 +149,7 @@ const BIOME_LOOKDEV_POLISH: Readonly<Record<string, Partial<V2RenderConfig>>> = 
   act3_wheatfield: {},
   act4_colonnade: {},
   act5_citadel: {},
+  test_lvl1: {},
 };
 
 export function createV2RenderConfig(overrides?: Partial<V2RenderConfig>): V2RenderConfig {

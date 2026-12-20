@@ -9,6 +9,8 @@ import {
   applyRibbedLeatherShader,
   applyVelvetClothShader,
   createSculptedDrapeCapeGeometry,
+  createSculptedSurcoatBackWrapGeometry,
+  createSculptedSurcoatFrontGeometry,
   createVelvetClothUniforms,
   toCapeAnimRefs,
   type BodyHeadVariant,
@@ -136,9 +138,9 @@ export const PLAYER_VISOR_RIM_COLOR = 0xc8dcf0;
 
 export const PLAYER_TRAVELER_RIG_STYLE: Readonly<RigStyleConfig> = {
   heightScale: 1.0,
-  shoulderWidth: 0.27,
-  torsoWidth: 1.04,
-  waistWidth: 0.84,
+  shoulderWidth: 0.215,
+  torsoWidth: 0.88,
+  waistWidth: 0.78,
   clothColor: 0x241f3d,
   capeSheenColor: 0x4a4470,
   armorColor: 0xd0dff2,
@@ -148,10 +150,10 @@ export const PLAYER_TRAVELER_RIG_STYLE: Readonly<RigStyleConfig> = {
   headAccessory: 'visor_rim',
   shoulderStyle: 'traveler_mantle',
   backAccessory: 'traveler_scarf',
-  leftPauldronScale: 1.28, // Layered asymmetric shield-side mantle & silver pauldron
-  rightPauldronScale: 0.82, // Sleeker sword-arm pauldron for full horizontal slash range
+  leftPauldronScale: 1.0,
+  rightPauldronScale: 1.0,
   cloakLength: 1.12,
-  cloakWidth: 1.08,
+  cloakWidth: 1.02,
   hasHipLantern: true,
   lanternColor: 0xff9900,
   attachOdachi: false,
@@ -227,10 +229,12 @@ interface SharedRigGeometries {
   pelvis: THREE.BufferGeometry;
   belt: THREE.BufferGeometry;
   beltBuckle: THREE.BufferGeometry;
+  tassetPlate: THREE.BufferGeometry;
   tunicSkirtFront: THREE.BufferGeometry;
   tunicSkirtBack: THREE.BufferGeometry;
   torso: THREE.BufferGeometry;
   chestPlate: THREE.BufferGeometry;
+  plackartBands: THREE.BufferGeometry;
   gorgetCollar: THREE.BufferGeometry;
   neck: THREE.BufferGeometry;
   headCore: THREE.BufferGeometry;
@@ -242,7 +246,15 @@ interface SharedRigGeometries {
   kasaCone: THREE.BufferGeometry;
   pauldronDome: THREE.BufferGeometry;
   pauldronRim: THREE.BufferGeometry;
+  pauldronLameLower: THREE.BufferGeometry;
+  gothicHautePiece: THREE.BufferGeometry;
+  gothicChestStole: THREE.BufferGeometry;
+  gothicSideChain: THREE.BufferGeometry;
+  armRerebrace: THREE.BufferGeometry;
+  sculptedSurcoatFront: THREE.BufferGeometry;
+  sculptedSurcoatBack: THREE.BufferGeometry;
   upperArm: THREE.BufferGeometry;
+  elbowCouter: THREE.BufferGeometry;
   forearm: THREE.BufferGeometry;
   vambraceTrim: THREE.BufferGeometry;
   hand: THREE.BufferGeometry;
@@ -396,6 +408,481 @@ function createShiftedGeo<T extends THREE.BufferGeometry>(
 ): T {
   geo.translate(tx, ty, tz);
   return geo;
+}
+
+/**
+ * Build an anatomical `THREE.LatheGeometry` from `[radius, y]` profile stations with optional
+ * non-uniform X/Z oval scaling and optional Z-curve offset (e.g. gastrocnemius calf swell or
+ * contoured chest/spine curve). Allocated once inside `getSharedRigGeometries()`.
+ */
+function createAnatomicalLathe(
+  stations: ReadonlyArray<readonly [number, number]>,
+  radialSegs = 12,
+  scaleX = 1.0,
+  scaleZ = 1.0,
+  zCurveFn?: (y: number, angle: number) => number,
+): THREE.BufferGeometry {
+  const pts: THREE.Vector2[] = [];
+  for (let i = 0; i < stations.length; i++) {
+    pts.push(new THREE.Vector2(Math.max(0.0005, stations[i][0]), stations[i][1]));
+  }
+  const geo = new THREE.LatheGeometry(pts, radialSegs);
+  const pos = geo.attributes.position as THREE.BufferAttribute;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i) * scaleX;
+    const y = pos.getY(i);
+    let z = pos.getZ(i) * scaleZ;
+    if (zCurveFn) {
+      const ang = Math.atan2(x, z);
+      z += zCurveFn(y, ang);
+    }
+    pos.setXYZ(i, x, y, z);
+  }
+  pos.needsUpdate = true;
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Build a sculpted V-tapered armored breastplate / cuirass shell with a raised central sternum ridge
+ * so directional moonlight cleanly splits left and right armor planes into gleaming forged-metal glyphs.
+ */
+function createSculptedCuirassGeometry(): THREE.BufferGeometry {
+  const stations: ReadonlyArray<readonly [number, number]> = [
+    [0.118, 0.14],
+    [0.132, 0.19],
+    [0.158, 0.25],
+    [0.186, 0.32],
+    [0.198, 0.38],
+    [0.174, 0.425],
+    [0.120, 0.44],
+  ];
+  return createAnatomicalLathe(stations, 12, 0.96, 0.68, (y, ang) => {
+    // Crisp flat-planed sternum keel along +Z (lean athletic human chest, zero barrel bulge).
+    const frontFactor = Math.max(0, Math.cos(ang));
+    const ridgeSharp = Math.pow(frontFactor, 4.0);
+    const chestBand = Math.sin(clamp((y - 0.14) / 0.30, 0, 1) * Math.PI);
+    return ridgeSharp * 0.024 * chestBand + Math.pow(frontFactor, 1.8) * 0.012 * chestBand;
+  });
+}
+
+/**
+ * Build 3 overlapping articulated abdominal plackart lames tapering cleanly from the lower
+ * cuirass down into the narrow waist belt.
+ */
+function createPlackartBandsGeometry(): THREE.BufferGeometry {
+  const stations: ReadonlyArray<readonly [number, number]> = [
+    [0.124, 0.015],
+    [0.142, 0.030],
+    [0.130, 0.052],
+    [0.150, 0.072],
+    [0.138, 0.095],
+    [0.158, 0.118],
+    [0.146, 0.145],
+    [0.136, 0.158],
+  ];
+  return createAnatomicalLathe(stations, 12, 1.02, 0.76, (y, ang) => {
+    const front = Math.max(0, Math.cos(ang));
+    return Math.pow(front, 3.0) * 0.018 * (0.4 + 0.6 * clamp(y / 0.16, 0, 1));
+  });
+}
+
+/**
+ * Build a slim, sharp, flat-planed stepped architectural gothic shoulder plate
+ * (100% polygonal beveled ExtrudeGeometry — ZERO circular cos/sin curves, ZERO spheres!).
+ * Faces outward toward +X with a crisp flat top shoulder bevel and straight outer drop wall.
+ */
+function createSteppedGothicPauldronGeometry(
+  innerX: number,
+  outerX: number,
+  topY: number,
+  botY: number,
+  depthZ: number,
+  bevelSize = 0.010,
+): THREE.BufferGeometry {
+  const shape = new THREE.Shape();
+  // Clean angular gothic cross-section in XY: flat top shoulder deck -> 45deg outer chamfer -> straight vertical outer drop.
+  const chamfer = Math.min(0.028, (outerX - innerX) * 0.34);
+  shape.moveTo(innerX, topY);
+  shape.lineTo(outerX - chamfer, topY);
+  shape.lineTo(outerX, topY - chamfer * 1.15);
+  shape.lineTo(outerX + 0.008, botY + 0.012);
+  shape.lineTo(outerX - 0.012, botY);
+  shape.lineTo(innerX + 0.010, botY + (topY - botY) * 0.22);
+  shape.closePath();
+
+  const geo = new THREE.ExtrudeGeometry(shape, {
+    depth: Math.max(0.02, depthZ - bevelSize * 2),
+    bevelEnabled: true,
+    bevelThickness: bevelSize,
+    bevelSize,
+    bevelSegments: 1,
+  });
+  geo.translate(0, 0, -(depthZ - bevelSize * 2) * 0.5);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Build a tall, narrow, flat-planed upright gothic collar flange / haute-piece buttress
+ * rising cleanly beside the draped monastic hood (ZERO spheres/domes).
+ */
+function createGothicCollarFlangeGeometry(): THREE.BufferGeometry {
+  const shape = new THREE.Shape();
+  shape.moveTo(-0.018, 0.0);
+  shape.lineTo(0.016, 0.0);
+  shape.lineTo(0.024, 0.095);
+  shape.lineTo(0.006, 0.132);
+  shape.lineTo(-0.016, 0.118);
+  shape.lineTo(-0.022, 0.045);
+  shape.closePath();
+  const geo = new THREE.ExtrudeGeometry(shape, {
+    depth: 0.088,
+    bevelEnabled: true,
+    bevelThickness: 0.008,
+    bevelSize: 0.007,
+    bevelSegments: 1,
+  });
+  geo.translate(0, 0, -0.044);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Build a tall, narrow draped V-shaped gothic cloth chest stole / scarf sweeping from both
+ * clavicles diagonally down over the cuirass to meet at the central waist belt medallion.
+ */
+function createGothicChestStoleGeometry(): THREE.BufferGeometry {
+  const segV = 8;
+  const segU = 4;
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+
+  const addRibbon = (side: -1 | 1): void => {
+    const baseVert = positions.length / 3;
+    const cols = segU + 1;
+    for (let iv = 0; iv <= segV; iv++) {
+      const v = iv / segV; // 0 = upper shoulder/collar, 1 = waist medallion V-apex
+      const y = lerp(0.425, 0.015, v);
+      const cx = side * lerp(0.185, 0.022, Math.pow(v, 0.86));
+      const ribW = lerp(0.068, 0.044, v);
+      // Hug the sculpted cuirass bulge across pectorals, tapering smoothly down to the waist.
+      const chestCurve = Math.sin(v * Math.PI) * 0.038;
+      const cz = lerp(0.115, 0.142, v) + chestCurve;
+
+      for (let iu = 0; iu <= segU; iu++) {
+        const u = iu / segU;
+        const uC = u * 2.0 - 1.0;
+        const x = cx + uC * ribW;
+        // Soft cloth pleat ridge down the center of each stole ribbon.
+        const foldZ = (1.0 - Math.abs(uC)) * 0.014 + Math.sin(v * 14.0 + side) * 0.004;
+        const z = cz + foldZ - uC * uC * 0.012;
+        positions.push(x, y, z);
+        uvs.push(u, v);
+      }
+    }
+
+    for (let iv = 0; iv < segV; iv++) {
+      const r0 = baseVert + iv * cols;
+      const r1 = baseVert + (iv + 1) * cols;
+      for (let iu = 0; iu < segU; iu++) {
+        const a = r0 + iu;
+        const b = r0 + iu + 1;
+        const c = r1 + iu;
+        const d = r1 + iu + 1;
+        indices.push(a, c, b);
+        indices.push(b, c, d);
+      }
+    }
+  };
+
+  addRibbon(-1);
+  addRibbon(1);
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Build a graceful ornamental catenary chain draping from the outer shoulder armor
+ * down to the waist belt (allocated once in `getSharedRigGeometries()`).
+ */
+function createGothicSideChainGeometry(): THREE.BufferGeometry {
+  const segs = 18;
+  const radSegs = 5;
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+  const p0 = new THREE.Vector3(0.22, 0.34, -0.02);
+  const p1 = new THREE.Vector3(0.33, 0.08, -0.04);
+  const p2 = new THREE.Vector3(0.15, -0.04, 0.01);
+  const cur = new THREE.Vector3();
+  const next = new THREE.Vector3();
+  const tang = new THREE.Vector3();
+  const up = new THREE.Vector3(0, 0, 1);
+  const sideA = new THREE.Vector3();
+  const sideB = new THREE.Vector3();
+
+  const evalCurve = (t: number, out: THREE.Vector3): void => {
+    const inv = 1 - t;
+    out.set(
+      inv * inv * p0.x + 2 * inv * t * p1.x + t * t * p2.x,
+      inv * inv * p0.y + 2 * inv * t * p1.y + t * t * p2.y,
+      inv * inv * p0.z + 2 * inv * t * p1.z + t * t * p2.z,
+    );
+  };
+
+  for (let i = 0; i <= segs; i++) {
+    const t = i / segs;
+    evalCurve(t, cur);
+    evalCurve(Math.min(1, t + 0.02), next);
+    tang.subVectors(next, cur).normalize();
+    if (tang.lengthSq() < 0.001) tang.set(0, -1, 0);
+    sideA.crossVectors(tang, up).normalize();
+    sideB.crossVectors(tang, sideA).normalize();
+    // Alternating link-bead radius gives crisp chain-link highlights in 2x Forged-Metal ASCII.
+    const linkR = 0.011 + 0.006 * Math.abs(Math.sin(t * Math.PI * 10.0));
+    for (let j = 0; j <= radSegs; j++) {
+      const ang = (j / radSegs) * Math.PI * 2;
+      const ca = Math.cos(ang) * linkR;
+      const sa = Math.sin(ang) * linkR;
+      positions.push(
+        cur.x + sideA.x * ca + sideB.x * sa,
+        cur.y + sideA.y * ca + sideB.y * sa,
+        cur.z + sideA.z * ca + sideB.z * sa,
+      );
+      uvs.push(j / radSegs, t);
+    }
+  }
+
+  const stride = radSegs + 1;
+  for (let i = 0; i < segs; i++) {
+    const r0 = i * stride;
+    const r1 = (i + 1) * stride;
+    for (let j = 0; j < radSegs; j++) {
+      indices.push(r0 + j, r1 + j, r0 + j + 1);
+      indices.push(r0 + j + 1, r1 + j, r1 + j + 1);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Build a sculpted curved teardrop armor shell (used for knee poleyns, elbow couters, and hip tassets)
+ * with a crisp central vertical ridge and beveled curved wings.
+ */
+function createCurvedArmorShellGeometry(
+  width: number,
+  height: number,
+  bowDepth: number,
+  ridgeHeight: number,
+  topTaper = 0.65,
+  botTaper = 0.45,
+): THREE.BufferGeometry {
+  const segU = 8;
+  const segV = 8;
+  const cols = segU + 1;
+  const rows = segV + 1;
+  const positions = new Float32Array(cols * rows * 3);
+  const uvs = new Float32Array(cols * rows * 2);
+  const indices: number[] = [];
+
+  let pi = 0;
+  let ui = 0;
+  for (let iv = 0; iv <= segV; iv++) {
+    const v = iv / segV; // 0 = top, 1 = bottom
+    const vC = 1.0 - v * 2.0; // +1 top -> -1 bottom
+    const profile =
+      v < 0.42
+        ? lerp(topTaper, 1.0, Math.sin((v / 0.42) * Math.PI * 0.5))
+        : lerp(1.0, botTaper, Math.pow((v - 0.42) / 0.58, 1.25));
+    const halfW = width * 0.5 * profile;
+    const y = vC * height * 0.5;
+    const vertCurve = Math.sin(v * Math.PI);
+
+    for (let iu = 0; iu <= segU; iu++) {
+      const u = iu / segU;
+      const uC = u * 2.0 - 1.0; // -1..+1
+      const x = uC * halfW;
+      const wrapBack = -(uC * uC) * bowDepth;
+      const centerRidge = (1.0 - Math.abs(uC)) * ridgeHeight * vertCurve;
+      const z = wrapBack + centerRidge + vertCurve * bowDepth * 0.45;
+      positions[pi++] = x;
+      positions[pi++] = y;
+      positions[pi++] = z;
+      uvs[ui++] = u;
+      uvs[ui++] = v;
+    }
+  }
+
+  for (let iv = 0; iv < segV; iv++) {
+    const r0 = iv * cols;
+    const r1 = (iv + 1) * cols;
+    for (let iu = 0; iu < segU; iu++) {
+      const a = r0 + iu;
+      const b = r0 + iu + 1;
+      const c = r1 + iu;
+      const d = r1 + iu + 1;
+      indices.push(a, c, b);
+      indices.push(b, c, d);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Build a sculpted medieval armored boot / sabaton (ZERO `BoxGeometry` feet!):
+ * slim curved ankle cuff -> sloped arched instep/vamp -> narrow tapered almond/pointed toe
+ * with a flat grounded sole at `y = -0.11` and subtle carved low heel.
+ */
+function createSculptedSabatonGeometry(): THREE.BufferGeometry {
+  // Cross-section stations along foot axis Z (heel -> ankle -> instep -> ball -> pointed almond toe).
+  const stations: ReadonlyArray<{
+    z: number;
+    yBot: number;
+    yTop: number;
+    halfW: number;
+    archPinch: number;
+  }> = [
+    { z: -0.068, yBot: -0.108, yTop: -0.025, halfW: 0.036, archPinch: 0.0 },  // Back of heel
+    { z: -0.048, yBot: -0.110, yTop:  0.058, halfW: 0.046, archPinch: 0.0 },  // Heel counter + ankle cuff back
+    { z: -0.008, yBot: -0.110, yTop:  0.060, halfW: 0.048, archPinch: 0.0 },  // Ankle center
+    { z:  0.032, yBot: -0.102, yTop:  0.032, halfW: 0.047, archPinch: 0.008 }, // Sloped vamp + sole arch undercut
+    { z:  0.082, yBot: -0.110, yTop: -0.026, halfW: 0.052, archPinch: 0.0 },  // Ball of foot
+    { z:  0.132, yBot: -0.110, yTop: -0.056, halfW: 0.040, archPinch: 0.0 },  // Tapered forefoot
+    { z:  0.174, yBot: -0.106, yTop: -0.078, halfW: 0.020, archPinch: 0.0 },  // Narrow almond toe
+    { z:  0.194, yBot: -0.098, yTop: -0.090, halfW: 0.005, archPinch: 0.0 },  // Sleek pointed sabaton tip
+  ];
+
+  const radialSegs = 10;
+  const ringCount = stations.length;
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+
+  for (let i = 0; i < ringCount; i++) {
+    const s = stations[i];
+    const vCoord = i / (ringCount - 1);
+    const midY = (s.yTop + s.yBot) * 0.5;
+    const halfH = Math.max(0.004, (s.yTop - s.yBot) * 0.5);
+
+    for (let j = 0; j <= radialSegs; j++) {
+      const uCoord = j / radialSegs;
+      const ang = uCoord * Math.PI * 2;
+      const sinA = Math.sin(ang);
+      const cosA = Math.cos(ang);
+
+      // Flatten the bottom sole cleanly (cosA < 0) while arching the upper instep/vamp smoothly.
+      const x = sinA * s.halfW * (cosA < 0 ? 0.94 : 1.0);
+      let y = cosA >= 0
+        ? midY + Math.pow(cosA, 0.78) * halfH
+        : s.yBot + (1.0 + cosA) * halfH * 0.35 + s.archPinch;
+      // Subtle sculpted articulated sabaton ridge across the top instep.
+      if (cosA > 0.55 && i >= 3 && i <= 6) {
+        y += 0.004 * Math.pow(cosA, 3.0);
+      }
+
+      positions.push(x, y, s.z);
+      // Map UV.y along vertical/instep progression so ribbed leather wraps cleanly around the ankle/boot.
+      uvs.push(uCoord, clamp((y + 0.11) / 0.175 + vCoord * 0.35, 0, 1));
+    }
+  }
+
+  const stride = radialSegs + 1;
+  for (let i = 0; i < ringCount - 1; i++) {
+    const r0 = i * stride;
+    const r1 = (i + 1) * stride;
+    for (let j = 0; j < radialSegs; j++) {
+      const a = r0 + j;
+      const b = r0 + j + 1;
+      const c = r1 + j;
+      const d = r1 + j + 1;
+      indices.push(a, c, b);
+      indices.push(b, c, d);
+    }
+  }
+
+  // Cap heel back & pointed toe tip cleanly so boot is watertight from every angle.
+  const heelCenterIdx = positions.length / 3;
+  positions.push(0, -0.068, -0.072);
+  uvs.push(0.5, 0.2);
+  for (let j = 0; j < radialSegs; j++) {
+    indices.push(heelCenterIdx, j + 1, j);
+  }
+
+  const toeCenterIdx = positions.length / 3;
+  positions.push(0, -0.094, 0.198);
+  uvs.push(0.5, 0.9);
+  const lastRing = (ringCount - 1) * stride;
+  for (let j = 0; j < radialSegs; j++) {
+    indices.push(toeCenterIdx, lastRing + j, lastRing + j + 1);
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Build a sleek, narrow, monastic draped gothic cowl wrapping the skull with a gently flat-arched
+ * crown (NO pointy wizard cone!) and vertical straight side drapes framing a shadowed face recess.
+ */
+function createSculptedHoodGeometry(): THREE.BufferGeometry {
+  const stations: ReadonlyArray<readonly [number, number]> = [
+    [0.132, -0.04],
+    [0.146,  0.02],
+    [0.138,  0.10],
+    [0.128,  0.18],
+    [0.110,  0.228],
+    [0.078,  0.252],
+    [0.032,  0.264],
+    [0.002,  0.266],
+  ];
+  return createAnatomicalLathe(stations, 12, 0.76, 0.96, (y, ang) => {
+    const front = Math.max(0, Math.cos(ang));
+    const back = Math.max(0, -Math.cos(ang));
+    // Soft hooded brow overhang + subtle rear cowl fold + straight vertical side pleats.
+    const browOverhang = Math.pow(front, 2.2) * 0.036 * smoothstep(0.08, 0.23, y);
+    const backSweep = -Math.pow(back, 1.5) * 0.042 * smoothstep(0.02, 0.24, y);
+    const drapePleat = Math.cos(ang * 4.0) * 0.010 * (1.0 - smoothstep(0.0, 0.22, y));
+    return browOverhang + backSweep + drapePleat;
+  });
+}
+
+/** Build a sculpted beveled armored gauntlet hand (replaces `BoxGeometry` hand). */
+function createSculptedGauntletGeometry(): THREE.BufferGeometry {
+  const stations: ReadonlyArray<readonly [number, number]> = [
+    [0.036, 0.015],
+    [0.044, -0.015],
+    [0.048, -0.042],
+    [0.040, -0.072],
+    [0.022, -0.092],
+    [0.004, -0.100],
+  ];
+  return createAnatomicalLathe(stations, 10, 0.88, 1.12, (y, ang) => {
+    const dorsal = Math.max(0, Math.cos(ang));
+    return Math.pow(dorsal, 2.5) * 0.012 * Math.sin(clamp((-y + 0.015) / 0.11, 0, 1) * Math.PI);
+  });
 }
 
 function createTaperedPanel(
@@ -1049,38 +1536,250 @@ function getSharedRigGeometries(): SharedRigGeometries {
 
   const staffHaloRing = new THREE.TorusGeometry(0.20, 0.020, 5, 12);
 
+  // --- Heroic 7.5-Head Sculpted Anatomical LatheGeometry & Curved Armor Shells (Allocated Once) ---
+  // Anatomical V-tapered ribcage/torso (oval ribcage cross-section, narrow waist -> broad pectorals/shoulders).
+  const anatomicalTorso = createAnatomicalLathe(
+    [
+      [0.120, 0.00],
+      [0.132, 0.08],
+      [0.155, 0.17],
+      [0.192, 0.27],
+      [0.214, 0.36],
+      [0.196, 0.415],
+      [0.125, 0.445],
+      [0.068, 0.46],
+    ],
+    12,
+    1.02,
+    0.72,
+    (y) => Math.sin(clamp(y / 0.45, 0, 1) * Math.PI) * 0.014,
+  );
+
+  // Sculpted pelvic basin tapering cleanly from narrow waist into athletic hip sockets.
+  const anatomicalPelvis = createAnatomicalLathe(
+    [
+      [0.085, -0.085],
+      [0.148, -0.04],
+      [0.165, 0.02],
+      [0.148, 0.08],
+      [0.128, 0.125],
+    ],
+    12,
+    1.04,
+    0.78,
+  );
+
+  // Contoured waist belt hugging the narrow anatomical waist.
+  const sculptedBelt = createAnatomicalLathe(
+    [
+      [0.144, 0.072],
+      [0.156, 0.086],
+      [0.156, 0.122],
+      [0.144, 0.136],
+    ],
+    12,
+    1.05,
+    0.82,
+  );
+
+  // High metallic flared gorget collar framing the distinct neck above the clavicles.
+  const sculptedGorget = createAnatomicalLathe(
+    [
+      [0.188, 0.395],
+      [0.162, 0.425],
+      [0.118, 0.455],
+      [0.112, 0.488],
+      [0.122, 0.502],
+    ],
+    12,
+    1.04,
+    0.86,
+  );
+
+  // Distinct tapered anatomical neck column.
+  const anatomicalNeck = createAnatomicalLathe(
+    [
+      [0.072, 0.00],
+      [0.058, 0.045],
+      [0.055, 0.095],
+      [0.062, 0.125],
+    ],
+    10,
+    0.96,
+    0.96,
+  );
+
+  // Sculpted anatomical cranium & tapered jaw (realistic 7.5-head proportions).
+  const anatomicalHead = createAnatomicalLathe(
+    [
+      [0.005, 0.00],
+      [0.052, 0.022],
+      [0.084, 0.065],
+      [0.104, 0.118],
+      [0.112, 0.165],
+      [0.102, 0.210],
+      [0.068, 0.242],
+      [0.004, 0.254],
+    ],
+    12,
+    0.88,
+    1.02,
+    (y, ang) => Math.max(0, Math.cos(ang)) * 0.012 * smoothstep(0.02, 0.12, y),
+  );
+
+  // Sculpted sallet / barbute knight helm dome with subtle brow ridge & swept nape guard.
+  const sculptedHelmDome = createAnatomicalLathe(
+    [
+      [0.126, 0.045],
+      [0.134, 0.095],
+      [0.138, 0.155],
+      [0.126, 0.212],
+      [0.084, 0.256],
+      [0.004, 0.274],
+    ],
+    14,
+    0.95,
+    1.08,
+    (y, ang) => {
+      const front = Math.max(0, Math.cos(ang));
+      const back = Math.max(0, -Math.cos(ang));
+      return Math.pow(front, 3.0) * 0.024 * smoothstep(0.08, 0.20, y)
+        - Math.pow(back, 2.0) * 0.028 * (1.0 - smoothstep(0.05, 0.18, y));
+    },
+  );
+
+  // Sculpted anatomical thigh (length 0.44, full quadriceps/hamstring curve tapering to knee).
+  const anatomicalThigh = createAnatomicalLathe(
+    [
+      [0.058, -0.44],
+      [0.064, -0.36],
+      [0.076, -0.26],
+      [0.090, -0.15],
+      [0.096, -0.07],
+      [0.086, -0.01],
+      [0.048, 0.02],
+    ],
+    12,
+    0.96,
+    1.08,
+    (y) => Math.sin(clamp(-y / 0.44, 0, 1) * Math.PI) * 0.012,
+  );
+
+  // Sculpted anatomical calf / shin (length 0.41, gastrocnemius swell tapering to slim ankle).
+  const anatomicalShin = createAnatomicalLathe(
+    [
+      [0.040, -0.41],
+      [0.044, -0.35],
+      [0.054, -0.27],
+      [0.070, -0.17],
+      [0.073, -0.11],
+      [0.062, -0.04],
+      [0.056, 0.01],
+    ],
+    12,
+    0.92,
+    1.06,
+    // Rearward gastrocnemius calf curve along -Z for unmistakable human leg silhouette.
+    (y) => -Math.sin(clamp((-y - 0.04) / 0.30, 0, 1) * Math.PI) * 0.018,
+  );
+
+  // Sculpted upper arm (length 0.285, deltoid/bicep swell tapering to slim elbow).
+  const anatomicalUpperArm = createAnatomicalLathe(
+    [
+      [0.043, -0.285],
+      [0.049, -0.22],
+      [0.060, -0.14],
+      [0.065, -0.06],
+      [0.058, -0.01],
+      [0.036, 0.02],
+    ],
+    10,
+    0.94,
+    1.04,
+  );
+
+  // Sculpted forearm (length 0.265, upper brachioradialis fullness tapering to slim wrist).
+  const anatomicalForearm = createAnatomicalLathe(
+    [
+      [0.034, -0.265],
+      [0.039, -0.20],
+      [0.048, -0.12],
+      [0.053, -0.05],
+      [0.045, 0.00],
+    ],
+    10,
+    0.94,
+    1.02,
+  );
+
+  // Flared beveled metallic vambrace cuff wrapping the lower forearm & wrist.
+  const sculptedVambrace = createAnatomicalLathe(
+    [
+      [0.042, -0.255],
+      [0.046, -0.215],
+      [0.054, -0.145],
+      [0.062, -0.088],
+      [0.056, -0.075],
+    ],
+    10,
+    0.98,
+    1.08,
+    (y, ang) => Math.max(0, Math.cos(ang)) * 0.008 * clamp((-y - 0.08) / 0.16, 0, 1),
+  );
+
+  // Sleek slender armored upper-arm rerebrace sleeve hugging the bicep tightly below the stepped shoulder plate.
+  const sculptedRerebrace = createAnatomicalLathe(
+    [
+      [0.044, -0.255],
+      [0.050, -0.185],
+      [0.056, -0.095],
+      [0.055, -0.030],
+      [0.048, -0.010],
+    ],
+    8,
+    0.94,
+    1.02,
+  );
+
   cachedGeos = {
-    pelvis: createShiftedGeo(new THREE.CylinderGeometry(0.16, 0.19, 0.22, 8), 0, 0.02, 0),
-    belt: createShiftedGeo(new THREE.CylinderGeometry(0.195, 0.205, 0.075, 8), 0, 0.11, 0),
-    beltBuckle: createShiftedGeo(new THREE.BoxGeometry(0.11, 0.095, 0.06), 0, 0.11, 0.19),
-    tunicSkirtFront: createTaperedPanel(0.26, 0.34, 0.30, 0.05),
-    tunicSkirtBack: createTaperedPanel(0.28, 0.36, 0.32, 0.05),
-    torso: createShiftedGeo(new THREE.CylinderGeometry(0.22, 0.155, 0.44, 8), 0, 0.22, 0),
-    chestPlate: createShiftedGeo(new THREE.BoxGeometry(0.32, 0.24, 0.23), 0, 0.28, 0.04),
-    gorgetCollar: createShiftedGeo(new THREE.CylinderGeometry(0.135, 0.185, 0.09, 8), 0, 0.43, 0.01),
-    neck: createShiftedGeo(new THREE.CylinderGeometry(0.068, 0.084, 0.11, 6), 0, 0.04, 0),
-    headCore: createShiftedGeo(new THREE.SphereGeometry(0.135, 10, 8), 0, 0.11, 0.01),
-    hoodShell: createShiftedGeo(new THREE.SphereGeometry(0.175, 10, 8), 0, 0.13, -0.02),
-    hoodPeak: createShiftedGeo(new THREE.ConeGeometry(0.135, 0.28, 7), 0, 0.25, -0.11),
-    visorBrow: createShiftedGeo(new THREE.BoxGeometry(0.23, 0.068, 0.14), 0, 0.135, 0.11),
-    helmDome: createShiftedGeo(new THREE.SphereGeometry(0.165, 10, 8), 0, 0.13, 0.0),
-    helmCrest: createShiftedGeo(new THREE.BoxGeometry(0.045, 0.12, 0.26), 0, 0.26, -0.02),
-    kasaCone: createShiftedGeo(new THREE.ConeGeometry(0.54, 0.22, 12), 0, 0.27, 0.0),
-    pauldronDome: createShiftedGeo(
-      new THREE.SphereGeometry(0.14, 9, 6, 0, Math.PI * 2, 0, Math.PI * 0.62),
-      0,
-      0.01,
-      0,
-    ),
-    pauldronRim: createShiftedGeo(new THREE.CylinderGeometry(0.135, 0.155, 0.05, 8), 0, -0.03, 0),
-    upperArm: createShiftedGeo(new THREE.CylinderGeometry(0.072, 0.06, 0.27, 7), 0, -0.135, 0),
-    forearm: createShiftedGeo(new THREE.CylinderGeometry(0.06, 0.05, 0.25, 7), 0, -0.125, 0),
-    vambraceTrim: createShiftedGeo(new THREE.BoxGeometry(0.095, 0.17, 0.095), 0, -0.14, 0.015),
-    hand: createShiftedGeo(new THREE.BoxGeometry(0.082, 0.092, 0.092), 0, -0.03, 0.01),
-    thigh: createShiftedGeo(new THREE.CylinderGeometry(0.095, 0.074, 0.39, 7), 0, -0.195, 0),
-    shin: createShiftedGeo(new THREE.CylinderGeometry(0.072, 0.056, 0.39, 7), 0, -0.195, 0),
-    greavePlate: createShiftedGeo(new THREE.BoxGeometry(0.098, 0.25, 0.095), 0, -0.18, 0.035),
-    foot: createShiftedGeo(new THREE.BoxGeometry(0.105, 0.088, 0.22), 0, -0.035, 0.055),
+    pelvis: anatomicalPelvis,
+    belt: sculptedBelt,
+    // Sculpted elongated gothic diamond/octagonal belt medallion at waist center.
+    beltBuckle: createShiftedGeo(createCurvedArmorShellGeometry(0.118, 0.155, 0.022, 0.028, 0.42, 0.36), 0, 0.055, 0.142),
+    tassetPlate: createShiftedGeo(createCurvedArmorShellGeometry(0.155, 0.24, 0.032, 0.018, 0.88, 0.62), 0, -0.115, 0.02),
+    tunicSkirtFront: createTaperedPanel(0.22, 0.30, 0.30, 0.038),
+    tunicSkirtBack: createTaperedPanel(0.24, 0.32, 0.32, 0.038),
+    torso: anatomicalTorso,
+    chestPlate: createSculptedCuirassGeometry(),
+    plackartBands: createPlackartBandsGeometry(),
+    gorgetCollar: sculptedGorget,
+    neck: anatomicalNeck,
+    headCore: anatomicalHead,
+    hoodShell: createSculptedHoodGeometry(),
+    hoodPeak: createShiftedGeo(new THREE.ConeGeometry(0.105, 0.29, 8), 0, 0.27, -0.10),
+    visorBrow: createShiftedGeo(createCurvedArmorShellGeometry(0.175, 0.052, 0.044, 0.016, 0.88, 0.72), 0, 0.155, 0.118),
+    helmDome: sculptedHelmDome,
+    helmCrest: createShiftedGeo(new THREE.BoxGeometry(0.038, 0.11, 0.24), 0, 0.27, -0.02),
+    kasaCone: createShiftedGeo(new THREE.ConeGeometry(0.52, 0.21, 14), 0, 0.27, 0.0),
+    // Slim, sharp, flat-planed stepped architectural gothic pauldrons + upright collar buttress (ZERO spherical curves!).
+    pauldronDome: createSteppedGothicPauldronGeometry(-0.045, 0.088, 0.082, -0.012, 0.125, 0.010),
+    pauldronRim: createSteppedGothicPauldronGeometry(-0.028, 0.082, -0.008, -0.082, 0.115, 0.009),
+    pauldronLameLower: createSteppedGothicPauldronGeometry(-0.018, 0.070, -0.075, -0.138, 0.102, 0.008),
+    gothicHautePiece: createGothicCollarFlangeGeometry(),
+    gothicChestStole: createGothicChestStoleGeometry(),
+    gothicSideChain: createGothicSideChainGeometry(),
+    armRerebrace: sculptedRerebrace,
+    sculptedSurcoatFront: createSculptedSurcoatFrontGeometry(0.76, 0.165, 0.26),
+    sculptedSurcoatBack: createSculptedSurcoatBackWrapGeometry(0.80),
+    upperArm: anatomicalUpperArm,
+    elbowCouter: createShiftedGeo(createCurvedArmorShellGeometry(0.095, 0.105, 0.036, 0.020, 0.58, 0.52), 0, 0.0, -0.038),
+    forearm: anatomicalForearm,
+    vambraceTrim: sculptedVambrace,
+    hand: createSculptedGauntletGeometry(),
+    thigh: anatomicalThigh,
+    shin: anatomicalShin,
+    greavePlate: createShiftedGeo(createCurvedArmorShellGeometry(0.105, 0.28, 0.036, 0.018, 0.84, 0.56), 0, -0.20, 0.052),
+    foot: createSculptedSabatonGeometry(),
     cloakUpper: createTaperedPanel(0.42, 0.48, 0.34, 0.045),
     cloakMid: createTaperedPanel(0.48, 0.56, 0.36, 0.042),
     cloakLower: createTaperedPanel(0.56, 0.64, 0.36, 0.038),
@@ -1143,18 +1842,18 @@ function getSharedRigGeometries(): SharedRigGeometries {
     brokenGreatswordBlade,
     brokenGreatswordCore: createShiftedGeo(new THREE.BoxGeometry(0.044, 1.08, 0.064), 0, 1.02, 0),
     shearBlade,
-    // Modular cached silhouette attachments
+    // Modular cached silhouette attachments (sculpted curved shells — zero boxy visors)
     visorRimArch,
-    greathelmVisor: createShiftedGeo(new THREE.BoxGeometry(0.26, 0.20, 0.20), 0, 0.12, 0.09),
+    greathelmVisor: createShiftedGeo(createCurvedArmorShellGeometry(0.22, 0.19, 0.068, 0.032, 0.94, 0.72), 0, 0.115, 0.118),
     greathelmHorn: createShiftedGeo(new THREE.ConeGeometry(0.052, 0.36, 6), 0, 0.18, 0),
-    cowlDeepPeak: createShiftedGeo(new THREE.ConeGeometry(0.185, 0.46, 7), 0, 0.29, -0.06),
+    cowlDeepPeak: createShiftedGeo(new THREE.ConeGeometry(0.165, 0.44, 9), 0, 0.28, -0.06),
     blindfoldBand,
     blindfoldTail: createTaperedPanel(0.055, 0.032, 0.34, 0.022),
-    kasaWideCone: createShiftedGeo(new THREE.ConeGeometry(0.62, 0.23, 14), 0, 0.28, 0),
+    kasaWideCone: createShiftedGeo(new THREE.ConeGeometry(0.58, 0.22, 16), 0, 0.27, 0),
     kasaRimRing,
     kasaUnderShadow,
     helmNobleCrest,
-    helmCheekGuard: createShiftedGeo(new THREE.BoxGeometry(0.24, 0.14, 0.16), 0, 0.11, 0.09),
+    helmCheekGuard: createShiftedGeo(createCurvedArmorShellGeometry(0.21, 0.145, 0.065, 0.024, 0.92, 0.68), 0, 0.105, 0.112),
     crownBranchTine: createShiftedGeo(new THREE.ConeGeometry(0.028, 0.36, 5), 0, 0.18, 0),
     crownTallSpire: createShiftedGeo(new THREE.ConeGeometry(0.038, 0.32, 4), 0, 0.16, 0),
     travelerMantleCap: createTaperedPanel(0.32, 0.40, 0.24, 0.075),
@@ -1202,8 +1901,17 @@ function getSharedRigGeometries(): SharedRigGeometries {
     travelerScabbard: createShiftedGeo(new THREE.CylinderGeometry(0.026, 0.018, 0.72, 6), 0, -0.30, 0),
     travelerScabbardTip: createShiftedGeo(new THREE.ConeGeometry(0.022, 0.09, 5), 0, -0.69, 0),
     travelerOuterMantle: createTaperedPanel(0.46, 0.58, 0.26, 0.048),
-    bracerCuff: createShiftedGeo(new THREE.CylinderGeometry(0.072, 0.058, 0.068, 7), 0, -0.055, 0),
-    kneeCapGuard: createShiftedGeo(new THREE.BoxGeometry(0.112, 0.112, 0.112), 0, -0.025, 0.045),
+    bracerCuff: createAnatomicalLathe(
+      [
+        [0.050, -0.095],
+        [0.062, -0.068],
+        [0.058, -0.038],
+      ],
+      10,
+      1.0,
+      1.06,
+    ),
+    kneeCapGuard: createShiftedGeo(createCurvedArmorShellGeometry(0.118, 0.132, 0.044, 0.024, 0.56, 0.44), 0, -0.012, 0.048),
     curvedWarHornL,
     curvedWarHornR,
     greathelmEyeSlit: createShiftedGeo(new THREE.BoxGeometry(0.20, 0.036, 0.045), 0, 0.135, 0.185),
@@ -1352,14 +2060,11 @@ function createRigMaterials(style: Readonly<RigStyleConfig>): {
   });
   applyVelvetClothShader(capeMat, clothUniforms, true);
 
-  // 2. Sleek fitted dark ribbed leather for legs & boots (charMaskRT Blue).
-  const leatherColorHex = new THREE.Color(style.clothColor)
-    .lerp(new THREE.Color(0x161922), 0.62)
-    .getHex();
+  // 2. Deep obsidian/charcoal fitted ribbed leather for legs, arms & boots (#0e1015 -> charMaskRT Blue).
   const leatherMat = new THREE.MeshPhongMaterial({
-    color: leatherColorHex,
-    specular: 0x7c8ca8,
-    shininess: 48,
+    color: 0x0e1015,
+    specular: 0x2e3646,
+    shininess: 96,
     flatShading: false,
   });
   applyV2SurfacePatch(leatherMat, {
@@ -1625,6 +2330,8 @@ export interface RigVisualHooks {
   sovereignHaloMat?: THREE.MeshStandardMaterial | null;
   /** Ash Caster rotating glowing amber staff halo ring. */
   staffHaloMesh?: THREE.Mesh | null;
+  /** Pleated gothic front surcoat pivot driven by leg stride to eliminate knee clipping. */
+  surcoatFrontPivot?: THREE.Group | null;
 }
 
 const BASE_RIG_DEFAULTS: Readonly<RigStyleConfig> = {
@@ -1695,22 +2402,33 @@ export class ArticulatedRig {
   private stridePhase = 0;
   private runBlend = 0;
   private smoothedLegsYaw = 0;
+  private pelvisXCur = 0;
   private pelvisYCur = 0;
+  private pelvisPitchCur = 0;
   private pelvisYawCur = 0;
   private pelvisRollCur = 0;
   private torsoRiseCur = 0;
   private lHipCur = 0;
   private rHipCur = 0;
+  private lHipZCur = -0.04;
+  private rHipZCur = 0.04;
   private lKneeCur = 0.14;
   private rKneeCur = 0.14;
   private lFootCur = -0.05;
   private rFootCur = -0.05;
+  private lFootYCur = -0.14;
+  private rFootYCur = 0.14;
   private torsoPitch = 0;
   private torsoYaw = 0;
   private torsoRoll = 0;
+  private neckPitch = 0;
+  private neckYaw = 0;
+  private neckRoll = 0;
   private headPitch = 0;
   private headYaw = 0;
   private headRoll = 0;
+  private surcoatPitchCur = -0.04;
+  private surcoatRollCur = 0;
 
   private lShoulderX = 0;
   private lShoulderY = 0;
@@ -1863,7 +2581,8 @@ export class ArticulatedRig {
       cfg.capeFinish === 'woven_knit' ? 1.0 : cfg.capeFinish === 'ascii_cloth' ? 0.25 : 0.0;
     mb.clothMat.specular.set(cfg.capeSheenColor);
     mb.capeMat.specular.set(cfg.capeSheenColor);
-    mb.leatherMat.color.set(cfg.primaryColor).multiplyScalar(0.55);
+    // Keep fitted ribbed leather deep obsidian/charcoal (#0e1015) regardless of cape color.
+    mb.leatherMat.color.setHex(0x0e1015);
     mb.armorMat.color.set(cfg.secondaryColor);
     mb.accentMat.color.set(cfg.accentColor);
   }
@@ -2005,35 +2724,79 @@ export class ArticulatedRig {
     const isHoldingTorch = params.holdingTorch === true;
 
     // ------------------------------------------------------------------
-    // 1. LOWER BODY (Pelvis + Hip Roll + Legs + Knees + Ankles)
+    // 1. LOWER BODY (Fluid 4-Phase Human Gait, Lateral Weight Shift, Ground-Locked Ankles)
     // ------------------------------------------------------------------
     const idleBreath = Math.sin(this.elapsed * 2.05);
-    const idleSway = Math.sin(this.elapsed * 1.15 + 0.65);
+    const idleBreathSlow = Math.sin(this.elapsed * 0.88 + 1.15);
+    const idleSway = Math.sin(this.elapsed * 1.15 + 0.65) * 0.72 + idleBreathSlow * 0.28;
     const bankRoll = clamp(-turnRate * 0.048 * rb, -0.22, 0.22);
     const idleStanceYaw = isPlayerHeavy2H ? -0.18 : isDualWield ? -0.08 : -0.12;
     const idleCrouch = isDualWield ? -0.045 : isPlayerHeavy2H ? -0.025 : 0;
 
-    // Natural double-frequency vertical stride arc + rhythmic hip roll & counter-yaw.
+    // Natural double-frequency vertical stride arc + lateral weight transfer over stance foot.
+    let pelvisXOffset = cosSwing * 0.026 * rb + idleSway * 0.013 * (1 - rb);
     let pelvisYOffset =
-      (idleCrouch + idleBreath * 0.014) * (1 - rb) -
-      Math.cos(this.stridePhase * 2) * 0.048 * rb;
+      (idleCrouch + idleBreath * 0.013) * (1 - rb) -
+      Math.cos(this.stridePhase * 2) * 0.044 * rb;
+    let pelvisPitch = 0.055 * rb + idleBreath * 0.012 * (1 - rb);
     let pelvisYaw =
       this.smoothedLegsYaw + idleStanceYaw * (1 - rb) + swing * 0.14 * rb;
-    let pelvisRoll = cosSwing * 0.068 * rb + bankRoll * 0.56 + idleSway * 0.014 * (1 - rb);
+    let pelvisRoll = cosSwing * 0.064 * rb + bankRoll * 0.56 + idleSway * 0.016 * (1 - rb);
 
-    let lHipX = -swing * 0.78 * rb - (isDualWield ? 0.14 : 0.09) * (1 - rb);
-    let rHipX = swing * 0.78 * rb + (isDualWield ? 0.16 : 0.11) * (1 - rb);
-    const idleKnee = isDualWield ? 0.24 : isPlayerHeavy2H ? 0.18 : 0.14;
-    let lKneeX = Math.max(0, Math.sin(this.stridePhase - 0.28)) * 1.16 * rb + idleKnee * (1 - rb);
-    let rKneeX = Math.max(0, -Math.sin(this.stridePhase - 0.28)) * 1.16 * rb + idleKnee * (1 - rb);
+    // 4-phase human gait kinematics (zero allocations):
+    // asymmetric hip reach -> double-peaked stance/swing knee flexion -> ground-locked ankle pitch.
+    const pL = this.stridePhase;
+    const pR = this.stridePhase + Math.PI;
+    const sinL = Math.sin(pL);
+    const sinR = Math.sin(pR);
 
-    // Expressive ankle extension (plantar-flex on push-off, dorsi-flex on heel-strike lift).
-    const lPush = Math.max(0, Math.sin(this.stridePhase + 0.55));
-    const lLift = Math.max(0, -Math.cos(this.stridePhase - 0.15));
-    const rPush = Math.max(0, -Math.sin(this.stridePhase + 0.55));
-    const rLift = Math.max(0, Math.cos(this.stridePhase - 0.15));
-    let lFootX = (0.36 * lPush - 0.30 * lLift) * rb - 0.05 * (1 - rb);
-    let rFootX = (0.36 * rPush - 0.30 * rLift) * rb - 0.05 * (1 - rb);
+    const walkLHip = -sinL * 0.74 - Math.sin(pL * 2.0) * 0.055;
+    const walkRHip = -sinR * 0.74 - Math.sin(pR * 2.0) * 0.055;
+    const walkLKnee =
+      Math.pow(Math.max(0, Math.cos(pL + 0.30)), 1.35) * 1.08 +
+      Math.max(0, -Math.cos(pL - 0.35)) * 0.19;
+    const walkRKnee =
+      Math.pow(Math.max(0, Math.cos(pR + 0.30)), 1.35) * 1.08 +
+      Math.max(0, -Math.cos(pR - 0.35)) * 0.19;
+
+    const lStance = smoothstep(-0.25, 0.45, -Math.cos(pL - 0.15));
+    const rStance = smoothstep(-0.25, 0.45, -Math.cos(pR - 0.15));
+    const lHeelStrike = Math.pow(Math.max(0, Math.sin(pL - 0.15)), 2.0) * (1 - lStance * 0.5);
+    const rHeelStrike = Math.pow(Math.max(0, Math.sin(pR - 0.15)), 2.0) * (1 - rStance * 0.5);
+    const lToeOff = Math.pow(Math.max(0, -Math.sin(pL - 0.25)), 1.6);
+    const rToeOff = Math.pow(Math.max(0, -Math.sin(pR - 0.25)), 1.6);
+
+    const walkLFoot = lerp(
+      -0.18 - lHeelStrike * 0.14,
+      -(walkLHip + walkLKnee) * 0.88 + lToeOff * 0.42,
+      lStance,
+    );
+    const walkRFoot = lerp(
+      -0.18 - rHeelStrike * 0.14,
+      -(walkRHip + walkRKnee) * 0.88 + rToeOff * 0.42,
+      rStance,
+    );
+
+    const idleLHip = -(isDualWield ? 0.14 : 0.08);
+    const idleRHip = isDualWield ? 0.15 : 0.10;
+    const idleKnee = isDualWield ? 0.24 : isPlayerHeavy2H ? 0.18 : 0.13;
+    // Slight contrapposto relaxation: weight shifts subtly onto left leg in idle.
+    const idleLKnee = idleKnee - 0.02 + idleSway * 0.015;
+    const idleRKnee = idleKnee + 0.03 - idleSway * 0.015;
+    const idleLFoot = -(idleLHip + idleLKnee) * 0.92;
+    const idleRFoot = -(idleRHip + idleRKnee) * 0.92;
+
+    let lHipX = lerp(idleLHip, walkLHip, rb);
+    let rHipX = lerp(idleRHip, walkRHip, rb);
+    let lKneeX = lerp(idleLKnee, walkLKnee, rb);
+    let rKneeX = lerp(idleRKnee, walkRKnee, rb);
+    let lFootX = lerp(idleLFoot, walkLFoot, rb);
+    let rFootX = lerp(idleRFoot, walkRFoot, rb);
+    // Natural outward athletic stance & hip abduction counter-balancing pelvic roll.
+    let lHipZ = -0.048 * (1 - rb * 0.55) - pelvisRoll * 0.52;
+    let rHipZ = 0.048 * (1 - rb * 0.55) - pelvisRoll * 0.52;
+    let lFootY = -0.145 * (1 - rb * 0.65);
+    let rFootY = 0.145 * (1 - rb * 0.65);
     let lowerDamp = dampMed;
 
     if (state === 'dash') {
@@ -2109,8 +2872,8 @@ export class ArticulatedRig {
         rKneeX = lerp(0.50, 0.14, relaxU);
         lowerDamp = rawR < 0.45 ? dampMed : dampSoft;
       }
-      lFootX = -lKneeX * 0.35;
-      rFootX = -rKneeX * 0.35;
+      lFootX = -(lHipX + lKneeX) * 0.88;
+      rFootX = -(rHipX + rKneeX) * 0.88;
     } else if (state === 'slash') {
       // Weapon-distinct melee footwork with full-arc hip carry-through and 45% follow-through settle.
       const dir = params.swingDir ?? 1;
@@ -2156,8 +2919,8 @@ export class ArticulatedRig {
         rKneeX = lerp(isPlayerHeavy2H ? 0.52 : 0.42, idleKnee, relaxU);
         lowerDamp = rawR < 0.45 ? dampMed : dampSoft;
       }
-      lFootX = -lKneeX * 0.36;
-      rFootX = -rKneeX * 0.36;
+      lFootX = -(lHipX + lKneeX) * 0.88;
+      rFootX = -(rHipX + rKneeX) * 0.88;
     } else if (state === 'parry') {
       // Dynamic braced lunge: deep knees bent, planted front boot, coiled hips into the guard line.
       const brace = Math.sin(clamp(progress, 0, 1) * Math.PI);
@@ -2168,8 +2931,8 @@ export class ArticulatedRig {
       rHipX = 0.32;
       lKneeX = 0.46;
       rKneeX = 0.42;
-      lFootX = -0.14;
-      rFootX = -0.12;
+      lFootX = -(lHipX + lKneeX) * 0.88;
+      rFootX = -(rHipX + rKneeX) * 0.88;
       lowerDamp = dampActive;
     } else if (state === 'slam') {
       // Overhead leap/heft during windup (0..0.38), crushing drop on impact (0.38..0.70).
@@ -2201,8 +2964,8 @@ export class ArticulatedRig {
         rKneeX = lerp(0.70, 0.14, u);
         lowerDamp = dampSoft;
       }
-      lFootX = -lKneeX * 0.35;
-      rFootX = -rKneeX * 0.35;
+      lFootX = -(lHipX + lKneeX) * 0.88;
+      rFootX = -(rHipX + rKneeX) * 0.88;
     } else if (state === 'thrust') {
       // Deep fencing/lancer lunge stance during active piercing thrust.
       const dir = params.swingDir ?? 1;
@@ -2239,8 +3002,8 @@ export class ArticulatedRig {
         rKneeX = lerp(0.58, 0.14, u);
         lowerDamp = dampSoft;
       }
-      lFootX = -lKneeX * 0.35;
-      rFootX = -rKneeX * 0.35;
+      lFootX = -(lHipX + lKneeX) * 0.88;
+      rFootX = -(rHipX + rKneeX) * 0.88;
     } else if (state === 'spiral_cast') {
       const castBlend =
         progress < 0.28
@@ -2254,8 +3017,8 @@ export class ArticulatedRig {
       rHipX = lerp(0.10, 0.18, castBlend);
       lKneeX = lerp(0.14, 0.26, castBlend);
       rKneeX = lerp(0.14, 0.26, castBlend);
-      lFootX = -lKneeX * 0.35;
-      rFootX = -rKneeX * 0.35;
+      lFootX = -(lHipX + lKneeX) * 0.88;
+      rFootX = -(rHipX + rKneeX) * 0.88;
       lowerDamp = dampSoft;
     } else if (state === 'phase_shift') {
       if (progress < 0.35) {
@@ -2293,8 +3056,8 @@ export class ArticulatedRig {
       rHipX = 0.18 * hold;
       lKneeX = 0.14 + 0.30 * hold;
       rKneeX = 0.14 + 0.30 * hold;
-      lFootX = -lKneeX * 0.35;
-      rFootX = -rKneeX * 0.35;
+      lFootX = -(lHipX + lKneeX) * 0.88;
+      rFootX = -(rHipX + rKneeX) * 0.88;
       lowerDamp = dampSoft;
     }
 
@@ -2314,40 +3077,60 @@ export class ArticulatedRig {
       rKneeX = lerp(rKneeX, airRKnee, airBlend);
       lFootX = lerp(lFootX, 0.46, airBlend);
       rFootX = lerp(rFootX, 0.54, airBlend);
+      pelvisXOffset = lerp(pelvisXOffset, 0, airBlend);
+      pelvisPitch = lerp(pelvisPitch, isAirDiving ? 0.22 : 0.08, airBlend);
+      lHipZ = lerp(lHipZ, -0.02, airBlend);
+      rHipZ = lerp(rHipZ, 0.02, airBlend);
+      lFootY = lerp(lFootY, 0, airBlend);
+      rFootY = lerp(rFootY, 0, airBlend);
     }
 
+    this.pelvisXCur += (pelvisXOffset - this.pelvisXCur) * lowerDamp;
     this.pelvisYCur += (pelvisYOffset - this.pelvisYCur) * lowerDamp;
+    this.pelvisPitchCur += (pelvisPitch - this.pelvisPitchCur) * lowerDamp;
     this.pelvisYawCur += (pelvisYaw - this.pelvisYawCur) * lowerDamp;
     this.pelvisRollCur += (pelvisRoll - this.pelvisRollCur) * lowerDamp;
     this.lHipCur += (lHipX - this.lHipCur) * lowerDamp;
     this.rHipCur += (rHipX - this.rHipCur) * lowerDamp;
+    this.lHipZCur += (lHipZ - this.lHipZCur) * lowerDamp;
+    this.rHipZCur += (rHipZ - this.rHipZCur) * lowerDamp;
     this.lKneeCur += (lKneeX - this.lKneeCur) * lowerDamp;
     this.rKneeCur += (rKneeX - this.rKneeCur) * lowerDamp;
     this.lFootCur += (lFootX - this.lFootCur) * lowerDamp;
     this.rFootCur += (rFootX - this.rFootCur) * lowerDamp;
+    this.lFootYCur += (lFootY - this.lFootYCur) * lowerDamp;
+    this.rFootYCur += (rFootY - this.rFootYCur) * lowerDamp;
 
-    j.pelvis.position.y = this.pelvisBaseY + this.pelvisYCur;
-    j.pelvis.rotation.set(0, this.pelvisYawCur, this.pelvisRollCur);
-    j.leftHip.rotation.x = this.lHipCur;
-    j.rightHip.rotation.x = this.rHipCur;
+    j.pelvis.position.set(this.pelvisXCur, this.pelvisBaseY + this.pelvisYCur, 0);
+    j.pelvis.rotation.set(this.pelvisPitchCur, this.pelvisYawCur, this.pelvisRollCur);
+    j.leftHip.rotation.set(this.lHipCur, 0, this.lHipZCur);
+    j.rightHip.rotation.set(this.rHipCur, 0, this.rHipZCur);
     j.leftKnee.rotation.x = this.lKneeCur;
     j.rightKnee.rotation.x = this.rKneeCur;
-    j.leftFoot.rotation.x = this.lFootCur;
-    j.rightFoot.rotation.x = this.rFootCur;
+    j.leftFoot.rotation.set(this.lFootCur, this.lFootYCur, -this.lHipZCur * 0.65);
+    j.rightFoot.rotation.set(this.rFootCur, this.rFootYCur, -this.rHipZCur * 0.65);
 
     // ------------------------------------------------------------------
-    // 2. UPPER BODY TARGETS (Torso, Head, Both Arms & Wrists)
+    // 2. UPPER BODY TARGETS (Fluid Spine, Counter-Stabilized Neck/Head, Clavicles & Arms)
     // ------------------------------------------------------------------
     const torsoRiseTarget = idleBreath * 0.015 * (1 - rb) + Math.abs(swing) * 0.008 * rb;
+    const turnLookYaw = clamp(-turnRate * 0.058, -0.32, 0.32);
+    const idleHeadLook =
+      Math.sin(this.elapsed * 0.74 + 0.45) * 0.055 + Math.sin(this.elapsed * 1.48) * 0.022;
     let tPitch =
       baseHunch +
-      (0.04 + idleBreath * 0.024 + (isDualWield ? 0.08 : 0)) * (1 - rb) +
-      (0.16 * rb + 0.12 * rb * rb);
-    let tYaw = -pelvisYaw * (1 - rb * 0.22) - swing * 0.20 * rb;
-    let tRoll = -swing * 0.055 * rb + bankRoll * 0.72 + idleSway * 0.026 * (1 - rb);
-    let hPitch = -tPitch * 0.48 + idleBreath * 0.018 * (1 - rb);
-    let hYaw = idleSway * 0.052 * (1 - rb) - bankRoll * 0.28;
-    let hRoll = -idleSway * 0.032 * (1 - rb) - bankRoll * 0.24;
+      (0.04 + idleBreath * 0.022 + (isDualWield ? 0.08 : 0)) * (1 - rb) +
+      (0.14 * rb + 0.11 * rb * rb);
+    let tYaw = -pelvisYaw * (1 - rb * 0.24) - swing * 0.21 * rb;
+    let tRoll = -swing * 0.052 * rb + bankRoll * 0.72 + idleSway * 0.024 * (1 - rb);
+    // Natural gaze counter-stabilization + anticipatory turn look (split organically across neck + head below).
+    let hPitch = -(tPitch + pelvisPitch) * 0.56 + idleBreath * 0.016 * (1 - rb);
+    let hYaw =
+      idleHeadLook * (1 - rb) +
+      turnLookYaw -
+      tYaw * (0.28 * rb) -
+      bankRoll * 0.22;
+    let hRoll = -tRoll * 0.48 - idleSway * 0.024 * (1 - rb);
 
     // Expressive athletic arm counter-swing + distinct weapon-ready idle/run grips.
     let lsX = swing * 0.70 * rb + (0.06 + idleBreath * 0.03) * (1 - rb);
@@ -2358,14 +3141,14 @@ export class ArticulatedRig {
     let lhY = 0;
     let lhZ = 0;
 
-    // Right arm carries the blade poised per equipped weapon archetype.
-    let rsX = -swing * 0.36 * rb - (isHeavyGreatsword ? 0.08 : 0.20) * (1 - rb) - 0.12 * rb;
-    let rsY = isHeavyGreatsword ? -0.24 : -0.14;
-    let rsZ = isHeavyGreatsword ? -0.24 : -0.18;
-    let reX = (isHeavyGreatsword ? -0.32 : -0.38) - 0.20 * rb;
-    let rhX = isHeavyGreatsword ? 0.28 : 0.16 + idleBreath * 0.03 * (1 - rb);
-    let rhY = isHeavyGreatsword ? -0.34 : -0.22;
-    let rhZ = isHeavyGreatsword ? 0.38 : 0.18;
+    // Right arm carries the blade poised cleanly outward per equipped weapon archetype (never blocking legs).
+    let rsX = -swing * 0.36 * rb - (isHeavyGreatsword ? 0.08 : 0.14) * (1 - rb) - 0.12 * rb;
+    let rsY = isHeavyGreatsword ? -0.24 : -0.08;
+    let rsZ = isHeavyGreatsword ? -0.24 : -0.20;
+    let reX = (isHeavyGreatsword ? -0.32 : -0.34) - 0.18 * rb;
+    let rhX = isHeavyGreatsword ? 0.28 : 0.22 + idleBreath * 0.03 * (1 - rb);
+    let rhY = isHeavyGreatsword ? -0.34 : -0.06;
+    let rhZ = isHeavyGreatsword ? 0.38 : -0.24;
 
     if (isHoldingTorch) {
       // Carry the lit torch heroically aloft in front-left, bobbing counter-phase with stride.
@@ -3331,14 +4114,18 @@ export class ArticulatedRig {
       }
     }
 
-    // Smooth scalar damping into joints.
+    // Smooth scalar damping into joints (neck carries 42% of head motion with slightly softer follow-through).
+    const neckDamp = 1 - Math.exp(-11.0 * crossScale * dt);
     this.torsoRiseCur += (torsoRiseTarget - this.torsoRiseCur) * dampSoft;
     this.torsoPitch += (tPitch - this.torsoPitch) * poseDamp;
     this.torsoYaw += (tYaw - this.torsoYaw) * poseDamp;
     this.torsoRoll += (tRoll - this.torsoRoll) * poseDamp;
-    this.headPitch += (hPitch - this.headPitch) * poseDamp;
-    this.headYaw += (hYaw - this.headYaw) * poseDamp;
-    this.headRoll += (hRoll - this.headRoll) * poseDamp;
+    this.neckPitch += (hPitch * 0.42 - this.neckPitch) * neckDamp;
+    this.neckYaw += (hYaw * 0.42 - this.neckYaw) * neckDamp;
+    this.neckRoll += (hRoll * 0.40 - this.neckRoll) * neckDamp;
+    this.headPitch += (hPitch * 0.58 - this.headPitch) * poseDamp;
+    this.headYaw += (hYaw * 0.58 - this.headYaw) * poseDamp;
+    this.headRoll += (hRoll * 0.60 - this.headRoll) * poseDamp;
 
     this.lShoulderX += (lsX - this.lShoulderX) * poseDamp;
     this.lShoulderY += (lsY - this.lShoulderY) * poseDamp;
@@ -3357,17 +4144,29 @@ export class ArticulatedRig {
     this.rHandZ += (rhZ - this.rHandZ) * poseDamp;
 
     const flinchMag = Math.abs(hitFlinch);
-    j.torso.position.y = 0.13 + this.torsoRiseCur;
+    j.torso.position.y = 0.12 + this.torsoRiseCur;
     j.torso.rotation.set(
       this.torsoPitch - flinchMag * 0.15,
       this.torsoYaw + hitFlinch * 0.26,
       this.torsoRoll + hitFlinch * 0.12,
     );
+    j.neck.rotation.set(
+      this.neckPitch - flinchMag * 0.05,
+      this.neckYaw - hitFlinch * 0.08,
+      this.neckRoll,
+    );
     j.head.rotation.set(
-      this.headPitch - flinchMag * 0.10,
-      this.headYaw - hitFlinch * 0.16,
+      this.headPitch - flinchMag * 0.06,
+      this.headYaw - hitFlinch * 0.10,
       this.headRoll,
     );
+
+    // Subtle organic clavicle breathing & stride counter-lift (preserves Body Maker shoulderWidth X!).
+    const breathClavicle = idleBreath * 0.008 * (1 - rb);
+    j.leftShoulder.position.y = 0.39 + breathClavicle - swing * 0.009 * rb;
+    j.rightShoulder.position.y = 0.39 + breathClavicle + swing * 0.009 * rb;
+    j.leftShoulder.position.z = 0.01 - swing * 0.014 * rb;
+    j.rightShoulder.position.z = 0.01 + swing * 0.014 * rb;
 
     j.leftShoulder.rotation.set(this.lShoulderX, this.lShoulderY, this.lShoulderZ);
     j.leftElbow.rotation.x = this.lElbowX;
@@ -3376,6 +4175,20 @@ export class ArticulatedRig {
     j.rightShoulder.rotation.set(this.rShoulderX, this.rShoulderY, this.rShoulderZ);
     j.rightElbow.rotation.x = this.rElbowX;
     j.rightHandSocket.rotation.set(this.rHandX, this.rHandY, this.rHandZ);
+
+    // Stride-coupled front pleated gothic surcoat flow (prevents knee clipping on sprints/dashes/lunges).
+    if (this.visualHooks.surcoatFrontPivot) {
+      const forwardThigh = Math.max(0, Math.max(-this.lHipCur, -this.rHipCur));
+      const targetScPitch = -(0.03 + forwardThigh * 0.62 + rb * 0.06 + (state === 'dash' ? 0.12 : 0));
+      const targetScRoll =
+        Math.sin(this.elapsed * 2.15) * 0.025 +
+        clamp(-turnRate * 0.026, -0.14, 0.14) -
+        swing * 0.035 * rb;
+      const scK = 1 - Math.exp(-12.0 * dt);
+      this.surcoatPitchCur += (targetScPitch - this.surcoatPitchCur) * scK;
+      this.surcoatRollCur += (targetScRoll - this.surcoatRollCur) * scK;
+      this.visualHooks.surcoatFrontPivot.rotation.set(this.surcoatPitchCur, 0, this.surcoatRollCur);
+    }
 
     // ------------------------------------------------------------------
     // 2B. BOSS & ARCHETYPE VISUAL HOOKS (ZERO ALLOCATIONS)
@@ -3715,8 +4528,27 @@ export function createArticulatedRig(
     return m;
   };
 
-  // --- Pelvis (y = 0.88) ---
-  const pelvisBaseY = 0.88;
+  const addCapeMesh = (
+    parent: THREE.Object3D,
+    geo: THREE.BufferGeometry,
+    px = 0,
+    py = 0,
+    pz = 0,
+    rx = 0,
+    ry = 0,
+    rz = 0,
+    sx = 1,
+    sy = 1,
+    sz = 1,
+  ): THREE.Mesh => {
+    const m = addMesh(parent, geo, capeMat, px, py, pz, rx, ry, rz, sx, sy, sz);
+    m.userData.charMaterialKind = 'cloth' satisfies CharMaterialKind;
+    m.userData.capeAnimUniforms = capeAnimRefs;
+    return m;
+  };
+
+  // --- Pelvis (y = 1.00 -> 7.5-head athletic human proportions with ~52% leg length) ---
+  const pelvisBaseY = 1.00;
   const waistW = style.waistWidth ?? style.torsoWidth;
   const pelvis = new THREE.Group();
   pelvis.name = 'pelvis';
@@ -3735,18 +4567,61 @@ export function createArticulatedRig(
       normalKind: 'armor',
       normalScale: 0.9,
       isCharacter: true,
+      charMaterialKind: 'metal',
     });
     applyCharacterSpecularShoulder(accentMat, true, rimBrightnessUniform);
     ownedMaterials.push(accentMat);
   }
-  const pelvisCoreMesh = addMesh(pelvis, g.pelvis, clothMat, 0, 0, 0, 0, 0, 0, waistW, 1, 1);
-  const beltMesh = addMesh(pelvis, g.belt, accentMat ?? armorMat, 0, 0, 0, 0, 0, 0, waistW, 1, 1);
+  const pelvisCoreMesh = addMesh(pelvis, g.pelvis, leatherMat, 0, 0, 0, 0, 0, 0, waistW, 1, 1);
+  const beltMesh = addMesh(pelvis, g.belt, clothMat, 0, 0, 0, 0, 0, 0, waistW, 1, 1);
   addMesh(pelvis, g.beltBuckle, armorMat);
-  // Layered dark tunic skirts hanging below the belt.
-  const tunicFront = addMesh(pelvis, g.tunicSkirtFront, clothMat, 0, 0.06, 0.14, -0.08, 0, 0, waistW, 1, 1);
-  const tunicBack = addMesh(pelvis, g.tunicSkirtBack, clothMat, 0, 0.06, -0.14, 0.10, 0, 0, waistW, 1, 1);
+  // Sculpted angled hip tassets / faulds (shown on short-tunic/armored builds; hidden under flowing gothic surcoat).
+  const tassetFL = addMesh(pelvis, g.tassetPlate, armorMat, -0.105 * waistW, 0.085, 0.095, -0.14, -0.26, -0.10, 0.92, 0.96, 1);
+  const tassetFR = addMesh(pelvis, g.tassetPlate, armorMat, 0.105 * waistW, 0.085, 0.095, -0.14, 0.26, 0.10, 0.92, 0.96, 1);
+  const tassetSL = addMesh(pelvis, g.tassetPlate, armorMat, -0.165 * waistW, 0.085, -0.01, -0.06, -1.48, -0.16, 0.96, 1.02, 1);
+  const tassetSR = addMesh(pelvis, g.tassetPlate, armorMat, 0.165 * waistW, 0.085, -0.01, -0.06, 1.48, 0.16, 0.96, 1.02, 1);
+  // Layered dark velvet tunic under-skirts (used on short tunic/hakama/NPC rigs; modular flowing_cape swaps in full pleated surcoat).
+  const tunicFront = addMesh(pelvis, g.tunicSkirtFront, clothMat, 0, 0.05, 0.115, -0.08, 0, 0, waistW, 1, 1);
+  const tunicBack = addMesh(pelvis, g.tunicSkirtBack, clothMat, 0, 0.05, -0.115, 0.10, 0, 0, waistW, 1, 1);
   if (isModular) {
-    pelvisScalables.push(pelvisCoreMesh, beltMesh, tunicFront, tunicBack);
+    pelvisScalables.push(pelvisCoreMesh, beltMesh, tassetFL, tassetFR, tassetSL, tassetSR, tunicFront, tunicBack);
+    // Long flowing deeply pleated gothic surcoat/skirt for `flowing_cape` (Traveler default):
+    // front pleated apron rides on stride-coupled `surcoatFrontPivot` (zero knee clipping) while
+    // side-and-back wrap flows dynamically in the vertex shader (`capeMat` + `capeAnimRefs`).
+    const surcoatGroup = new THREE.Group();
+    surcoatGroup.name = 'modular_gothic_surcoat';
+    const surcoatFrontPivot = new THREE.Group();
+    surcoatFrontPivot.name = 'surcoatFrontPivot';
+    surcoatFrontPivot.position.set(0, 0.065, 0.005);
+    const scFrontMesh = addMesh(surcoatFrontPivot, g.sculptedSurcoatFront, clothMat, 0, 0, 0, 0, 0, 0, waistW, 1, 1);
+    surcoatGroup.add(surcoatFrontPivot);
+    const scBackMesh = addCapeMesh(surcoatGroup, g.sculptedSurcoatBack, 0, 0.065, 0, 0, 0, 0, waistW, 1, 1);
+    pelvisScalables.push(scFrontMesh, scBackMesh);
+    pelvis.add(surcoatGroup);
+    visualHooks.surcoatFrontPivot = surcoatFrontPivot;
+    modularLowerGroups.flowing_cape.push(surcoatGroup);
+    // Hide protruding hip tassets & short tunic panels when the full pleated gothic surcoat is active.
+    tassetFL.visible = false;
+    tassetFR.visible = false;
+    tassetSL.visible = false;
+    tassetSR.visible = false;
+    tunicFront.visible = false;
+    tunicBack.visible = false;
+    modularLowerGroups.tunic.push(tassetFL, tassetFR, tassetSL, tassetSR, tunicFront, tunicBack);
+  } else if (style.backAccessory === 'traveler_scarf') {
+    const surcoatFrontPivot = new THREE.Group();
+    surcoatFrontPivot.name = 'surcoatFrontPivot';
+    surcoatFrontPivot.position.set(0, 0.065, 0.005);
+    addMesh(surcoatFrontPivot, g.sculptedSurcoatFront, clothMat, 0, 0, 0, 0, 0, 0, waistW, 1, 1);
+    pelvis.add(surcoatFrontPivot);
+    addCapeMesh(pelvis, g.sculptedSurcoatBack, 0, 0.065, 0, 0, 0, 0, waistW, 1, 1);
+    visualHooks.surcoatFrontPivot = surcoatFrontPivot;
+    tassetFL.visible = false;
+    tassetFR.visible = false;
+    tassetSL.visible = false;
+    tassetSR.visible = false;
+    tunicFront.visible = false;
+    tunicBack.visible = false;
   }
 
   const shoulderStyle = style.shoulderStyle ?? 'standard';
@@ -3797,22 +4672,22 @@ export function createArticulatedRig(
     pelvisScalables.push(robeFrontStrip);
     modularLowerGroups.split_robes.push(robeFrontStrip);
 
-    // Classic sword-belt scabbard mounted on left hip for Traveler / custom builds.
+    // Classic sword-belt scabbard tucked cleanly behind the left hip (zero clipping across legs).
     const scabbardGroup = new THREE.Group();
     scabbardGroup.name = 'traveler_scabbard';
-    scabbardGroup.position.set(-0.20 * waistW, 0.06, -0.05);
-    scabbardGroup.rotation.set(0.68, 0.12, 0.24);
+    scabbardGroup.position.set(-0.18 * waistW, 0.04, -0.12);
+    scabbardGroup.rotation.set(0.42, 0.22, 0.14);
     addMesh(scabbardGroup, g.travelerScabbard, clothMat);
-    addMesh(scabbardGroup, g.travelerScabbardTip, armorMat);
+    addMesh(scabbardGroup, g.travelerScabbardTip, clothMat);
     pelvis.add(scabbardGroup);
   } else if (shoulderStyle === 'traveler_mantle') {
-    // Player Traveler: sleek diagonal sword-belt scabbard mounted along left hip.
+    // Player Traveler: sleek diagonal sword-belt scabbard tucked cleanly behind left hip.
     const scabbardGroup = new THREE.Group();
     scabbardGroup.name = 'traveler_scabbard';
-    scabbardGroup.position.set(-0.20 * waistW, 0.06, -0.05);
-    scabbardGroup.rotation.set(0.68, 0.12, 0.24);
+    scabbardGroup.position.set(-0.18 * waistW, 0.04, -0.12);
+    scabbardGroup.rotation.set(0.42, 0.22, 0.14);
     addMesh(scabbardGroup, g.travelerScabbard, clothMat);
-    addMesh(scabbardGroup, g.travelerScabbardTip, armorMat);
+    addMesh(scabbardGroup, g.travelerScabbardTip, clothMat);
     pelvis.add(scabbardGroup);
   } else if (shoulderStyle === 'layered_collar') {
     // The Ronin: bold crimson-amber obi sash + rear obi knot + layered waist kusazuri armored skirt panels.
@@ -3857,21 +4732,23 @@ export function createArticulatedRig(
   const torso = new THREE.Group();
   torso.name = 'torso';
   torso.rotation.order = 'YXZ';
-  torso.position.set(0, 0.13, 0);
-  const torsoCoreMesh = addMesh(torso, g.torso, clothMat, 0, 0, 0, 0, 0, 0, style.torsoWidth, 1, 1);
-  // Silver-steel chest trim + gorget collar so torso twist reads unmistakably at 2x ASCII.
-  const chestPlateMesh = addMesh(torso, g.chestPlate, armorMat, 0, 0, 0, 0, 0, 0, style.torsoWidth * 0.94, 1, 1);
+  torso.position.set(0, 0.12, 0);
+  const torsoCoreMesh = addMesh(torso, g.torso, leatherMat, 0, 0, 0, 0, 0, 0, style.torsoWidth, 1, 1);
+  // Sculpted V-tapered armored cuirass with central sternum ridge + segmented abdominal plackart + high gorget collar.
+  const chestPlateMesh = addMesh(torso, g.chestPlate, armorMat, 0, 0, 0, 0, 0, 0, style.torsoWidth, 1, 1);
+  const plackartMesh = addMesh(torso, g.plackartBands, armorMat, 0, 0, 0, 0, 0, 0, style.torsoWidth, 1, 1);
   const gorgetMesh = addMesh(torso, g.gorgetCollar, armorMat, 0, 0, 0, 0, 0, 0, style.torsoWidth, 1, 1);
   if (isModular) {
-    torsoScalables.push(torsoCoreMesh, chestPlateMesh, gorgetMesh);
+    torsoScalables.push(torsoCoreMesh, chestPlateMesh, plackartMesh, gorgetMesh);
   }
 
   // Modular torso/shoulder silhouette overlays attached to torso.
   if (isModular) {
-    // 1. Cloak Mantle torso overlay (diagonal baldric + elevated cloth gorget + ceremonial collar)
+    // 1. Cloak Mantle torso overlay (draped V-shaped dark gothic chest stole + ornamental side chain + cloth collar)
     const mantleTorso = new THREE.Group();
     mantleTorso.name = 'mod_torso_cloak_mantle';
-    addMesh(mantleTorso, g.travelerBaldric, accentMat ?? armorMat, 0, 0, 0, 0, 0, 0.56, 1, 1, 1);
+    addMesh(mantleTorso, g.gothicChestStole, clothMat, 0, 0, 0, 0, 0, 0, style.torsoWidth, 1, 1);
+    addMesh(mantleTorso, g.gothicSideChain, armorMat, 0, 0, 0, 0, 0, 0, style.torsoWidth, 1, 1);
     addMesh(mantleTorso, g.gorgetCollar, clothMat, 0, -0.02, 0, 0, 0, 0, style.torsoWidth * 1.12, 1.15, 1.12);
     torso.add(mantleTorso);
     modularShoulderGroups.cloak_mantle.push(mantleTorso);
@@ -3914,8 +4791,9 @@ export function createArticulatedRig(
     torso.add(royalCollar);
     modularLowerGroups.split_robes.push(royalCollar);
   } else if (shoulderStyle === 'traveler_mantle') {
-    // Player Traveler: sleek diagonal chest strap / sword-belt baldric + elevated silver-trimmed gorget rim.
-    addMesh(torso, g.travelerBaldric, accentMat ?? armorMat, 0.0, 0.0, 0.0, 0, 0, 0.56, 1, 1, 1);
+    // Player Traveler: draped V-shaped dark gothic chest stole + ornamental side catenary chain + elevated gorget rim.
+    addMesh(torso, g.gothicChestStole, clothMat, 0, 0, 0, 0, 0, 0, style.torsoWidth, 1, 1);
+    addMesh(torso, g.gothicSideChain, armorMat, 0, 0, 0, 0, 0, 0, style.torsoWidth, 1, 1);
     addMesh(torso, g.gorgetCollar, clothMat, 0, -0.02, 0, 0, 0, 0, style.torsoWidth * 1.12, 1.15, 1.12);
   } else if (shoulderStyle === 'jagged_slab') {
     // Hollow Sentinel: 3-tier ribbed dark-iron dreadnought chestplate ridges.
@@ -3953,17 +4831,17 @@ export function createArticulatedRig(
   }
   pelvis.add(torso);
 
-  // --- Neck & Head (child of torso) ---
+  // --- Distinct Anatomical Neck & Sculpted 7.5-Head Cranium (child of torso) ---
   const neck = new THREE.Group();
   neck.name = 'neck';
-  neck.position.set(0, 0.45, 0);
-  addMesh(neck, g.neck, clothMat);
+  neck.position.set(0, 0.44, 0);
+  addMesh(neck, g.neck, leatherMat);
   torso.add(neck);
 
   const head = new THREE.Group();
   head.name = 'head';
-  head.position.set(0, 0.06, 0);
-  addMesh(head, g.headCore, clothMat);
+  head.position.set(0, 0.10, 0);
+  addMesh(head, g.headCore, leatherMat);
 
   const headAcc = style.headAccessory ?? 'none';
   if (isModular) {
@@ -3984,26 +4862,27 @@ export function createArticulatedRig(
     });
     ownedMaterials.push(rimMat, kasaShadowMat);
 
-    // 1. Classic Hooded Cloak
+    // 1. Classic Monastic Gothic Cowl (sleek draped hood, flat-arched crown, deeply shadowed face + subtle twin glints — NO wizard cone!)
     const hHood = new THREE.Group();
     hHood.name = 'mod_head_hood';
-    addMesh(hHood, g.hoodShell, clothMat, 0, 0, 0, 0, 0, 0, 1.08, 1.10, 1.12);
-    addMesh(hHood, g.hoodPeak, clothMat, 0, 0.01, -0.01, -0.46, 0, 0, 1.08, 1.12, 1.08);
-    const brow = addMesh(hHood, g.visorBrow, rimMat);
-    const arch = addMesh(hHood, g.visorRimArch, armorMat);
-    brow.userData.preserveColor = true;
-    arch.userData.preserveColor = true;
+    addMesh(hHood, g.hoodShell, clothMat, 0, -0.01, 0, 0, 0, 0, 1.0, 1.02, 1.0);
+    const eyeL = addMesh(hHood, g.eyeGlintDot, rimMat, -0.032, 0.126, 0.112, 0, 0, 0, 0.48, 0.56, 0.48, true);
+    const eyeR = addMesh(hHood, g.eyeGlintDot, rimMat, 0.032, 0.126, 0.112, 0, 0, 0, 0.48, 0.56, 0.48, true);
+    eyeL.castShadow = false;
+    eyeR.castShadow = false;
+    eyeL.userData.preserveColor = true;
+    eyeR.userData.preserveColor = true;
     head.add(hHood);
 
-    // 2. Horned / Crested Greathelm (Heavy Sentinel)
+    // 2. Horned / Crested Greathelm (Heavy Sentinel — sculpted sallet dome + curved visor + war-horns)
     const hHelm = new THREE.Group();
     hHelm.name = 'mod_head_greathelm';
-    addMesh(hHelm, g.helmDome, armorMat, 0, 0.01, 0, 0, 0, 0, 1.16, 1.18, 1.16);
-    addMesh(hHelm, g.greathelmVisor, clothMat, 0, 0, 0.015);
-    addMesh(hHelm, g.visorBrow, armorMat, 0, 0.03, 0.055, 0, 0, 0, 1.20, 1.08, 1.12);
-    addMesh(hHelm, g.helmCrest, accentMat ?? armorMat, 0, 0.02, 0, 0, 0, 0, 1.04, 1.12, 1.06);
-    addMesh(hHelm, g.curvedWarHornL, armorMat);
-    addMesh(hHelm, g.curvedWarHornR, armorMat);
+    addMesh(hHelm, g.helmDome, armorMat, 0, 0.0, 0, 0, 0, 0, 1.06, 1.08, 1.06);
+    addMesh(hHelm, g.greathelmVisor, armorMat, 0, 0.0, 0.005);
+    addMesh(hHelm, g.visorBrow, armorMat, 0, 0.025, 0.02, 0, 0, 0, 1.08, 1.04, 1.04);
+    addMesh(hHelm, g.helmCrest, accentMat ?? armorMat, 0, 0.02, 0, 0, 0, 0, 1.0, 1.08, 1.02);
+    addMesh(hHelm, g.curvedWarHornL, armorMat, 0, 0, 0, 0, 0, 0, 0.92, 0.92, 0.92);
+    addMesh(hHelm, g.curvedWarHornR, armorMat, 0, 0, 0, 0, 0, 0, 0.92, 0.92, 0.92);
     hHelm.visible = false;
     head.add(hHelm);
 
@@ -4012,8 +4891,8 @@ export function createArticulatedRig(
     hKasa.name = 'mod_head_kasa_hat';
     addMesh(hKasa, g.kasaWideCone, armorMat);
     addMesh(hKasa, g.kasaFinial, accentMat ?? armorMat);
-    addMesh(hKasa, g.kasaRimRing, accentMat ?? armorMat);
-    addMesh(hKasa, g.kasaUnderShadow, kasaShadowMat);
+    addMesh(hKasa, g.kasaRimRing, accentMat ?? armorMat, 0, 0, 0, 0, 0, 0, 0.94, 1, 0.94);
+    addMesh(hKasa, g.kasaUnderShadow, kasaShadowMat, 0, 0, 0, 0, 0, 0, 0.94, 1, 0.94);
     addMesh(hKasa, g.visorBrow, kasaShadowMat, 0, -0.02, 0.0);
     hKasa.visible = false;
     head.add(hKasa);
@@ -4021,9 +4900,9 @@ export function createArticulatedRig(
     // 4. Tall Pointed Cowl Hood (Ashen Stalker)
     const hCowl = new THREE.Group();
     hCowl.name = 'mod_head_pointed_cowl';
-    addMesh(hCowl, g.hoodShell, clothMat, 0, 0.02, 0.01, 0.14, 0, 0, 1.06, 1.16, 1.16);
-    addMesh(hCowl, g.cowlDeepPeak, clothMat, 0, 0.04, -0.02, -0.52, 0, 0, 1.04, 1.24, 1.10);
-    addMesh(hCowl, g.visorRimArch, accentMat ?? armorMat, 0, 0.01, 0.02, 0.08, 0, 0, 0.94, 0.96, 1.04);
+    addMesh(hCowl, g.hoodShell, clothMat, 0, 0.01, 0.0, 0.10, 0, 0, 0.98, 1.08, 1.08);
+    addMesh(hCowl, g.cowlDeepPeak, clothMat, 0, 0.03, -0.02, -0.52, 0, 0, 0.98, 1.18, 1.04);
+    addMesh(hCowl, g.visorRimArch, accentMat ?? armorMat, 0, 0.01, 0.0, 0.06, 0, 0, 0.88, 0.90, 0.98);
     hCowl.visible = false;
     head.add(hCowl);
 
@@ -4031,15 +4910,15 @@ export function createArticulatedRig(
     const hCrown = new THREE.Group();
     hCrown.name = 'mod_head_crown';
     const crownTrim = accentMat ?? armorMat;
-    addMesh(hCrown, g.helmDome, clothMat, 0, -0.01, 0, 0, 0, 0, 0.98, 1.02, 0.98);
-    addMesh(hCrown, g.crownBand, crownTrim, 0, 0.01, 0, 0, 0, 0, 1.06, 1.1, 1.06);
-    addMesh(hCrown, g.crownTallSpire, crownTrim, 0, 0.25, 0.17, 0.14, 0, 0, 1.05, 1.42, 1.05);
-    addMesh(hCrown, g.crownTallSpire, crownTrim, -0.15, 0.24, 0.09, 0.08, 0, 0.22, 0.95, 1.22, 0.95);
-    addMesh(hCrown, g.crownTallSpire, crownTrim, 0.15, 0.21, 0.08, 0.08, 0, -0.28, 0.85, 0.62, 0.85);
-    addMesh(hCrown, g.crownTallSpire, crownTrim, -0.11, 0.23, -0.14, -0.18, 0, 0.18, 0.9, 1.08, 0.9);
-    addMesh(hCrown, g.crownTallSpire, crownTrim, 0.11, 0.23, -0.14, -0.18, 0, -0.18, 0.9, 1.10, 0.9);
-    addMesh(hCrown, g.sundialHaloArcMain, crownTrim, 0, 0.26, -0.22, 0, 0, 0.22, 0.72, 0.72, 0.72);
-    addMesh(hCrown, g.sundialHaloArcBroken, armorMat, 0.03, 0.24, -0.22, 0, 0, Math.PI * 1.56, 0.72, 0.72, 0.72);
+    addMesh(hCrown, g.helmDome, clothMat, 0, -0.01, 0, 0, 0, 0, 0.94, 0.98, 0.94);
+    addMesh(hCrown, g.crownBand, crownTrim, 0, 0.02, 0, 0, 0, 0, 0.92, 1.02, 0.92);
+    addMesh(hCrown, g.crownTallSpire, crownTrim, 0, 0.25, 0.145, 0.14, 0, 0, 0.95, 1.36, 0.95);
+    addMesh(hCrown, g.crownTallSpire, crownTrim, -0.13, 0.24, 0.075, 0.08, 0, 0.22, 0.88, 1.16, 0.88);
+    addMesh(hCrown, g.crownTallSpire, crownTrim, 0.13, 0.21, 0.07, 0.08, 0, -0.28, 0.80, 0.60, 0.80);
+    addMesh(hCrown, g.crownTallSpire, crownTrim, -0.095, 0.23, -0.12, -0.18, 0, 0.18, 0.84, 1.04, 0.84);
+    addMesh(hCrown, g.crownTallSpire, crownTrim, 0.095, 0.23, -0.12, -0.18, 0, -0.18, 0.84, 1.06, 0.84);
+    addMesh(hCrown, g.sundialHaloArcMain, crownTrim, 0, 0.26, -0.20, 0, 0, 0.22, 0.70, 0.70, 0.70);
+    addMesh(hCrown, g.sundialHaloArcBroken, armorMat, 0.03, 0.24, -0.20, 0, 0, Math.PI * 1.56, 0.70, 0.70, 0.70);
     hCrown.visible = false;
     head.add(hCrown);
 
@@ -4289,19 +5168,19 @@ export function createArticulatedRig(
     // YXZ order lets Rx lift the arm forward (-1.32 rad) and Ry sweep horizontally (-115° -> +110°).
     shoulder.rotation.order = 'YXZ';
     shoulder.position.set(side * style.shoulderWidth, 0.39, 0.01);
-    const upperArmMesh = addMesh(shoulder, g.upperArm, clothMat);
+    const upperArmMesh = addMesh(shoulder, g.upperArm, leatherMat);
+    const rerebraceMesh = addMesh(shoulder, g.armRerebrace, armorMat);
+    const pauldronRy = side < 0 ? Math.PI : 0;
     if (isModular) {
-      limbScalables.push(upperArmMesh);
+      limbScalables.push(upperArmMesh, rerebraceMesh);
 
-      // 1. Cloak Mantle shoulders (asymmetric left mantle + balanced silver pauldrons)
+      // 1. Cloak Mantle shoulders (slim stepped architectural gothic plate pauldrons + tall upright collar buttress — ZERO round balls!)
       const shMantle = new THREE.Group();
-      const mScale = side < 0 ? 1.24 : 0.86;
-      addMesh(shMantle, g.pauldronDome, armorMat, side * 0.03, 0.02, 0, 0, 0, -side * 0.24, mScale, mScale * 0.88, mScale);
-      addMesh(shMantle, g.pauldronRim, armorMat, side * 0.04, 0, 0, 0, 0, -side * 0.24, mScale, mScale, mScale);
-      if (side < 0) {
-        addMesh(shMantle, g.travelerMantleCap, clothMat, -0.04, 0.06, -0.02, 0.12, 0.20, 0.32, 1.04, 1.04, 1.04);
-        addMesh(shMantle, g.travelerMantleTrim, armorMat, -0.04, 0.06, -0.02, 0.12, 0.20, 0.32, 1.04, 1.04, 1.04);
-      }
+      addMesh(shMantle, g.pauldronDome, armorMat, 0, 0.0, 0, 0, pauldronRy, 0);
+      addMesh(shMantle, g.pauldronRim, armorMat, 0, 0.0, 0, 0, pauldronRy, 0);
+      addMesh(shMantle, g.pauldronLameLower, armorMat, 0, 0.0, 0, 0, pauldronRy, 0);
+      // Tall narrow upright gothic haute-piece collar flange framing the draped monastic hood cleanly.
+      addMesh(shMantle, g.gothicHautePiece, armorMat, -side * 0.035, 0.045, -0.008, 0, pauldronRy, 0);
       shoulder.add(shMantle);
       modularShoulderGroups.cloak_mantle.push(shMantle);
 
@@ -4329,7 +5208,7 @@ export function createArticulatedRig(
         addMesh(shJagged, g.travelerMantleCap, clothMat, -0.05, 0.07, -0.02, 0.18, 0.22, 0.42, 1.12, 0.92, 1.06);
         addMesh(shJagged, g.jaggedSlabRidge, accentMat ?? armorMat, -0.10, 0.08, 0.0, 0.10, 0, 0.36, 0.72, 0.82, 0.78);
       } else {
-        addMesh(shJagged, g.pauldronRim, clothMat, 0.03, 0.02, 0, 0, 0, -0.22, 0.72, 0.78, 0.72);
+        addMesh(shJagged, g.pauldronRim, clothMat, 0.03, 0.02, 0, 0, pauldronRy, -0.22, 0.72, 0.78, 0.72);
       }
       shJagged.visible = false;
       shoulder.add(shJagged);
@@ -4346,39 +5225,14 @@ export function createArticulatedRig(
       addMesh(shoulder, g.samuraiSodeTrim, accentMat ?? armorMat, side * 0.06, 0.05, 0, 0, 0, -side * 0.24, 1.02, 1.0, 1.0);
       addMesh(shoulder, g.samuraiSodeTrim, armorMat, side * 0.05, 0.13, 0, 0, 0, -side * 0.24, 0.90, 0.95, 0.95);
     } else if (pauldronScale > 0.05) {
-      addMesh(
-        shoulder,
-        g.pauldronDome,
-        armorMat,
-        side * 0.03,
-        0.02,
-        0.0,
-        0,
-        0,
-        -side * 0.24,
-        pauldronScale,
-        pauldronScale * 0.88,
-        pauldronScale,
-      );
-      addMesh(
-        shoulder,
-        g.pauldronRim,
-        armorMat,
-        side * 0.04,
-        0.0,
-        0.0,
-        0,
-        0,
-        -side * 0.24,
-        pauldronScale,
-        pauldronScale,
-        pauldronScale,
-      );
+      // Slim stepped architectural gothic 3-lame metallic pauldrons (ZERO round spheres!).
+      const ps = clamp(pauldronScale, 0.65, 1.25);
+      addMesh(shoulder, g.pauldronDome, armorMat, 0, 0, 0, 0, pauldronRy, 0, ps, ps, ps);
+      addMesh(shoulder, g.pauldronRim, armorMat, 0, 0, 0, 0, pauldronRy, 0, ps, ps, ps);
+      addMesh(shoulder, g.pauldronLameLower, armorMat, 0, 0, 0, 0, pauldronRy, 0, ps, ps, ps);
 
-      if (shoulderStyle === 'traveler_mantle' && side < 0) {
-        // Player: layered asymmetric dark-cloth + silver-trimmed shoulder mantle over left shoulder.
-        addMesh(shoulder, g.travelerMantleCap, clothMat, -0.04, 0.06, -0.02, 0.12, 0.20, 0.32, 1.04, 1.04, 1.04);
-        addMesh(shoulder, g.travelerMantleTrim, armorMat, -0.04, 0.06, -0.02, 0.12, 0.20, 0.32, 1.04, 1.04, 1.04);
+      if (shoulderStyle === 'traveler_mantle') {
+        addMesh(shoulder, g.gothicHautePiece, armorMat, -side * 0.035, 0.045, -0.008, 0, pauldronRy, 0);
       } else if (shoulderStyle === 'noble_plate') {
         // Spire Vanguard / Colonnade Lancer: upright winged silver knight shoulder flanges.
         addMesh(shoulder, g.noblePauldronWing, armorMat, side * 0.07, 0.06, -0.01, 0, 0, -side * 0.36);
@@ -4387,11 +5241,12 @@ export function createArticulatedRig(
 
     const elbow = new THREE.Group();
     elbow.name = side < 0 ? 'leftElbow' : 'rightElbow';
-    elbow.position.set(0, -0.265, 0);
-    const forearmMesh = addMesh(elbow, g.forearm, clothMat);
+    elbow.position.set(0, -0.285, 0);
+    const elbowCouterMesh = addMesh(elbow, g.elbowCouter, armorMat);
+    const forearmMesh = addMesh(elbow, g.forearm, leatherMat);
     const vambraceMesh = addMesh(elbow, g.vambraceTrim, armorMat);
     if (isModular) {
-      limbScalables.push(forearmMesh, vambraceMesh);
+      limbScalables.push(elbowCouterMesh, forearmMesh, vambraceMesh);
     }
     if (
       isModular ||
@@ -4399,7 +5254,7 @@ export function createArticulatedRig(
       shoulderStyle === 'noble_plate' ||
       shoulderStyle === 'royal_mantle'
     ) {
-      // Articulated armored bracer cuff accent at upper forearm.
+      // Flared metallic bracer cuff rim at upper forearm.
       const bracerMesh = addMesh(elbow, g.bracerCuff, armorMat);
       if (isModular) limbScalables.push(bracerMesh);
     }
@@ -4407,7 +5262,7 @@ export function createArticulatedRig(
 
     const handSocket = new THREE.Group();
     handSocket.name = side < 0 ? 'leftHandSocket' : 'rightHandSocket';
-    handSocket.position.set(0, -0.245, 0.015);
+    handSocket.position.set(0, -0.265, 0.015);
     addMesh(handSocket, g.hand, armorMat);
     elbow.add(handSocket);
 
@@ -4688,8 +5543,9 @@ export function createArticulatedRig(
   }
 
   // --- Legs: leftHip -> leftKnee -> leftFoot, rightHip -> rightKnee -> rightFoot ---
-  // Glossy ribbed dark leather thighs, shins, greaves & boots (`leatherMat` -> charMaskRT Blue)
-  // accented by metallic Forged-Symbol knee-cap guards (`armorMat` -> charMaskRT Red).
+  // 7.5-head athletic proportions (~52% total height: hip y=0.96 -> knee y=0.52 -> ankle y=0.11 -> sole y=0.00).
+  // Deep obsidian ribbed leather thighs, calves, greaves & pointed sabaton boots (`leatherMat` -> charMaskRT Blue)
+  // accented by sculpted teardrop metallic knee poleyns (`armorMat` -> charMaskRT Red).
   const buildLegChain = (
     side: -1 | 1,
   ): {
@@ -4699,34 +5555,28 @@ export function createArticulatedRig(
   } => {
     const hip = new THREE.Group();
     hip.name = side < 0 ? 'leftHip' : 'rightHip';
-    hip.position.set(side * 0.13, -0.05, 0);
+    hip.position.set(side * 0.115, -0.04, 0);
     const thighMesh = addMesh(hip, g.thigh, leatherMat);
 
     const knee = new THREE.Group();
     knee.name = side < 0 ? 'leftKnee' : 'rightKnee';
-    knee.position.set(0, -0.39, 0);
+    knee.position.set(0, -0.44, 0);
     const shinMesh = addMesh(knee, g.shin, leatherMat);
     const greaveMesh = addMesh(knee, g.greavePlate, leatherMat);
+    const kneePoleyn = addMesh(knee, g.kneeCapGuard, armorMat);
     if (isModular) {
-      limbScalables.push(thighMesh, shinMesh, greaveMesh);
-    }
-    if (
-      isModular ||
-      shoulderStyle === 'traveler_mantle' ||
-      shoulderStyle === 'jagged_slab' ||
-      shoulderStyle === 'noble_plate' ||
-      shoulderStyle === 'royal_mantle'
-    ) {
-      // Layered faceted metallic knee greave cap accent.
-      const kneeCap = addMesh(knee, g.kneeCapGuard, armorMat);
-      if (isModular) limbScalables.push(kneeCap);
+      limbScalables.push(thighMesh, shinMesh, greaveMesh, kneePoleyn);
     }
     hip.add(knee);
 
     const foot = new THREE.Group();
     foot.name = side < 0 ? 'leftFoot' : 'rightFoot';
-    foot.position.set(0, -0.39, 0);
-    addMesh(foot, g.foot, leatherMat);
+    foot.position.set(0, -0.41, 0);
+    // Gleaming forged-metal armored sabatons peeking out cleanly beneath the dark pleated surcoat/robe.
+    const sabatonMesh = addMesh(foot, g.foot, armorMat);
+    if (isModular) {
+      limbScalables.push(sabatonMesh);
+    }
     knee.add(foot);
 
     pelvis.add(hip);
@@ -4736,10 +5586,10 @@ export function createArticulatedRig(
   const leftLeg = buildLegChain(-1);
   const rightLeg = buildLegChain(1);
 
-  // --- 3-Segment Trailing Cloak / Back Accessory Chain: torso -> cloakUpper -> cloakMid -> cloakLower ---
+  // --- Sculpted Drapery Cloak / Back Accessory Chain: torso -> cloakUpper -> cloakMid -> cloakLower ---
   const cloakUpper = new THREE.Group();
   cloakUpper.name = 'cloakUpper';
-  cloakUpper.position.set(0, 0.41, -0.145);
+  cloakUpper.position.set(0, 0.42, -0.132);
 
   const cloakMid = new THREE.Group();
   cloakMid.name = 'cloakMid';
@@ -4748,25 +5598,6 @@ export function createArticulatedRig(
   const cloakLower = new THREE.Group();
   cloakLower.name = 'cloakLower';
   cloakLower.position.set(0, -0.35 * Math.max(0.1, style.cloakLength), -0.006);
-
-  const addCapeMesh = (
-    parent: THREE.Object3D,
-    geo: THREE.BufferGeometry,
-    px = 0,
-    py = 0,
-    pz = 0,
-    rx = 0,
-    ry = 0,
-    rz = 0,
-    sx = 1,
-    sy = 1,
-    sz = 1,
-  ): THREE.Mesh => {
-    const m = addMesh(parent, geo, capeMat, px, py, pz, rx, ry, rz, sx, sy, sz);
-    m.userData.charMaterialKind = 'cloth' satisfies CharMaterialKind;
-    m.userData.capeAnimUniforms = capeAnimRefs;
-    return m;
-  };
 
   const backAcc = style.backAccessory ?? 'standard_cloak';
   if (isModular) {

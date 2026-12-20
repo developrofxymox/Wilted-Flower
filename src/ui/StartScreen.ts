@@ -225,7 +225,9 @@ export class StartScreen {
       subtitle:
         def.generatorKind === 'tutorial'
           ? 'Learn movement, dashing, parrying, shrines, and combat'
-          : `${def.name} — ${def.boss.name}`,
+          : def.generatorKind === 'terraced_crags'
+            ? 'Open-world storm crags prototype (240×240)'
+            : `${def.name} — ${def.boss.name}`,
     }));
     const custom: StartScreenLevel[] = this.callbacks.getCustomLevels().map((lvl) => ({
       id: lvl.id,

@@ -15,9 +15,23 @@ import type { GlyphAtlasConfig } from '../core/types';
  * - Row 9: Rich Alphanumeric Ink ramp ( .:-=+*rsvczdbpq8BMQ#W@)
  * - Row 10: Unified ASCII Foliage & Canopy (cols 0..22: . , ' ; / \ | v r J L T Y F) + Wildflowers (cols 23..25: o + *)
  * - Row 11: Forged-Metal Symbol Ramp for character armor, helms & weapons ( .:-/\()680&%@#)
+ * - Row 12: Flowing Cloth & Drapery ASCII Ramp for capes, hoods & pleated surcoats ( .,:;||//\\!!ilI+=#%88@@##)
  */
 export const FORGED_METAL_RAMP = ' .:-/\\()680&%@#';
 export const FORGED_METAL_ROW = 11;
+export const CLOTH_DRAPERY_ROW = 12;
+/**
+ * 26-column density-weighted Forged-Metal Symbol Row (1:1 per atlas column) preserving exact
+ * `' .:-/\()680&%@#` order while dedicating 70% of the ramp to gleaming plate/chainmail
+ * symbols (`6 8 0 & % @ #`) so curved armor never clusters on `/\`.
+ */
+const FORGED_METAL_ROW_26 = ' .:-/\\()668800&&%%%@@@####';
+/**
+ * 26-column Flowing Cloth & Drapery ASCII Row: vertical hanging fold strokes, diagonal twill
+ * stitches, and dense woven shadows (`: ; | / \ ! i I l + = # % 8 @`) with ZERO isolated dot
+ * punctuation so dark pleated cloth reads as flowing typographic fabric instead of polka dots.
+ */
+const CLOTH_DRAPERY_ROW_26 = ' :;|/\\|!iIl|+=-=#%88##@@##';
 
 export const ASCII_ROWS: readonly string[] = [
   ' .:-rczsvpqdb8BQM#W@',
@@ -31,7 +45,8 @@ export const ASCII_ROWS: readonly string[] = [
   '  ______------~~~~~~======',
   ' .:-rczsvpqdb8BQM#W@',
   "..,';;/\\|vvrrJJLLTTYYFFo+*",
-  FORGED_METAL_RAMP,
+  FORGED_METAL_ROW_26,
+  CLOTH_DRAPERY_ROW_26,
 ];
 
 /** Default 26-glyph ramp (Row 1), kept exported for compatibility. */

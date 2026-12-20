@@ -42,6 +42,8 @@ export interface GrassOptions {
   flowerScale?: number;
   /** Primary wildflower tint (wilted silver-grey -> pale blue -> ember-gold -> ivory-white). */
   flowerTint?: THREE.Color;
+  /** Strict cliff-face (`slope > 0.36`) & underwater (`height < 0.35`) grass culling for terraced crags. */
+  strictCliffExclusion?: boolean;
   config?: Readonly<V2RenderConfig>;
 }
 
@@ -426,6 +428,7 @@ const GRASS_VERTEX_SHADER = /* glsl */ `
   uniform float uGrassPacking;
   uniform float uPlayerAuraRadius;
   uniform float uGrassStyleMode;
+  uniform float uStrictCliffGrass;
 
   varying vec2 vUv;
   varying float vGlyphIdx;
@@ -476,26 +479,41 @@ const GRASS_VERTEX_SHADER = /* glsl */ `
     // organically along the border and stray tufts poke up between worn flagstones.
     vec4 t = texture2D(uTerrainMap, terrainUv);
     float edgeDist = (t.r * 255.0 - 128.0) / 128.0 * uSdfRange;
-    float underwater = (edgeDist < 0.35 || (uHasElevation > 0.5 && groundH < 0.14)) ? 1.0 : 0.0;
+    float minDryHeight = uStrictCliffGrass > 0.5 ? 0.35 : 0.14;
+    float underwater = (edgeDist < 0.35 || (uHasElevation > 0.5 && groundH < minDryHeight)) ? 1.0 : 0.0;
     float hide = underwater;
     float pathHeightMul = 1.0;
     float slopeHeightMul = 1.0;
     float elevNorm = 0.35;
 
     // Sample local hillside slope gradient & normalized elevation from uHeightMap:
-    // - Steep rocky shoulders (slope > 0.34): thin & shorten grass so bare ASCII cliff-stone pokes through.
-    // - Sheltered hollows vs exposed crests: taller/lusher (1.18x) in swales, shorter/windier (0.72x) on crests.
+    // - On terraced crags (uStrictCliffGrass > 0.5): strictly exclude sheer cliff faces (slope > 0.36)
+    //   with a natural slight overhang fringe right at plateau lips while keeping rock faces bare.
+    // - On guided valleys: thin & shorten grass gradually on rocky shoulders (slope > 0.34).
     if (uHasElevation > 0.5 && underwater < 0.5) {
-      float hStep = 1.5 / max(uWorldSize, 1.0);
+      float stepWorld = uStrictCliffGrass > 0.5 ? 0.90 : 1.50;
+      float hStep = stepWorld / max(uWorldSize, 1.0);
       float hL = mix(uHeightMin, uHeightMax, texture2D(uHeightMap, clamp(terrainUv - vec2(hStep, 0.0), vec2(0.0), vec2(1.0))).r);
       float hR = mix(uHeightMin, uHeightMax, texture2D(uHeightMap, clamp(terrainUv + vec2(hStep, 0.0), vec2(0.0), vec2(1.0))).r);
       float hD = mix(uHeightMin, uHeightMax, texture2D(uHeightMap, clamp(terrainUv - vec2(0.0, hStep), vec2(0.0), vec2(1.0))).r);
       float hU = mix(uHeightMin, uHeightMax, texture2D(uHeightMap, clamp(terrainUv + vec2(0.0, hStep), vec2(0.0), vec2(1.0))).r);
-      float dhdx = (hR - hL) / 3.0;
-      float dhdy = (hU - hD) / 3.0;
+      float dhdx = (hR - hL) / (2.0 * stepWorld);
+      float dhdy = (hU - hD) / (2.0 * stepWorld);
       float slopeMag = sqrt(dhdx * dhdx + dhdy * dhdy);
       elevNorm = clamp((groundH - 0.32) / max(1.6, uHeightMax * 0.68), 0.0, 1.0);
-      if (slopeMag > 0.34 && t.a <= 0.72) {
+      if (uStrictCliffGrass > 0.5 && t.a <= 0.72) {
+        // Organic lip jitter lets lush plateau grass form a slight overhang fringe right at the cliff rim
+        // before cutting off strictly across sheer vertical rock faces (slope > 0.36).
+        float lipJitter = (gNoise(wrapped * 1.15) - 0.5) * 0.06;
+        float effSlope = slopeMag + lipJitter;
+        if (slopeMag > 0.36 || effSlope > 0.36) {
+          hide = 1.0;
+        } else if (slopeMag > 0.25) {
+          float lipFringe = smoothstep(0.25, 0.36, slopeMag);
+          if (aVariety < lipFringe * 0.42) hide = 1.0;
+          slopeHeightMul = mix(1.08, 0.86, lipFringe);
+        }
+      } else if (slopeMag > 0.34 && t.a <= 0.72) {
         float rockThin = smoothstep(0.34, 0.62, slopeMag + (gNoise(wrapped * 0.95) - 0.5) * 0.08);
         if (aVariety < rockThin * 0.94) hide = 1.0;
         slopeHeightMul = 1.0 - 0.45 * rockThin;
@@ -856,6 +874,7 @@ const FLOWER_VERTEX_SHADER = /* glsl */ `
   uniform float uFlowerDensity;
   uniform float uPlayerAuraRadius;
   uniform float uGrassStyleMode;
+  uniform float uStrictCliffGrass;
 
   varying vec2 vUv;
   varying float vGlyph;
@@ -894,20 +913,26 @@ const FLOWER_VERTEX_SHADER = /* glsl */ `
 
     vec4 t = texture2D(uTerrainMap, terrainUv);
     float edgeDist = (t.r * 255.0 - 128.0) / 128.0 * uSdfRange;
-    float underwater = (edgeDist < 0.35 || (uHasElevation > 0.5 && groundH < 0.14)) ? 1.0 : 0.0;
+    float minDryHeight = uStrictCliffGrass > 0.5 ? 0.35 : 0.14;
+    float underwater = (edgeDist < 0.35 || (uHasElevation > 0.5 && groundH < minDryHeight)) ? 1.0 : 0.0;
     float hide = underwater;
     float flowerElevMul = 1.0;
 
     if (uHasElevation > 0.5 && underwater < 0.5) {
-      float hStep = 1.5 / max(uWorldSize, 1.0);
+      float stepWorld = uStrictCliffGrass > 0.5 ? 0.90 : 1.50;
+      float hStep = stepWorld / max(uWorldSize, 1.0);
       float hL = mix(uHeightMin, uHeightMax, texture2D(uHeightMap, clamp(terrainUv - vec2(hStep, 0.0), vec2(0.0), vec2(1.0))).r);
       float hR = mix(uHeightMin, uHeightMax, texture2D(uHeightMap, clamp(terrainUv + vec2(hStep, 0.0), vec2(0.0), vec2(1.0))).r);
       float hD = mix(uHeightMin, uHeightMax, texture2D(uHeightMap, clamp(terrainUv - vec2(0.0, hStep), vec2(0.0), vec2(1.0))).r);
       float hU = mix(uHeightMin, uHeightMax, texture2D(uHeightMap, clamp(terrainUv + vec2(0.0, hStep), vec2(0.0), vec2(1.0))).r);
-      float slopeMag = sqrt(((hR - hL) / 3.0) * ((hR - hL) / 3.0) + ((hU - hD) / 3.0) * ((hU - hD) / 3.0));
+      float dhdx = (hR - hL) / (2.0 * stepWorld);
+      float dhdy = (hU - hD) / (2.0 * stepWorld);
+      float slopeMag = sqrt(dhdx * dhdx + dhdy * dhdy);
       float fElevNorm = clamp((groundH - 0.32) / max(1.6, uHeightMax * 0.68), 0.0, 1.0);
       flowerElevMul = mix(1.18, 0.72, fElevNorm);
-      if (slopeMag > 0.34 && t.a <= 0.72) {
+      if (uStrictCliffGrass > 0.5 && t.a <= 0.72) {
+        if (slopeMag > 0.34) hide = 1.0;
+      } else if (slopeMag > 0.34 && t.a <= 0.72) {
         float rockThin = smoothstep(0.34, 0.58, slopeMag);
         if (vFlowerKind < rockThin * 0.96) hide = 1.0;
       }
@@ -1284,6 +1309,7 @@ export class GrassLayer implements IRenderLayer {
         uLocalShadowLift: { value: cfg.localShadowLift },
         uUnifiedFoliage: { value: cfg.asciiUnifiedFoliage ? 1.0 : 0.0 },
         uGrassStyleMode: { value: cfg.grassStyleMode === 'typographic_strokes' ? 1.0 : 0.0 },
+        uStrictCliffGrass: { value: options.strictCliffExclusion ? 1.0 : 0.0 },
         uTorchLight: { value: new THREE.Vector4(0, 1.38, 0, 0) },
         uDirShadowMap: { value: this.fallbackShadowTex },
         uDirShadowMatrix: { value: new THREE.Matrix4() },
@@ -1422,6 +1448,7 @@ export class GrassLayer implements IRenderLayer {
         uPlayerAuraRadius: { value: cfg.playerAuraRadius },
         uLocalShadowLift: { value: cfg.localShadowLift },
         uGrassStyleMode: { value: cfg.grassStyleMode === 'typographic_strokes' ? 1.0 : 0.0 },
+        uStrictCliffGrass: { value: options.strictCliffExclusion ? 1.0 : 0.0 },
         uTorchLight: { value: new THREE.Vector4(0, 1.38, 0, 0) },
         uDirShadowMap: { value: this.fallbackShadowTex },
         uDirShadowMatrix: { value: new THREE.Matrix4() },

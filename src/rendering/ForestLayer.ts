@@ -774,12 +774,13 @@ function buildMajorityTrunkGeometry(): THREE.BufferGeometry {
     pieces.push(g);
   };
 
-  // 1. Tall flared column trunk (y = -0.22 -> y = 5.55) with subtle organic swell & taper.
+  // 1. Tall flared column trunk (y = -0.68 -> y = 5.58) rooted deeply into sloped earth with zero base disc.
   const mainLathe = new THREE.LatheGeometry(
     [
-      new THREE.Vector2(0.60, -0.22),
-      new THREE.Vector2(0.49, 0.14),
-      new THREE.Vector2(0.36, 0.68),
+      new THREE.Vector2(0.64, -0.68),
+      new THREE.Vector2(0.56, -0.22),
+      new THREE.Vector2(0.46, 0.14),
+      new THREE.Vector2(0.35, 0.68),
       new THREE.Vector2(0.30, 1.55),
       new THREE.Vector2(0.26, 2.55),
       new THREE.Vector2(0.22, 3.55),
@@ -833,13 +834,13 @@ function buildMajorityTrunkGeometry(): THREE.BufferGeometry {
     pushPart(cyl, mSeg);
   };
 
-  // 2. Three sculpted ground-gripping root buttress spurs flaring from the base.
+  // 2. Three sculpted ground-gripping root buttress spurs plunging directly into terrain & grass.
   const rootAngles = [0.25, 2.32, 4.42];
   for (let r = 0; r < rootAngles.length; r++) {
     const a = rootAngles[r];
     const ca = Math.cos(a);
     const sa = Math.sin(a);
-    addLimbSegment(ca * 0.26, 0.72, sa * 0.26, ca * 0.78, -0.20, sa * 0.78, 0.21, 0.11, 5);
+    addLimbSegment(ca * 0.24, 0.72, sa * 0.24, ca * 0.74, -0.58, sa * 0.74, 0.20, 0.09, 5);
   }
 
   // 3. Three gnarled angled upper fork branches extending out from the upper third (y = 3.4..5.5).
@@ -878,10 +879,8 @@ export class ForestLayer implements IRenderLayer {
   public readonly canopyObject3D = new THREE.Group();
 
   private readonly trunkGeo: THREE.BufferGeometry;
-  private readonly skirtGeo: THREE.ConeGeometry;
   private readonly canopyClusterGeo: THREE.BufferGeometry;
   private readonly trunkMat: THREE.MeshStandardMaterial;
-  private readonly skirtMat: THREE.MeshStandardMaterial;
   private readonly blightMat: THREE.MeshStandardMaterial;
   private readonly canopyMaterial: THREE.ShaderMaterial;
   private readonly uBarkColor = { value: new THREE.Color('#28231f') };
@@ -890,7 +889,6 @@ export class ForestLayer implements IRenderLayer {
   private blightMesh: THREE.Mesh | null = null;
   private blightGeo: THREE.BufferGeometry | null = null;
   private trunkInstanced: THREE.InstancedMesh | null = null;
-  private skirtInstanced: THREE.InstancedMesh | null = null;
   private canopyInstanced: THREE.InstancedMesh | null = null;
   private colliders: Array<{ x: number; y: number; radius: number }> = [];
 
@@ -903,20 +901,10 @@ export class ForestLayer implements IRenderLayer {
     // Towering majority-trunk column with flared root buttresses & 3 gnarled upper fork branches.
     this.trunkGeo = buildMajorityTrunkGeometry();
 
-    this.skirtGeo = new THREE.ConeGeometry(0.84, 0.22, 9);
-    this.skirtGeo.translate(0, 0.07, 0);
-
     // Sparse, ragged, irregular layered 3D bough volumes perched around the upper fork branch tips.
     this.canopyClusterGeo = buildOrganicCanopyClusterGeometry();
 
     this.trunkMat = createTrunkMaterial(this.uBarkColor);
-
-    this.skirtMat = new THREE.MeshStandardMaterial({
-      color: 0x1e261c,
-      roughness: 0.96,
-      metalness: 0.0,
-      flatShading: true,
-    });
 
     this.blightMat = createBlightDeadwoodMaterial(this.uBarkColor);
 
@@ -991,10 +979,6 @@ export class ForestLayer implements IRenderLayer {
     this.uFoliageColor.value.set(foliageHex);
     this.trunkMat.color.copy(this.uBarkColor.value);
     this.blightMat.color.copy(this.uBarkColor.value);
-    this.skirtMat.color
-      .copy(this.uBarkColor.value)
-      .lerp(this.uFoliageColor.value, 0.35)
-      .multiplyScalar(0.55);
   }
 
   public update(ctx: FrameContext): void {
@@ -1014,10 +998,8 @@ export class ForestLayer implements IRenderLayer {
     this.object3D.clear();
     this.canopyObject3D.clear();
     this.trunkGeo.dispose();
-    this.skirtGeo.dispose();
     this.canopyClusterGeo.dispose();
     this.trunkMat.dispose();
-    this.skirtMat.dispose();
     this.blightMat.dispose();
     this.canopyMaterial.dispose();
   }
@@ -1033,8 +1015,6 @@ export class ForestLayer implements IRenderLayer {
     }
     this.trunkInstanced?.dispose();
     this.trunkInstanced = null;
-    this.skirtInstanced?.dispose();
-    this.skirtInstanced = null;
     this.canopyInstanced?.dispose();
     this.canopyInstanced = null;
   }
@@ -1328,11 +1308,6 @@ export class ForestLayer implements IRenderLayer {
       trunkMesh.receiveShadow = true;
       trunkMesh.frustumCulled = false;
 
-      const skirtMesh = new THREE.InstancedMesh(this.skirtGeo, this.skirtMat, count);
-      skirtMesh.castShadow = false;
-      skirtMesh.receiveShadow = true;
-      skirtMesh.frustumCulled = false;
-
       const canopyMesh = new THREE.InstancedMesh(
         this.canopyClusterGeo,
         this.canopyMaterial,
@@ -1353,11 +1328,6 @@ export class ForestLayer implements IRenderLayer {
         dummy.updateMatrix();
         trunkMesh.setMatrixAt(i, dummy.matrix);
 
-        dummy.rotation.set(0, 0, 0, 'XYZ');
-        dummy.scale.set(st.sx * 1.18, st.sy * 0.52, st.sz * 1.18);
-        dummy.updateMatrix();
-        skirtMesh.setMatrixAt(i, dummy.matrix);
-
         dummy.rotation.set(st.leanX, st.rotY, st.leanZ, 'ZXY');
         dummy.scale.set(st.canopySx, st.canopySy, st.canopySz);
         dummy.updateMatrix();
@@ -1366,14 +1336,12 @@ export class ForestLayer implements IRenderLayer {
         canopyMesh.setColorAt(i, tintScratch);
       }
       trunkMesh.instanceMatrix.needsUpdate = true;
-      skirtMesh.instanceMatrix.needsUpdate = true;
       canopyMesh.instanceMatrix.needsUpdate = true;
       if (canopyMesh.instanceColor) canopyMesh.instanceColor.needsUpdate = true;
 
       this.trunkInstanced = trunkMesh;
-      this.skirtInstanced = skirtMesh;
       this.canopyInstanced = canopyMesh;
-      this.object3D.add(trunkMesh, skirtMesh);
+      this.object3D.add(trunkMesh);
       this.canopyObject3D.add(canopyMesh);
     }
   }

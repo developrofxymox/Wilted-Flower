@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { FrameContext, IRenderLayer } from '../core/types';
 import type { WeatherMode } from '../core/LevelTheme';
+import type { TerrainGrid } from '../core/TerrainGrid';
 import type { GlyphAtlas } from './GlyphAtlas';
 import { V2_RENDER_DEFAULTS, type V2RenderConfig } from './V2RenderConfig';
 
@@ -145,6 +146,26 @@ const PROFILE_CITADEL: WeatherProfile = {
   firstStrikeMax: 99,
 };
 
+const PROFILE_STORM_CRAGS: WeatherProfile = {
+  rainBase: 0.48,
+  rainSquallAmp: 0.08,
+  windBase: 0.20,
+  windGustAmp: 0.08,
+  fallSpeed: 12.4,
+  particleStyle: 0,
+  ascendMode: 0,
+  sporeScale: 0.72,
+  petalScale: 0.36,
+  lightningEnabled: true,
+  lightningMinInterval: 2.2,
+  lightningMaxInterval: 5.2,
+  lightningStrength: 1.0,
+  lightningDistMin: 0.08,
+  lightningDistMax: 0.68,
+  firstStrikeMin: 1.0,
+  firstStrikeMax: 2.2,
+};
+
 const WEATHER_VERTEX_SHADER = /* glsl */ `
   attribute vec3 aOffset;
   attribute float aSpeed;
@@ -154,6 +175,7 @@ const WEATHER_VERTEX_SHADER = /* glsl */ `
 
   uniform float uTime;
   uniform vec2 uPlayerPos;
+  uniform float uBaseY;
   uniform vec2 uBounds;
   uniform float uWindGust;
   uniform float uRainIntensity;
@@ -240,14 +262,14 @@ const WEATHER_VERTEX_SHADER = /* glsl */ `
         localPos *= vec2(0.66, 0.50);
         vAlpha = 0.30 + 0.24 * (0.5 + 0.5 * sin(uTime * 1.2 + aOffset.z * 16.0));
       } else {
-        // Acts 0, 1, 2 (Subtle ASCII Rain): consistent, calm, nearly-vertical typographic drops
-        // (zero erratic gust whipping or sideways swaying).
+        // Acts 0, 1, 2 & TESTLVL1 (Subtle Grounded ASCII Rain): consistent, calm, nearly-vertical
+        // typographic drops (zero sideways flying streaks across the camera).
         float densityGate = clamp(0.10 + uRainIntensity * 0.68, 0.0, 0.78);
         if (uRainIntensity <= 0.01 || aOffset.z > densityGate) {
           gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
           return;
         }
-        // Steady consistent fall cadence & subtle fixed ~3.2 deg calligraphic slant.
+        // Steady consistent fall cadence & subtle fixed ~3.2 deg calligraphic slant (matches Act 1).
         float fallVel = uFallSpeed * aSpeed;
         const float steadySlope = 0.055;
         pos.x -= uTime * fallVel * steadySlope;
@@ -264,7 +286,7 @@ const WEATHER_VERTEX_SHADER = /* glsl */ `
 
         vStreakMode = 1.0;
         vAlpha = clamp(
-          mix(0.16, 0.34, uRainIntensity) * (0.78 + 0.22 * aSpeed) + uLightningFlash * 0.18,
+          mix(0.16, 0.34, uRainIntensity) * (0.78 + 0.22 * aSpeed) + uLightningFlash * 0.20,
           0.0,
           0.54
         );
@@ -323,7 +345,7 @@ const WEATHER_VERTEX_SHADER = /* glsl */ `
     // Wrap particles seamlessly around the player so weather is infinite, then
     // map the 2D gameplay position into the tilted 3D world (x, height, -gy).
     vec2 rel = mod(pos - uPlayerPos + uBounds * 0.5, uBounds) - uBounds * 0.5;
-    vec3 worldCenter = vec3(uPlayerPos.x + rel.x, worldY, -(uPlayerPos.y + rel.y));
+    vec3 worldCenter = vec3(uPlayerPos.x + rel.x, uBaseY + worldY, -(uPlayerPos.y + rel.y));
 
     vec4 worldPosition = vec4(worldCenter + vec3(localPos.x, localPos.y, 0.0), 1.0);
     gl_Position = projectionMatrix * viewMatrix * worldPosition;
@@ -398,6 +420,11 @@ const SPLASH_VERTEX_SHADER = /* glsl */ `
   uniform vec2 uSplashBounds;
   uniform float uRainIntensity;
   uniform float uLightningFlash;
+  uniform highp sampler2D uHeightMap;
+  uniform float uHeightMin;
+  uniform float uHeightMax;
+  uniform float uHasElevation;
+  uniform float uWorldSize;
 
   varying float vRingT;
   varying float vRingAngle;
@@ -411,8 +438,8 @@ const SPLASH_VERTEX_SHADER = /* glsl */ `
     vRingT = 0.0;
     vRingAngle = 0.0;
     vAlpha = 0.0;
-    // Only visible when rain/drizzle is active; smoothly scales ripple count with uRainIntensity.
-    float activeCut = smoothstep(0.10, 0.92, uRainIntensity) * 0.75;
+    // Only visible when rain/drizzle is active; reaches 100% ripple density in heavy storm.
+    float activeCut = smoothstep(0.10, 0.88, uRainIntensity) * mix(0.75, 1.0, smoothstep(0.62, 0.85, uRainIntensity));
     if (uRainIntensity <= 0.10 || aSplashOffset.z > activeCut) {
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
       return;
@@ -430,6 +457,24 @@ const SPLASH_VERTEX_SHADER = /* glsl */ `
 
     vec2 basePos = aSplashOffset.xy + jitter;
     vec2 rel = mod(basePos - uPlayerPos + uSplashBounds * 0.5, uSplashBounds) - uSplashBounds * 0.5;
+    vec2 world2D = uPlayerPos + rel;
+
+    // Seat splash ripples cleanly onto both water surface (y = 0.05) and elevated stone/plateaus,
+    // hiding splashes on sheer vertical cliff faces.
+    float splashY = 0.05;
+    if (uHasElevation > 0.5) {
+      vec2 hUv = clamp((world2D + uWorldSize * 0.5) / max(uWorldSize, 1.0), vec2(0.0), vec2(1.0));
+      float hC = mix(uHeightMin, uHeightMax, texture2D(uHeightMap, hUv).r);
+      float hStep = 0.9 / max(uWorldSize, 1.0);
+      float hR = mix(uHeightMin, uHeightMax, texture2D(uHeightMap, clamp(hUv + vec2(hStep, 0.0), vec2(0.0), vec2(1.0))).r);
+      float hU = mix(uHeightMin, uHeightMax, texture2D(uHeightMap, clamp(hUv + vec2(0.0, hStep), vec2(0.0), vec2(1.0))).r);
+      float localSlope = length(vec2(hR - hC, hU - hC)) / 0.9;
+      if (localSlope > 0.42 && hC > 0.1) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        return;
+      }
+      splashY = max(0.05, hC + 0.05);
+    }
 
     // RingGeometry(0.07, 0.14) rotated into XZ plane: normalize radial band 0..1 & angle for ASCII stipple.
     float localR = length(position.xz);
@@ -439,10 +484,10 @@ const SPLASH_VERTEX_SHADER = /* glsl */ `
     float expandScale = 0.22 + pow(max(0.0001, life), 0.70) * 1.25;
     float popIn = smoothstep(0.0, 0.14, life);
     float fadeOut = pow(max(0.0001, 1.0 - life), 1.55);
-    float rainGain = smoothstep(0.10, 0.50, uRainIntensity);
+    float rainGain = smoothstep(0.10, 0.50, uRainIntensity) * mix(1.0, 1.32, smoothstep(0.62, 0.88, uRainIntensity));
     vAlpha = popIn * fadeOut * rainGain * (1.0 + uLightningFlash * 0.65);
 
-    vec3 worldCenter = vec3(uPlayerPos.x + rel.x, 0.05, -(uPlayerPos.y + rel.y));
+    vec3 worldCenter = vec3(world2D.x, splashY, -world2D.y);
     vec3 worldPos = worldCenter + vec3(position.x * expandScale, 0.0, position.z * expandScale);
     gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
   }
@@ -526,7 +571,12 @@ const FOG_FRAGMENT_SHADER = /* glsl */ `
 
     float density = smoothstep(0.36, 0.80, ribbon) * edgeFade * (0.36 + 0.64 * playerPart);
     float flashLift = 1.0 + uLightningFlash * 0.28;
-    float alpha = clamp(density * uFogOpacity * 0.24 * flashLift, 0.0, 0.38);
+    float heavyStormBoost = smoothstep(0.68, 0.86, uFogOpacity);
+    float alpha = clamp(
+      density * uFogOpacity * mix(0.24, 0.38, heavyStormBoost) * flashLift,
+      0.0,
+      mix(0.38, 0.52, heavyStormBoost)
+    );
     if (alpha < 0.003) discard;
 
     vec3 lowFog = mix(uFogColor * 1.15 + vec3(0.06), uAmbientTintColor * 0.95 + vec3(0.08), 0.25);
@@ -560,6 +610,8 @@ export class WeatherLayer implements IRenderLayer {
   private readonly fogGeometry: THREE.PlaneGeometry;
 
   private readonly defaultMode: WeatherMode;
+  private readonly terrain: TerrainGrid | null;
+  private readonly fallbackHeightTex: THREE.DataTexture;
   private profile: WeatherProfile;
   private configWindSpeed: number;
 
@@ -586,8 +638,12 @@ export class WeatherLayer implements IRenderLayer {
     sporeCount = 170,
     petalCount = 85,
     config: Readonly<V2RenderConfig> = V2_RENDER_DEFAULTS,
+    terrain: TerrainGrid | null = null,
   ) {
     this.defaultMode = mode;
+    this.terrain = terrain;
+    this.fallbackHeightTex = new THREE.DataTexture(new Uint8Array([0, 128, 128, 255]), 1, 1, THREE.RGBAFormat);
+    this.fallbackHeightTex.needsUpdate = true;
     this.configWindSpeed = config.windSpeed;
     this.profile = mode === 'petals' ? PROFILE_WHEATFIELD : PROFILE_HOLLOW;
     this.rainIntensity = this.profile.rainBase;
@@ -667,6 +723,7 @@ export class WeatherLayer implements IRenderLayer {
         uAtlasGrid: { value: new THREE.Vector2(atlas.cols, atlas.rows) },
         uTime: { value: 0 },
         uPlayerPos: { value: new THREE.Vector2(0, 0) },
+        uBaseY: { value: 0 },
         uBounds: { value: new THREE.Vector2(boundsX, boundsY) },
         uWeatherTint: { value: initialTint.clone() },
         uWindGust: { value: this.windIntensity },
@@ -723,6 +780,11 @@ export class WeatherLayer implements IRenderLayer {
         uRainIntensity: { value: this.rainIntensity },
         uLightningFlash: { value: 0 },
         uWeatherTint: { value: initialTint.clone() },
+        uHeightMap: { value: terrain ? terrain.heightTex : this.fallbackHeightTex },
+        uHeightMin: { value: terrain ? terrain.heightMin : 0 },
+        uHeightMax: { value: terrain ? terrain.heightMax : 1 },
+        uHasElevation: { value: terrain && terrain.hasElevation ? 1.0 : 0.0 },
+        uWorldSize: { value: terrain ? terrain.worldSize : 128 },
       },
       transparent: true,
       depthTest: true,
@@ -843,6 +905,9 @@ export class WeatherLayer implements IRenderLayer {
         break;
       case 'act5_citadel':
         next = PROFILE_CITADEL;
+        break;
+      case 'test_lvl1':
+        next = PROFILE_STORM_CRAGS;
         break;
       default:
         next = this.defaultMode === 'petals' ? PROFILE_WHEATFIELD : PROFILE_HOLLOW;
@@ -1012,9 +1077,14 @@ export class WeatherLayer implements IRenderLayer {
     }
 
     // 3. Push live uniforms to weather particles (zero allocations).
+    const baseY =
+      this.terrain && this.terrain.hasElevation
+        ? Math.max(0, this.terrain.getHeightAt(ctx.playerPos.x, ctx.playerPos.y))
+        : 0;
     const pu = this.material.uniforms;
     pu.uTime.value = t;
     (pu.uPlayerPos.value as THREE.Vector2).set(ctx.playerPos.x, ctx.playerPos.y);
+    pu.uBaseY.value = baseY;
     pu.uWindGust.value = this.windIntensity;
     pu.uRainIntensity.value = this.rainIntensity;
     pu.uLightningFlash.value = this.lightningFlash;
@@ -1038,9 +1108,9 @@ export class WeatherLayer implements IRenderLayer {
       const fu = this.fogMaterial.uniforms;
       fu.uFogPhase.value = this.fogPhase;
       fu.uLightningFlash.value = this.lightningFlash;
-      (fu.uPlayerPos.value as THREE.Vector3).set(ctx.playerPos.x, 0, -ctx.playerPos.y);
-      // Keep the 56x56 fog planes centered under the player while FBM stays world-anchored.
-      this.fogObject3D.position.set(ctx.playerPos.x, 0, -ctx.playerPos.y);
+      (fu.uPlayerPos.value as THREE.Vector3).set(ctx.playerPos.x, baseY, -ctx.playerPos.y);
+      // Keep the 56x56 fog planes centered under the player at active plateau height while FBM stays world-anchored.
+      this.fogObject3D.position.set(ctx.playerPos.x, baseY, -ctx.playerPos.y);
     }
   }
 
@@ -1053,5 +1123,6 @@ export class WeatherLayer implements IRenderLayer {
     this.splashMaterial.dispose();
     this.fogGeometry.dispose();
     this.fogMaterial.dispose();
+    this.fallbackHeightTex.dispose();
   }
 }

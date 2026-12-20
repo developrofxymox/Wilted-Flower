@@ -168,6 +168,10 @@ export interface GeneratedLevel1World {
   bossArena: BossArena;
   bossRunUp: BossRunUp;
   portalPos: PortalPos;
+  /** False on open-world exploration levels without a campaign boss arena/run-up (defaults to true). */
+  hasBossArena?: boolean;
+  /** Optional sparse roaming exploration patrol anchors (used on open-world test levels). */
+  roamingSpots?: ReadonlyArray<{ x: number; z: number; assetId: string }>;
   boundaryColliders: BoundaryCollider[];
   ruinPads: RuinPad[];
   trees: TreePlacement[];
@@ -2145,6 +2149,1076 @@ export function generateLevel1World(
         }
       : baseDef;
   return generateGuidedValley(def, extraExclusions, configInput);
+}
+
+interface CragWaterSample {
+  x: number;
+  y: number;
+  tx: number;
+  ty: number;
+  halfWidth: number;
+}
+
+interface CragWaterQuery {
+  signedDist: number;
+  absDist: number;
+  halfWidth: number;
+}
+
+function queryPolylineRiver(
+  x: number,
+  y: number,
+  samples: readonly CragWaterSample[],
+  out: CragWaterQuery,
+): CragWaterQuery {
+  let bestDistSq = Infinity;
+  let bestHalfW = 0;
+
+  for (let i = 0; i < samples.length - 1; i++) {
+    const a = samples[i];
+    const b = samples[i + 1];
+    const abx = b.x - a.x;
+    const aby = b.y - a.y;
+    const lenSq = abx * abx + aby * aby;
+    const t = lenSq > 1e-6 ? clamp(((x - a.x) * abx + (y - a.y) * aby) / lenSq, 0, 1) : 0;
+    const px = a.x + abx * t;
+    const py = a.y + aby * t;
+    const dx = x - px;
+    const dy = y - py;
+    const d2 = dx * dx + dy * dy;
+    if (d2 < bestDistSq) {
+      bestDistSq = d2;
+      bestHalfW = a.halfWidth + (b.halfWidth - a.halfWidth) * t;
+    }
+  }
+
+  const absDist = Math.sqrt(bestDistSq);
+  out.absDist = absDist;
+  out.halfWidth = bestHalfW;
+  out.signedDist = absDist - bestHalfW;
+  return out;
+}
+
+interface RampSpec {
+  pts: ReadonlyArray<readonly [number, number]>;
+  cumLen: Float32Array;
+  totalLen: number;
+  startH: number;
+  endH: number;
+  halfWidth: number;
+  blendWidth: number;
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+}
+
+function buildRampSpec(
+  control: ReadonlyArray<readonly [number, number]>,
+  startH: number,
+  endH: number,
+  halfWidth: number,
+  blendWidth: number,
+): RampSpec {
+  const pts = sampleSmoothPolyline(control, 8);
+  const cumLen = new Float32Array(pts.length);
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let accum = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const [x, y] = pts[i];
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+    if (i > 0) {
+      accum += Math.hypot(x - pts[i - 1][0], y - pts[i - 1][1]);
+    }
+    cumLen[i] = accum;
+  }
+  return {
+    pts,
+    cumLen,
+    totalLen: Math.max(0.001, accum),
+    startH,
+    endH,
+    halfWidth,
+    blendWidth,
+    minX,
+    maxX,
+    minY,
+    maxY,
+  };
+}
+
+/**
+ * Large-scale open-world `'terraced_crags'` generator (`TESTLVL1 — The Storm Crags`, `240 x 240`):
+ * - 3-tier soft-stepped terraced cliff-bluff elevation:
+ *     * River Basin (-1.8..0.0): broad sweeping primary river (18..26u), cliff-ringed central lagoon (34..38u),
+ *       winding tributary (10..14u), and 3 shallow rocky fords.
+ *     * Mid Valley & Overlooks (2.0..5.5): broad walkable grassy shelves & benches.
+ *     * Towering Crag Plateaus (8.0..13.5): sheer striated rock bluffs rising dramatically behind river bends.
+ * - Smooth walkable carved switchback ramps & mountain passes connecting every elevation tier.
+ * - Narrow (2.2..3.0u) randomly branching trails seeded from `runSeed`.
+ * - Sparse (~30% density) windswept majority-trunk trees near cliff rims, forks & river bends.
+ * - Minimal weathered structures (3 isolated landmarks + a handful of trail-fork waystones) and
+ *   sparse exploration roaming pockets (no boss gate).
+ */
+export function generateTerracedCrags(
+  def: LevelDefinition,
+  extraExclusions: readonly ExtraExclusionZone[] = [],
+  configInput: Partial<Level1GenConfig> = {},
+): GeneratedLevel1World {
+  const t = def.terrain;
+  const f = def.flora;
+  const worldWidth = def.worldBounds?.width ?? t.width;
+  const worldDepth = def.worldBounds?.depth ?? t.length;
+  const worldSize = Math.max(worldWidth, worldDepth, t.worldSize);
+  const resolution = t.resolution;
+  const half = worldSize * 0.5;
+
+  const config: Level1GenConfig = {
+    seed: configInput.seed ?? def.seed,
+    hillMaxHeight: configInput.hillMaxHeight ?? t.hillMaxHeight,
+    hillWavelength: configInput.hillWavelength ?? t.hillWavelength,
+    maxSlopeDeg: configInput.maxSlopeDeg ?? t.maxSlopeDeg,
+    riverMeanderAmp: configInput.riverMeanderAmp ?? t.riverMeanderAmp,
+    riverBaseWidth: configInput.riverBaseWidth ?? t.riverBaseWidth,
+    riverWidthVar: configInput.riverWidthVar ?? t.riverWidthVar,
+    riverDepth: configInput.riverDepth ?? t.riverDepth,
+    pathWidth: configInput.pathWidth ?? t.pathWidth,
+    pathFrayStrength: configInput.pathFrayStrength ?? t.pathFrayStrength,
+    groveDensity: configInput.groveDensity ?? f.groveDensity,
+    minTreeSpacing: configInput.minTreeSpacing ?? f.minTreeSpacing,
+  };
+
+  const rand = createMulberry32(config.seed ^ 0x4a1f9c23);
+  const macroNoise = createNoise2D(config.seed ^ 0x13579bdf);
+  const ridgeNoise = createNoise2D(config.seed ^ 0x2468ace1);
+  const detailNoise = createNoise2D(config.seed ^ 0x9e3779b9);
+  const pathNoise = createNoise2D(config.seed ^ 0x517cc1b7);
+  const riverNoise = createNoise2D(config.seed ^ 0x85ebca6b);
+
+  // -------------------------------------------------------------------------
+  // 1. Broad Sweeping Primary River (18..26u) + Cliff-Ringed Central Lagoon (34..38u)
+  //    + Winding Tributary (10..14u)
+  // -------------------------------------------------------------------------
+  const lagoonX = -4.0 + (rand() - 0.5) * 10.0;
+  const lagoonY = 8.0 + (rand() - 0.5) * 8.0;
+  const lagoonRadius = 17.5 + rand() * 1.6; // 35..38.2 units across!
+  const riverPhase = rand() * Math.PI * 2;
+
+  const evalPrimaryRiverY = (x: number): number => {
+    const u = (x + half) / worldSize; // 0..1 W->E
+    const diag = 34.0 * (1.0 - u) - 42.0 * u;
+    const bend = Math.sin(u * Math.PI * 2.2 + riverPhase * 0.25) * 16.0;
+    const fine = (riverNoise.fbm2(u * 3.4 + 2.1, 4.7) - 0.5) * 14.0;
+    // Pull river center smoothly through the central lagoon anchor near lagoonX.
+    const lagoonPull = Math.exp(-((x - lagoonX) * (x - lagoonX)) / (2 * 28 * 28));
+    const raw = diag + bend + fine;
+    return clamp(raw + (lagoonY - raw) * lagoonPull * 0.85, -half + 24, half - 24);
+  };
+
+  const primarySamples: CragWaterSample[] = [];
+  const primaryCount = 120;
+  const primXs = new Float32Array(primaryCount);
+  const primYs = new Float32Array(primaryCount);
+  const primHW = new Float32Array(primaryCount);
+  for (let i = 0; i < primaryCount; i++) {
+    const u = i / (primaryCount - 1);
+    const x = -half + u * worldSize;
+    const y = evalPrimaryRiverY(x);
+    primXs[i] = x;
+    primYs[i] = y;
+    const wVar = (riverNoise.fbm2(u * 5.0 + 11.3, 1.8) * 2.0 - 1.0) * 3.8;
+    const baseHW = clamp(11.0 + wVar, 9.0, 13.0); // 18..26u wide
+    const dLagoon = Math.hypot(x - lagoonX, y - lagoonY);
+    const lagoonSwell = 1.0 - smoothstep(10.0, 32.0, dLagoon);
+    primHW[i] = baseHW + (lagoonRadius - baseHW) * lagoonSwell;
+  }
+  for (let i = 0; i < primaryCount; i++) {
+    const ip = Math.max(0, i - 1);
+    const inx = Math.min(primaryCount - 1, i + 1);
+    const dx = primXs[inx] - primXs[ip];
+    const dy = primYs[inx] - primYs[ip];
+    const len = Math.hypot(dx, dy) || 1;
+    primarySamples.push({
+      x: primXs[i],
+      y: primYs[i],
+      tx: dx / len,
+      ty: dy / len,
+      halfWidth: primHW[i],
+    });
+  }
+
+  // Winding tributary (10..14u wide) flowing from N-NE down into the primary river east of the lagoon.
+  const tribJoinX = clamp(lagoonX + 38.0 + (rand() - 0.5) * 8.0, 22, 52);
+  const tribJoinY = evalPrimaryRiverY(tribJoinX);
+  const tribStartX = tribJoinX + 18.0 + (rand() - 0.5) * 14.0;
+  const tribSamples: CragWaterSample[] = [];
+  const tribCount = 64;
+  const tribXs = new Float32Array(tribCount);
+  const tribYs = new Float32Array(tribCount);
+  const tribHW = new Float32Array(tribCount);
+  for (let i = 0; i < tribCount; i++) {
+    const u = i / (tribCount - 1); // 0 = north edge -> 1 = confluence
+    const y = half - u * (half - tribJoinY);
+    const baseX = tribStartX + (tribJoinX - tribStartX) * u;
+    const meander = Math.sin(u * Math.PI * 2.3 + riverPhase) * 11.0 * Math.sin(u * Math.PI);
+    const x = clamp(baseX + meander, -half + 24, half - 24);
+    tribXs[i] = x;
+    tribYs[i] = y;
+    const wVar = (riverNoise.fbm2(u * 4.2 + 23.1, 7.2) * 2.0 - 1.0) * 1.1;
+    tribHW[i] = clamp(6.0 + wVar, 5.0, 7.0); // 10..14u wide
+  }
+  for (let i = 0; i < tribCount; i++) {
+    const ip = Math.max(0, i - 1);
+    const inx = Math.min(tribCount - 1, i + 1);
+    const dx = tribXs[inx] - tribXs[ip];
+    const dy = tribYs[inx] - tribYs[ip];
+    const len = Math.hypot(dx, dy) || 1;
+    tribSamples.push({
+      x: tribXs[i],
+      y: tribYs[i],
+      tx: dx / len,
+      ty: dy / len,
+      halfWidth: tribHW[i],
+    });
+  }
+
+  // 3 shallow rocky fords across the waterways.
+  const evalTribXAtY = (targetY: number): number => {
+    let best = tribSamples[0].x;
+    let bestD = Infinity;
+    for (let i = 0; i < tribSamples.length; i++) {
+      const d = Math.abs(tribSamples[i].y - targetY);
+      if (d < bestD) {
+        bestD = d;
+        best = tribSamples[i].x;
+      }
+    }
+    return best;
+  };
+
+  const ford1X = clamp(lagoonX - 36.0 + (rand() - 0.5) * 6.0, -56, -28);
+  const ford1Y = evalPrimaryRiverY(ford1X);
+  const ford2X = clamp(tribJoinX + 26.0 + (rand() - 0.5) * 6.0, 48, 76);
+  const ford2Y = evalPrimaryRiverY(ford2X);
+  const ford3Y = clamp(46.0 + (rand() - 0.5) * 10.0, 36, 58);
+  const ford3X = evalTribXAtY(ford3Y);
+
+  const fords: ReadonlyArray<{ x: number; y: number; radius: number }> = [
+    { x: ford1X, y: ford1Y, radius: 7.4 },
+    { x: ford2X, y: ford2Y, radius: 7.4 },
+    { x: ford3X, y: ford3Y, radius: 6.4 },
+  ];
+
+  // Key terrain anchors & scenic spawn overlook (mid-valley shelf overlooking central lagoon & crags).
+  const spawn = {
+    x: clamp(lagoonX - 18.0 + (rand() - 0.5) * 6.0, -34, -10),
+    y: clamp(lagoonY - 36.0 + (rand() - 0.5) * 4.0, -44, -24),
+  };
+
+  // High plateau lookout & landmark anchors
+  const northOverlook = { x: lagoonX - 2.0, y: lagoonY + 50.0 }; // Towering bluff north of lagoon
+  const nwMonolith = { x: -58.0 + (rand() - 0.5) * 10.0, y: 68.0 + (rand() - 0.5) * 8.0 };
+  const eastPlateau = { x: 80.0 + (rand() - 0.5) * 8.0, y: 40.0 + (rand() - 0.5) * 10.0 };
+  const southBluff = { x: -64.0 + (rand() - 0.5) * 10.0, y: -64.0 + (rand() - 0.5) * 8.0 };
+  const lagoonRimWaystone = { x: lagoonX + 18.0, y: lagoonY - 24.0 };
+
+  // Half-sunken broken viaduct pier jutting into the central lagoon bend.
+  const viaductPad: RuinPad = {
+    x: lagoonX + 6.5,
+    z: lagoonY - 4.5,
+    radius: 5.5,
+    kind: 'monument_viaduct',
+    rotY: 0.42 + (rand() - 0.5) * 0.25,
+  };
+  const monolithPad: RuinPad = {
+    x: nwMonolith.x,
+    z: nwMonolith.y,
+    radius: 4.5,
+    kind: 'monument_obelisk',
+    rotY: rand() * Math.PI * 2,
+  };
+  const eastRuinPad: RuinPad = {
+    x: eastPlateau.x,
+    z: eastPlateau.y,
+    radius: 5.0,
+    kind: 'pillars',
+    rotY: rand() * Math.PI * 2,
+  };
+  const ruinPads: RuinPad[] = [viaductPad, monolithPad, eastRuinPad];
+
+  // -------------------------------------------------------------------------
+  // 2. Macro 3-Tier Soft-Stepped Terraced Elevation Field
+  // -------------------------------------------------------------------------
+  const totalTexels = resolution * resolution;
+  const heightMap = new Float32Array(totalTexels);
+  const terrainData = new Uint8Array(totalTexels * 4);
+  const waterMask = new Uint8Array(totalTexels);
+
+  const qPrim: CragWaterQuery = { signedDist: 999, absDist: 999, halfWidth: 0 };
+  const qTrib: CragWaterQuery = { signedDist: 999, absDist: 999, halfWidth: 0 };
+
+  // Precompute macro base terrain before carving switchback ramps.
+  for (let iy = 0; iy < resolution; iy++) {
+    const wy = ((iy + 0.5) / resolution) * worldSize - half;
+    const row = iy * resolution;
+    for (let ix = 0; ix < resolution; ix++) {
+      const wx = ((ix + 0.5) / resolution) * worldSize - half;
+      const idx = row + ix;
+
+      queryPolylineRiver(wx, wy, primarySamples, qPrim);
+      queryPolylineRiver(wx, wy, tribSamples, qTrib);
+      const riverSigned = Math.min(qPrim.signedDist, qTrib.signedDist);
+
+      // Domain-warped + ridged FBM for dramatic storm-carved highland strata.
+      const warpX = (macroNoise.fbm2(wx * 0.014 + 3.1, wy * 0.014 - 5.4) - 0.5) * 24.0;
+      const warpY = (macroNoise.fbm2(wx * 0.014 - 7.8, wy * 0.014 + 4.2) - 0.5) * 24.0;
+      const sx = (wx + warpX) * 0.0125;
+      const sy = (wy + warpY) * 0.0125;
+      const fbmVal = macroNoise.fbm3(sx, sy);
+      const rawRidge = ridgeNoise.fbm3(sx * 1.15 + 13.7, sy * 1.15 - 9.2);
+      const ridged = 1.0 - Math.abs(rawRidge * 2.0 - 1.0);
+      let hNorm = fbmVal * 0.56 + ridged * ridged * 0.44;
+
+      // Sculpt macro geography so towering crags frame the north/west/east/south highlands
+      // while broad mid-valley shelves hug the spawn overlook and ford approaches.
+      const dSpawn = Math.hypot(wx - spawn.x, wy - spawn.y);
+      const spawnMidPull = 1.0 - smoothstep(10.0, 34.0, dSpawn);
+      const northCragLift = smoothstep(lagoonY + 18.0, lagoonY + 46.0, wy) * (1.0 - smoothstep(26.0, 58.0, Math.abs(wx - lagoonX - 24.0) * 0.6));
+      const nwCragLift = 1.0 - smoothstep(22.0, 56.0, Math.hypot(wx - nwMonolith.x, wy - nwMonolith.y));
+      const eastCragLift = 1.0 - smoothstep(20.0, 54.0, Math.hypot(wx - eastPlateau.x, wy - eastPlateau.y));
+      const southCragLift = 1.0 - smoothstep(18.0, 48.0, Math.hypot(wx - southBluff.x, wy - southBluff.y));
+      const outerRimLift = smoothstep(half - 22.0, half - 4.0, Math.max(Math.abs(wx), Math.abs(wy)));
+
+      hNorm = clamp(
+        hNorm * 0.84 +
+          northCragLift * 0.40 +
+          nwCragLift * 0.46 +
+          eastCragLift * 0.42 +
+          southCragLift * 0.38 +
+          outerRimLift * 0.48 -
+          spawnMidPull * 0.34,
+        0.0,
+        0.999,
+      );
+
+      // Keep river basin approaches depressed near the channel (except steep cliff-ringed north lagoon rim).
+      const isNorthLagoonRim =
+        wy > lagoonY + 6.0 && Math.hypot(wx - lagoonX, wy - lagoonY) < lagoonRadius + 28.0;
+      const bankSlopeSpan = isNorthLagoonRim ? 11.0 : 22.0;
+      const valleyDip = 1.0 - smoothstep(0.0, bankSlopeSpan, Math.max(0, riverSigned));
+      if (!isNorthLagoonRim) {
+        hNorm *= 1.0 - valleyDip * 0.68;
+      } else {
+        // Dramatic sheer crag wall rising sharply just behind the north lagoon shoreline.
+        hNorm = clamp(hNorm + (1.0 - smoothstep(3.0, 18.0, Math.max(0, riverSigned))) * 0.24, 0, 0.999);
+      }
+
+      // Exact soft-stepped terrace function: floor(h * steps) + smoothstep(0.68, 0.96, fract(h * steps))
+      const steps = 3.0;
+      const scaled = hNorm * steps;
+      const tier = Math.floor(scaled);
+      const frac = scaled - tier;
+      const terraceVal = tier + smoothstep(0.68, 0.96, frac); // 0..3
+
+      // Map the 3 distinct terraced tiers to the exact target elevation ranges:
+      // - Tier 0..1: Mid Valley & Overlooks (2.0..5.5)
+      // - Tier 1..2: Towering Crag Plateaus (8.0..10.6)
+      // - Tier 2..3: High Storm Peaks (11.6..13.5)
+      let landH: number;
+      if (terraceVal <= 1.0) {
+        landH = 2.15 + terraceVal * 2.85; // 2.15 -> 5.0
+      } else if (terraceVal <= 2.0) {
+        landH = 5.0 + (terraceVal - 1.0) * 4.4; // 5.0 -> 9.4 (sheer drop/rise!)
+      } else {
+        landH = 9.4 + (terraceVal - 2.0) * 3.7; // 9.4 -> 13.1
+      }
+
+      // Organic micro-undulation on grassy plateau tops (±0.38u) so caps aren't ruler-flat.
+      const capDetail = (detailNoise.fbm2(wx * 0.048 + 4.3, wy * 0.048 - 2.1) - 0.5) * 0.76;
+      landH = clamp(landH + capDetail, 1.8, 13.5);
+
+      let finalH: number;
+      if (riverSigned <= 0.0) {
+        // Inside River Basin: deep carved channel (-1.8..0.0), shallow at the 3 rocky fords.
+        const depthT = smoothstep(0.0, 5.5, -riverSigned);
+        const bedVar = (detailNoise.fbm2(wx * 0.09, wy * 0.09) - 0.5) * 0.24;
+        let bedH = -0.14 - depthT * 1.56 + bedVar;
+
+        // Smoothly raise riverbed to ankle-deep rocky ford (~-0.20) at each ford crossing.
+        for (let fi = 0; fi < fords.length; fi++) {
+          const fd = fords[fi];
+          const df = Math.hypot(wx - fd.x, wy - fd.y);
+          if (df < fd.radius + 5.0) {
+            const fordLift = 1.0 - smoothstep(fd.radius * 0.55, fd.radius + 4.5, df);
+            bedH = bedH + (-0.20 - bedH) * fordLift;
+          }
+        }
+        finalH = clamp(bedH, -1.8, -0.04);
+        waterMask[idx] = 1;
+      } else {
+        // Riverbank lip blending smoothly from waterline (0.0) into the terraced land.
+        const bankWidth = isNorthLagoonRim ? 5.2 : 9.5;
+        const bankT = smoothstep(0.0, bankWidth, riverSigned);
+        // Near fords, keep banks extra gentle so approaches step smoothly into shallow water.
+        let fordBank = 0;
+        for (let fi = 0; fi < fords.length; fi++) {
+          const fd = fords[fi];
+          const df = Math.hypot(wx - fd.x, wy - fd.y);
+          if (df < fd.radius + 12.0) {
+            fordBank = Math.max(fordBank, 1.0 - smoothstep(fd.radius * 0.7, fd.radius + 11.5, df));
+          }
+        }
+        const effectiveLandH = landH + (1.85 - landH) * fordBank * 0.85;
+        finalH = effectiveLandH * bankT;
+        waterMask[idx] = 0;
+      }
+
+      heightMap[idx] = finalH;
+    }
+  }
+
+  const sampleHeightAt = (wx: number, wy: number): number => {
+    const gx = clamp(((wx + half) / worldSize) * resolution - 0.5, 0, resolution - 1);
+    const gy = clamp(((wy + half) / worldSize) * resolution - 0.5, 0, resolution - 1);
+    const x0 = Math.floor(gx);
+    const y0 = Math.floor(gy);
+    const x1 = Math.min(x0 + 1, resolution - 1);
+    const y1 = Math.min(y0 + 1, resolution - 1);
+    const tx = gx - x0;
+    const ty = gy - y0;
+    const top = heightMap[y0 * resolution + x0] * (1 - tx) + heightMap[y0 * resolution + x1] * tx;
+    const bot = heightMap[y1 * resolution + x0] * (1 - tx) + heightMap[y1 * resolution + x1] * tx;
+    return top * (1 - ty) + bot * ty;
+  };
+
+  // Flatten landmark plateau pads cleanly so structures seat with zero floating corners.
+  const flattenPlateauPad = (cx: number, cy: number, targetH: number, flatR: number, blendR: number): void => {
+    const minIx = Math.max(0, Math.floor(((cx - blendR + half) / worldSize) * resolution));
+    const maxIx = Math.min(resolution - 1, Math.ceil(((cx + blendR + half) / worldSize) * resolution));
+    const minIy = Math.max(0, Math.floor(((cy - blendR + half) / worldSize) * resolution));
+    const maxIy = Math.min(resolution - 1, Math.ceil(((cy + blendR + half) / worldSize) * resolution));
+    for (let iy = minIy; iy <= maxIy; iy++) {
+      const wy = ((iy + 0.5) / resolution) * worldSize - half;
+      const row = iy * resolution;
+      for (let ix = minIx; ix <= maxIx; ix++) {
+        const idx = row + ix;
+        if (waterMask[idx] === 1) continue;
+        const wx = ((ix + 0.5) / resolution) * worldSize - half;
+        const d = Math.hypot(wx - cx, wy - cy);
+        if (d >= blendR) continue;
+        const w = 1.0 - smoothstep(flatR, blendR, d);
+        heightMap[idx] = heightMap[idx] + (targetH - heightMap[idx]) * w;
+      }
+    }
+  };
+
+  const spawnH = clamp(sampleHeightAt(spawn.x, spawn.y), 2.2, 3.6);
+  const northOverlookH = clamp(sampleHeightAt(northOverlook.x, northOverlook.y), 8.6, 10.6);
+  const nwMonolithH = clamp(sampleHeightAt(nwMonolith.x, nwMonolith.y), 10.8, 12.8);
+  const eastPlateauH = clamp(sampleHeightAt(eastPlateau.x, eastPlateau.y), 9.0, 11.4);
+  const southBluffH = clamp(sampleHeightAt(southBluff.x, southBluff.y), 8.4, 10.4);
+
+  flattenPlateauPad(spawn.x, spawn.y, spawnH, 6.5, 13.0);
+  flattenPlateauPad(northOverlook.x, northOverlook.y, northOverlookH, 8.0, 16.0);
+  flattenPlateauPad(nwMonolith.x, nwMonolith.y, nwMonolithH, 8.5, 16.5);
+  flattenPlateauPad(eastPlateau.x, eastPlateau.y, eastPlateauH, 8.5, 16.5);
+  flattenPlateauPad(southBluff.x, southBluff.y, southBluffH, 7.5, 15.0);
+
+  // -------------------------------------------------------------------------
+  // 3. Carved Walkable Switchback Ramps & Mountain Passes + Narrow Branching Trails
+  // -------------------------------------------------------------------------
+  const ford1South = [ford1X + 2.0, ford1Y - 12.5] as const;
+  const ford1North = [ford1X - 1.5, ford1Y + 12.5] as const;
+  const ford2South = [ford2X - 2.0, ford2Y - 12.5] as const;
+  const ford2North = [ford2X + 1.5, ford2Y + 12.5] as const;
+  const ford3West = [ford3X - 9.5, ford3Y - 1.5] as const;
+  const ford3East = [ford3X + 9.5, ford3Y + 1.5] as const;
+
+  const f1SouthH = clamp(sampleHeightAt(ford1South[0], ford1South[1]), 1.6, 2.8);
+  const f1NorthH = clamp(sampleHeightAt(ford1North[0], ford1North[1]), 1.8, 3.2);
+  const f2SouthH = clamp(sampleHeightAt(ford2South[0], ford2South[1]), 1.6, 2.8);
+  const f2NorthH = clamp(sampleHeightAt(ford2North[0], ford2North[1]), 1.8, 3.2);
+  const f3WestH = clamp(sampleHeightAt(ford3West[0], ford3West[1]), 2.4, 4.6);
+  const f3EastH = clamp(sampleHeightAt(ford3East[0], ford3East[1]), 2.4, 4.8);
+
+  // Switchback & valley ramp corridors (max slope <= 0.34, well below the 0.52 cliff block!).
+  const jx = (): number => (rand() - 0.5) * 6.0;
+  const ramps: RampSpec[] = [
+    // Ramp 1: Spawn mid-valley overlook -> Ford 1 south bank
+    buildRampSpec(
+      [
+        [spawn.x, spawn.y],
+        [(spawn.x + ford1South[0]) * 0.5 + jx() * 0.6, (spawn.y + ford1South[1]) * 0.5 + jx() * 0.5],
+        ford1South,
+      ],
+      spawnH,
+      f1SouthH,
+      3.8,
+      6.5,
+    ),
+    // Ramp 2: Sweeping North Lagoon Switchback (Ford 1 north bank -> Northern Crag Overlook, ~62u climb)
+    buildRampSpec(
+      [
+        ford1North,
+        [ford1North[0] - 12.0 + jx() * 0.5, ford1North[1] + 15.0],
+        [ford1North[0] + 6.0 + jx() * 0.5, ford1North[1] + 28.0],
+        [northOverlook.x - 14.0, northOverlook.y - 6.0],
+        [northOverlook.x, northOverlook.y],
+      ],
+      f1NorthH,
+      northOverlookH,
+      3.8,
+      7.2,
+    ),
+    // Ramp 3: High Ridge Pass (Northern Crag Overlook -> Northwest Monolith Plateau)
+    buildRampSpec(
+      [
+        [northOverlook.x, northOverlook.y],
+        [(northOverlook.x + nwMonolith.x) * 0.5 + jx(), (northOverlook.y + nwMonolith.y) * 0.5 + 8.0],
+        [nwMonolith.x, nwMonolith.y],
+      ],
+      northOverlookH,
+      nwMonolithH,
+      3.6,
+      6.8,
+    ),
+    // Ramp 4: North Overlook -> Tributary Ford 3 West descent
+    buildRampSpec(
+      [
+        [northOverlook.x, northOverlook.y],
+        [northOverlook.x + 20.0, northOverlook.y + 4.0 + jx() * 0.5],
+        [ford3West[0] - 10.0, ford3West[1] + 8.0],
+        ford3West,
+      ],
+      northOverlookH,
+      f3WestH,
+      3.6,
+      7.0,
+    ),
+    // Ramp 5: Eastern Crag Switchback (Tributary Ford 3 East -> Eastern High Plateau)
+    buildRampSpec(
+      [
+        ford3East,
+        [ford3East[0] + 14.0, ford3East[1] + 12.0 + jx() * 0.4],
+        [eastPlateau.x + 6.0, eastPlateau.y + 14.0],
+        [eastPlateau.x, eastPlateau.y],
+      ],
+      f3EastH,
+      eastPlateauH,
+      3.8,
+      7.2,
+    ),
+    // Ramp 6: Spawn -> East Valley -> Ford 2 South -> Ford 2 North -> Eastern Lowlands
+    buildRampSpec(
+      [
+        [spawn.x, spawn.y],
+        [lagoonRimWaystone.x, lagoonRimWaystone.y],
+        [(lagoonRimWaystone.x + ford2South[0]) * 0.5, (lagoonRimWaystone.y + ford2South[1]) * 0.5 + jx() * 0.5],
+        ford2South,
+      ],
+      spawnH,
+      f2SouthH,
+      3.5,
+      6.2,
+    ),
+    // Ramp 7: Ford 2 North -> Eastern High Plateau southern switchback
+    buildRampSpec(
+      [
+        ford2North,
+        [ford2North[0] + 16.0, ford2North[1] + 14.0],
+        [eastPlateau.x - 10.0, eastPlateau.y - 16.0],
+        [eastPlateau.x, eastPlateau.y],
+      ],
+      f2NorthH,
+      eastPlateauH,
+      3.6,
+      7.0,
+    ),
+    // Ramp 8: Spawn -> Southern Crag Bluff switchback
+    buildRampSpec(
+      [
+        [spawn.x, spawn.y],
+        [spawn.x - 18.0 + jx() * 0.4, spawn.y - 16.0],
+        [southBluff.x + 14.0, southBluff.y + 12.0],
+        [southBluff.x, southBluff.y],
+      ],
+      spawnH,
+      southBluffH,
+      3.6,
+      7.0,
+    ),
+  ];
+
+  // Carve every ramp smoothly into `heightMap` (strictly dry land, leaving river basins intact).
+  for (let rIdx = 0; rIdx < ramps.length; rIdx++) {
+    const ramp = ramps[rIdx];
+    const maxR = ramp.halfWidth + ramp.blendWidth;
+    const minIx = Math.max(0, Math.floor(((ramp.minX - maxR + half) / worldSize) * resolution));
+    const maxIx = Math.min(resolution - 1, Math.ceil(((ramp.maxX + maxR + half) / worldSize) * resolution));
+    const minIy = Math.max(0, Math.floor(((ramp.minY - maxR + half) / worldSize) * resolution));
+    const maxIy = Math.min(resolution - 1, Math.ceil(((ramp.maxY + maxR + half) / worldSize) * resolution));
+    const pts = ramp.pts;
+
+    for (let iy = minIy; iy <= maxIy; iy++) {
+      const wy = ((iy + 0.5) / resolution) * worldSize - half;
+      const row = iy * resolution;
+      for (let ix = minIx; ix <= maxIx; ix++) {
+        const idx = row + ix;
+        if (waterMask[idx] === 1) continue;
+        const wx = ((ix + 0.5) / resolution) * worldSize - half;
+
+        let bestDistSq = maxR * maxR;
+        let bestS = 0;
+        let hit = false;
+        for (let s = 1; s < pts.length; s++) {
+          const ax = pts[s - 1][0];
+          const ay = pts[s - 1][1];
+          const bx = pts[s][0];
+          const by = pts[s][1];
+          const abx = bx - ax;
+          const aby = by - ay;
+          const lenSq = abx * abx + aby * aby;
+          const u = lenSq > 1e-6 ? clamp(((wx - ax) * abx + (wy - ay) * aby) / lenSq, 0, 1) : 0;
+          const dx = wx - (ax + abx * u);
+          const dy = wy - (ay + aby * u);
+          const d2 = dx * dx + dy * dy;
+          if (d2 < bestDistSq) {
+            bestDistSq = d2;
+            bestS = ramp.cumLen[s - 1] + (ramp.cumLen[s] - ramp.cumLen[s - 1]) * u;
+            hit = true;
+          }
+        }
+        if (!hit) continue;
+
+        const dist = Math.sqrt(bestDistSq);
+        const w = 1.0 - smoothstep(ramp.halfWidth, maxR, dist);
+        const prog = smoothstep(0.03, 0.97, bestS / ramp.totalLen);
+        const targetH = ramp.startH + (ramp.endH - ramp.startH) * prog;
+        // Fade ramp carving smoothly right near shoreline so riverbanks don't pop upward.
+        const curH = heightMap[idx];
+        const shoreFade = smoothstep(0.05, 0.95, curH);
+        const effW = w * shoreFade;
+        heightMap[idx] = curH + (targetH - curH) * effW;
+      }
+    }
+  }
+
+  // Build narrow (2.2..3.0u wide) randomly branching trail network following the carved passes & fords.
+  const mainTrailPts = sampleSmoothPolyline(
+    [
+      [spawn.x, spawn.y],
+      [(spawn.x + ford1South[0]) * 0.5, (spawn.y + ford1South[1]) * 0.5],
+      ford1South,
+      [ford1X, ford1Y],
+      ford1North,
+      [ford1North[0] - 12.0, ford1North[1] + 15.0],
+      [ford1North[0] + 6.0, ford1North[1] + 28.0],
+      [northOverlook.x - 14.0, northOverlook.y - 6.0],
+      [northOverlook.x, northOverlook.y],
+    ],
+    7,
+  );
+  const branchNwPts = sampleSmoothPolyline(
+    [
+      [northOverlook.x, northOverlook.y],
+      [(northOverlook.x + nwMonolith.x) * 0.5, (northOverlook.y + nwMonolith.y) * 0.5 + 8.0],
+      [nwMonolith.x, nwMonolith.y],
+    ],
+    6,
+  );
+  const branchEastPts = sampleSmoothPolyline(
+    [
+      [northOverlook.x, northOverlook.y],
+      [northOverlook.x + 20.0, northOverlook.y + 4.0],
+      [ford3West[0] - 10.0, ford3West[1] + 8.0],
+      ford3West,
+      [ford3X, ford3Y],
+      ford3East,
+      [ford3East[0] + 14.0, ford3East[1] + 12.0],
+      [eastPlateau.x + 6.0, eastPlateau.y + 14.0],
+      [eastPlateau.x, eastPlateau.y],
+    ],
+    6,
+  );
+  const branchSouthEastPts = sampleSmoothPolyline(
+    [
+      [spawn.x, spawn.y],
+      [lagoonRimWaystone.x, lagoonRimWaystone.y],
+      [(lagoonRimWaystone.x + ford2South[0]) * 0.5, (lagoonRimWaystone.y + ford2South[1]) * 0.5],
+      ford2South,
+      [ford2X, ford2Y],
+      ford2North,
+      [ford2North[0] + 16.0, ford2North[1] + 14.0],
+      [eastPlateau.x - 10.0, eastPlateau.y - 16.0],
+      [eastPlateau.x, eastPlateau.y],
+    ],
+    6,
+  );
+  const branchSouthBluffPts = sampleSmoothPolyline(
+    [
+      [spawn.x, spawn.y],
+      [spawn.x - 18.0, spawn.y - 16.0],
+      [southBluff.x + 14.0, southBluff.y + 12.0],
+      [southBluff.x, southBluff.y],
+    ],
+    6,
+  );
+
+  // Randomly include a 5th short dead-end spur from a trail fork to a cliff rim overlook.
+  const spurForkIdx = Math.floor(mainTrailPts.length * (0.58 + rand() * 0.22));
+  const spurForkPt = mainTrailPts[clamp(spurForkIdx, 2, mainTrailPts.length - 2)];
+  const spurEndX = clamp(spurForkPt[0] + (rand() < 0.5 ? -16 : 16), -half + 20, half - 20);
+  const spurEndY = clamp(spurForkPt[1] + (rand() - 0.5) * 14.0, -half + 20, half - 20);
+  const branchSpurPts = sampleSmoothPolyline(
+    [
+      spurForkPt,
+      [(spurForkPt[0] + spurEndX) * 0.5, (spurForkPt[1] + spurEndY) * 0.5 + (rand() - 0.5) * 4.0],
+      [spurEndX, spurEndY],
+    ],
+    5,
+  );
+
+  const allTrails: PolylineBounds[] = [
+    wrapPolyline(mainTrailPts),
+    wrapPolyline(branchNwPts),
+    wrapPolyline(branchEastPts),
+    wrapPolyline(branchSouthEastPts),
+    wrapPolyline(branchSouthBluffPts),
+    wrapPolyline(branchSpurPts),
+  ];
+
+  // -------------------------------------------------------------------------
+  // 4. Bake TerrainGrid RGBA Channels (R=river SDF, G=blight=0, B=narrow trails, A=128)
+  // -------------------------------------------------------------------------
+  const distToWater = computeDistanceField2D(waterMask, resolution, 1);
+  const distToLand = computeDistanceField2D(waterMask, resolution, 0);
+  const worldPerTexel = worldSize / resolution;
+
+  for (let iy = 0; iy < resolution; iy++) {
+    const wy = ((iy + 0.5) / resolution) * worldSize - half;
+    const row = iy * resolution;
+    for (let ix = 0; ix < resolution; ix++) {
+      const wx = ((ix + 0.5) / resolution) * worldSize - half;
+      const idx = row + ix;
+
+      const sdf =
+        waterMask[idx] === 1
+          ? -distToLand[idx] * worldPerTexel
+          : distToWater[idx] * worldPerTexel;
+
+      let minTrailDist = 12.0;
+      for (let ti = 0; ti < allTrails.length; ti++) {
+        const d = polylineDistFast(wx, wy, allTrails[ti], 5.0);
+        if (d < minTrailDist) minTrailDist = d;
+      }
+
+      // Narrow 2.2..3.0u organically frayed footpath width (halfWidth 1.1..1.5u).
+      const widthMod = (pathNoise.fbm2(wx * 0.22 + 5.1, wy * 0.22 - 3.7) - 0.5) * 0.42;
+      const trailHalfW = 1.28 + widthMod;
+      const fray = (pathNoise.fbm3(wx * 0.55 - 2.3, wy * 0.55 + 8.4) - 0.5) * 0.65;
+      const pathVal =
+        waterMask[idx] === 1
+          ? 0.0
+          : 1.0 - smoothstep(trailHalfW * 0.52, trailHalfW + 0.55 + fray, minTrailDist);
+
+      const bIdx = idx * 4;
+      terrainData[bIdx + 0] = clamp(Math.round(128 + (sdf / SDF_RANGE) * 128), 0, 255);
+      terrainData[bIdx + 1] = 0;
+      terrainData[bIdx + 2] = Math.round(clamp(pathVal, 0, 1) * 255);
+      terrainData[bIdx + 3] = GRASS_OVERRIDE_NEUTRAL;
+    }
+  }
+
+  const samplePathAt = (wx: number, wy: number): number => {
+    const ix = clamp(Math.floor(((wx + half) / worldSize) * resolution), 0, resolution - 1);
+    const iy = clamp(Math.floor(((wy + half) / worldSize) * resolution), 0, resolution - 1);
+    return terrainData[(iy * resolution + ix) * 4 + 2] / 255;
+  };
+
+  const sampleSdfAt = (wx: number, wy: number): number => {
+    const ix = clamp(Math.floor(((wx + half) / worldSize) * resolution), 0, resolution - 1);
+    const iy = clamp(Math.floor(((wy + half) / worldSize) * resolution), 0, resolution - 1);
+    return ((terrainData[(iy * resolution + ix) * 4 + 0] - 128) / 128) * SDF_RANGE;
+  };
+
+  const sampleSlopeAt = (wx: number, wy: number): number => {
+    const eps = Math.max(0.55, worldPerTexel * 1.2);
+    const dhdx = (sampleHeightAt(wx + eps, wy) - sampleHeightAt(wx - eps, wy)) / (2 * eps);
+    const dhdy = (sampleHeightAt(wx, wy + eps) - sampleHeightAt(wx, wy - eps)) / (2 * eps);
+    return Math.hypot(dhdx, dhdy);
+  };
+
+  const hitsPadOrExtra = (wx: number, wy: number, padMargin = 2.0): boolean => {
+    if (Math.hypot(wx - spawn.x, wy - spawn.y) < 7.5) return true;
+    for (let i = 0; i < ruinPads.length; i++) {
+      if (Math.hypot(wx - ruinPads[i].x, wy - ruinPads[i].z) < ruinPads[i].radius + padMargin) return true;
+    }
+    for (let i = 0; i < extraExclusions.length; i++) {
+      if (Math.hypot(wx - extraExclusions[i].x, wy - extraExclusions[i].y) < extraExclusions[i].radius + 1.0) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // -------------------------------------------------------------------------
+  // 5. Sparse Natural River Boulders, Bank Stones, Bluff Outcrops & Trail-Fork Waystones
+  // -------------------------------------------------------------------------
+  const stoneRand = createMulberry32(config.seed ^ 0x517cc1b7);
+  const riverBoulders: StonePlacement[] = [];
+  const bankStones: StonePlacement[] = [];
+  const hillOutcrops: StonePlacement[] = [];
+  const roadPillars: RoadPillarPlacement[] = [];
+  const boundaryColliders: BoundaryCollider[] = [];
+  const extent = half - 4.0;
+
+  // River boulders scattered sparsely along river bends & lagoon edges (clear of ford lanes).
+  const allWaterSamples = [...primarySamples, ...tribSamples];
+  for (let i = 3; i < allWaterSamples.length - 3; i += 4) {
+    const s = allWaterSamples[i];
+    if (stoneRand() > 0.36) continue;
+    const nx = -s.ty;
+    const ny = s.tx;
+    const lat = (stoneRand() * 2 - 1) * Math.max(1.5, s.halfWidth - 1.8);
+    const bx = s.x + nx * lat;
+    const bz = s.y + ny * lat;
+    if (Math.abs(bx) > extent || Math.abs(bz) > extent) continue;
+    if (sampleHeightAt(bx, bz) >= -0.25) continue;
+    let nearFord = false;
+    for (let fi = 0; fi < fords.length; fi++) {
+      if (Math.hypot(bx - fords[fi].x, bz - fords[fi].y) < fords[fi].radius + 2.5) nearFord = true;
+    }
+    if (nearFord || hitsPadOrExtra(bx, bz, 3.0)) continue;
+
+    const radius = 0.85 + stoneRand() * 0.95;
+    let overlap = false;
+    for (let j = 0; j < riverBoulders.length; j++) {
+      if (Math.hypot(bx - riverBoulders[j].x, bz - riverBoulders[j].z) < radius + riverBoulders[j].radius + 2.6) {
+        overlap = true;
+        break;
+      }
+    }
+    if (overlap) continue;
+    riverBoulders.push({ x: bx, z: bz, radius, height: radius * (0.75 + stoneRand() * 0.4), rotY: stoneRand() * Math.PI * 2 });
+  }
+
+  // Bank stones framing ford edges and scattered riverbanks.
+  for (let fi = 0; fi < fords.length; fi++) {
+    const fd = fords[fi];
+    for (let k = 0; k < 6; k++) {
+      const ang = (k / 6) * Math.PI * 2 + stoneRand() * 0.4;
+      const dist = fd.radius * (0.85 + stoneRand() * 0.45);
+      const sx = fd.x + Math.cos(ang) * dist;
+      const sz = fd.y + Math.sin(ang) * dist;
+      if (samplePathAt(sx, sz) > 0.22) continue;
+      const h = sampleHeightAt(sx, sz);
+      if (h < -0.35 || h > 0.65) continue;
+      const r = 0.42 + stoneRand() * 0.36;
+      bankStones.push({ x: sx, z: sz, radius: r, height: r * 0.68, rotY: stoneRand() * Math.PI * 2 });
+    }
+  }
+
+  // Sparse weathered rock outcrops tucked at cliff bases and overlooks (capped cleanly for <=5 draw calls).
+  for (let attempt = 0; attempt < 260 && hillOutcrops.length < 52; attempt++) {
+    const cx = (stoneRand() * 2 - 1) * (half - 10);
+    const cz = (stoneRand() * 2 - 1) * (half - 10);
+    const h = sampleHeightAt(cx, cz);
+    if (h < 1.2) continue;
+    const sl = sampleSlopeAt(cx, cz);
+    if (sl < 0.18 || sl > 0.56) continue;
+    if (samplePathAt(cx, cz) > 0.12 || hitsPadOrExtra(cx, cz, 2.8)) continue;
+    const radius = 1.0 + stoneRand() * 1.15;
+    let overlap = false;
+    for (let j = 0; j < hillOutcrops.length; j++) {
+      if (Math.hypot(cx - hillOutcrops[j].x, cz - hillOutcrops[j].z) < radius + hillOutcrops[j].radius + 6.0) {
+        overlap = true;
+        break;
+      }
+    }
+    if (overlap) continue;
+    hillOutcrops.push({ x: cx, z: cz, radius, height: 0.75 + stoneRand() * 0.85, rotY: stoneRand() * Math.PI * 2 });
+  }
+
+  // Only 5 small weathered waystones marking key trail forks & overlooks (minimal structures).
+  const waystoneAnchors: ReadonlyArray<readonly [number, number]> = [
+    [lagoonRimWaystone.x + 2.4, lagoonRimWaystone.y - 1.4],
+    [ford1South[0] + 3.2, ford1South[1] - 2.0],
+    [northOverlook.x + 4.2, northOverlook.y - 3.6],
+    [ford3West[0] - 2.4, ford3West[1] + 3.0],
+    [spurEndX + 1.8, spurEndY + 1.2],
+  ];
+  for (let i = 0; i < waystoneAnchors.length; i++) {
+    const [wx, wz] = waystoneAnchors[i];
+    if (sampleHeightAt(wx, wz) > 0.6 && sampleSlopeAt(wx, wz) < 0.34 && !hitsPadOrExtra(wx, wz, 2.0)) {
+      roadPillars.push({
+        x: wx,
+        z: wz,
+        rotY: stoneRand() * Math.PI * 2,
+        brokenHeight: 1.45 + stoneRand() * 1.1,
+        fallen: i === 4,
+      });
+    }
+  }
+
+  // Outer perimeter colliders at ±(half - 4) keeping players smoothly inside the 240x240 world.
+  const boundEdge = half - 4.0;
+  for (let p = -boundEdge; p <= boundEdge; p += 3.5) {
+    boundaryColliders.push(
+      { x: -boundEdge, y: p, radius: 2.1 },
+      { x: boundEdge, y: p, radius: 2.1 },
+      { x: p, y: -boundEdge, radius: 2.1 },
+      { x: p, y: boundEdge, radius: 2.1 },
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // 6. Sparse (~30% density) Majority-Trunk Windswept Trees (Solitary + 2..4 Clusters)
+  // -------------------------------------------------------------------------
+  const treeRand = createMulberry32(config.seed ^ 0x9e3779b9);
+  const trees: TreePlacement[] = [];
+  const MAX_SPARSE_TREES = 138;
+
+  const canPlaceTree = (tx: number, ty: number, minGap: number): boolean => {
+    if (Math.abs(tx) > half - 7.0 || Math.abs(ty) > half - 7.0) return false;
+    const h = sampleHeightAt(tx, ty);
+    if (h < 0.65) return false;
+    if (sampleSdfAt(tx, ty) < 1.8) return false;
+    if (sampleSlopeAt(tx, ty) > 0.30) return false;
+    if (samplePathAt(tx, ty) > 0.18) return false;
+    if (hitsPadOrExtra(tx, ty, 2.5)) return false;
+    for (let i = 0; i < hillOutcrops.length; i++) {
+      if (Math.hypot(tx - hillOutcrops[i].x, ty - hillOutcrops[i].z) < hillOutcrops[i].radius + 1.4) return false;
+    }
+    for (let i = 0; i < roadPillars.length; i++) {
+      if (Math.hypot(tx - roadPillars[i].x, ty - roadPillars[i].z) < 2.2) return false;
+    }
+    for (let i = 0; i < trees.length; i++) {
+      if (Math.hypot(tx - trees[i].worldX, ty - trees[i].worldY) < minGap) return false;
+    }
+    return true;
+  };
+
+  const pickStormTreeKind = (tx: number, ty: number, nearRiver: boolean): TreeKind => {
+    const r = treeRand();
+    if (nearRiver && r < 0.32) return 'willow';
+    if (r < f.blightTreeRatio) return 'wilted';
+    const h = sampleHeightAt(tx, ty);
+    if (h > 7.2) {
+      return r < 0.62 ? 'pine' : r < 0.84 ? 'cypress' : 'oak';
+    }
+    return r < 0.46 ? 'pine' : r < 0.74 ? 'oak' : r < 0.90 ? 'cypress' : 'birch';
+  };
+
+  const pushStormTree = (tx: number, ty: number, nearRiver: boolean, scaleBoost = 1.0): void => {
+    const kind = pickStormTreeKind(tx, ty, nearRiver);
+    const scale = (1.12 + treeRand() * 0.56) * scaleBoost;
+    // Consistent storm wind lean (blown gently southwest/east with organic variance).
+    trees.push({
+      kind,
+      worldX: tx,
+      worldY: ty,
+      scale,
+      leanX: 0.05 + treeRand() * 0.08,
+      leanZ: -0.07 - treeRand() * 0.09,
+    });
+  };
+
+  // 6A. Solitary tall sentinel trees & small 2..4 clusters perched near cliff rims, forks & river bends.
+  for (let attempt = 0; attempt < 950 && trees.length < MAX_SPARSE_TREES; attempt++) {
+    const ax = (treeRand() * 2 - 1) * (half - 10.0);
+    const ay = (treeRand() * 2 - 1) * (half - 10.0);
+    const sdf = sampleSdfAt(ax, ay);
+    const nearRiver = sdf > 1.8 && sdf < 12.0;
+    const localH = sampleHeightAt(ax, ay);
+    // Detect cliff-rim proximity: flat cap right next to a steep elevation drop.
+    const nearCliffRim =
+      localH > 3.5 &&
+      (Math.abs(sampleHeightAt(ax + 6, ay) - localH) > 2.2 ||
+        Math.abs(sampleHeightAt(ax - 6, ay) - localH) > 2.2 ||
+        Math.abs(sampleHeightAt(ax, ay + 6) - localH) > 2.2 ||
+        Math.abs(sampleHeightAt(ax, ay - 6) - localH) > 2.2);
+
+    // Strongly favor cliff rims & river bends, leaving open valleys & plateau centers sweeping and bare.
+    const acceptProb = nearCliffRim ? 0.68 : nearRiver ? 0.52 : 0.14;
+    if (treeRand() > acceptProb) continue;
+    if (!canPlaceTree(ax, ay, nearCliffRim ? 6.8 : 9.2)) continue;
+
+    pushStormTree(ax, ay, nearRiver, nearCliffRim ? 1.12 : 1.0);
+
+    // 45% chance to form a tight 2..4 tree windswept copse around this anchor.
+    if (treeRand() < 0.45 && trees.length < MAX_SPARSE_TREES) {
+      const clusterSize = 1 + Math.floor(treeRand() * 3); // +1..3 -> 2..4 total
+      for (let c = 0; c < clusterSize && trees.length < MAX_SPARSE_TREES; c++) {
+        const ang = treeRand() * Math.PI * 2;
+        const dist = 3.4 + treeRand() * 4.4;
+        const cx = ax + Math.cos(ang) * dist;
+        const cy = ay + Math.sin(ang) * dist;
+        if (canPlaceTree(cx, cy, 3.3)) {
+          pushStormTree(cx, cy, nearRiver, 0.88 + treeRand() * 0.24);
+        }
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 7. Sparse Roaming Exploration Pockets (No Boss Gate)
+  // -------------------------------------------------------------------------
+  const roamingSpots: Array<{ x: number; z: number; assetId: string }> = [];
+  const roamAnchors: ReadonlyArray<readonly [number, number, string]> = [
+    [northOverlook.x + 8.0, northOverlook.y + 4.0, 'hollow_husk'],
+    [nwMonolith.x + 9.0, nwMonolith.y - 6.0, 'blight_stalker'],
+    [eastPlateau.x - 8.5, eastPlateau.y + 5.5, 'hollow_husk'],
+    [southBluff.x + 7.0, southBluff.y + 5.0, 'blight_stalker'],
+    [ford2South[0] - 8.0, ford2South[1] - 6.0, 'hollow_husk'],
+  ];
+  for (let i = 0; i < roamAnchors.length; i++) {
+    const [rx, rz, assetId] = roamAnchors[i];
+    if (sampleHeightAt(rx, rz) > 0.6 && sampleSlopeAt(rx, rz) < 0.34) {
+      roamingSpots.push({ x: rx, z: rz, assetId });
+    }
+  }
+
+  return {
+    levelId: def.id,
+    config,
+    resolution,
+    worldSize,
+    valleyLength: worldDepth,
+    valleyWidth: worldWidth,
+    hasRiver: true,
+    flowerDensity: f.flowerDensity,
+    heightMap,
+    terrainData,
+    spawn,
+    fordPoint: { x: ford1X, y: ford1Y },
+    skirmishNodes: [],
+    dungeonEntrance: null,
+    bossArena: { x: 0, z: 0, radius: 0 },
+    bossRunUp: {
+      startX: 0,
+      startZ: 0,
+      endX: 0,
+      endZ: 0,
+      width: 0,
+      style: t.bossRunUpStyle,
+    },
+    portalPos: { x: 0, z: 0 },
+    hasBossArena: false,
+    roamingSpots,
+    boundaryColliders,
+    ruinPads,
+    trees,
+    bankStones,
+    riverBoulders,
+    hillOutcrops,
+    roadPillars,
+  };
 }
 
 // ---------------------------------------------------------------------------
