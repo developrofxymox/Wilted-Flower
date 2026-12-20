@@ -14,6 +14,7 @@ import {
 import {
   getLevelV2Defaults,
   type AsciiStyleMode,
+  type CharGlyphMode,
   type FogMode,
   type GrassStyleMode,
   type V2RenderConfig,
@@ -24,9 +25,20 @@ import {
   PLAYER_WEAPONS,
   type PlayerWeaponId,
 } from '../rendering/Weapon';
+import {
+  BODY_PRESET_LABELS,
+  BODY_PRESET_ORDER,
+  CHARACTER_BODY_PRESETS,
+  type BodyHeadVariant,
+  type BodyLowerVariant,
+  type BodyPresetId,
+  type BodyShoulderVariant,
+  type CapeFinishMode,
+  type CharacterBodyConfig,
+} from '../rendering/Characters';
 import type { EndingId } from './VictoryScreen';
 
-export type DrawerTab = 'colors' | 'renderer' | 'levels' | 'controls';
+export type DrawerTab = 'colors' | 'renderer' | 'levels' | 'body' | 'controls';
 export type LegacyTab = 'gear' | 'quests' | 'settings' | 'assets';
 
 export interface SettingsBindings {
@@ -102,6 +114,10 @@ export interface ModalServices {
   loadLevelFromJson(json: string): { ok: boolean; error?: string };
   getCustomLevels(): CustomLevelListItem[];
   playCustomLevel(id: string): void;
+  getBodyConfig(): Readonly<CharacterBodyConfig>;
+  setBodyConfig(patch: Partial<CharacterBodyConfig>): Readonly<CharacterBodyConfig>;
+  applyBodyPreset(presetId: BodyPresetId): Readonly<CharacterBodyConfig>;
+  resetBodyConfig(): Readonly<CharacterBodyConfig>;
   returnToTitle(): void;
   onClose?: () => void;
 }
@@ -407,6 +423,7 @@ export class InventoryModal {
       this.makeTab('levels', 'Loadout'),
       this.makeTab('colors', 'Colors'),
       this.makeTab('renderer', 'Renderer'),
+      this.makeTab('body', 'Body'),
       this.makeTab('controls', 'Controls'),
     );
 
@@ -528,7 +545,13 @@ export class InventoryModal {
   }
 
   private mapTabName(tab: DrawerTab | LegacyTab): DrawerTab {
-    if (tab === 'colors' || tab === 'renderer' || tab === 'levels' || tab === 'controls') {
+    if (
+      tab === 'colors' ||
+      tab === 'renderer' ||
+      tab === 'levels' ||
+      tab === 'body' ||
+      tab === 'controls'
+    ) {
       return tab;
     }
     if (tab === 'settings') return 'colors';
@@ -633,9 +656,438 @@ export class InventoryModal {
       this.renderRendererTab();
     } else if (this.activeTab === 'levels') {
       this.renderLevelsTab();
+    } else if (this.activeTab === 'body') {
+      this.renderBodyTab();
     } else {
       this.renderControlsTab();
     }
+  }
+
+  // =========================================================================
+  // TAB 4: BODY MAKER (5 Modular Presets + Live Proportions + JSON Export)
+  // =========================================================================
+
+  private renderBodyTab(): void {
+    const wrap = document.createElement('div');
+    wrap.className = 'drawer-section';
+
+    const cfg = this.services.getBodyConfig();
+    const basePreset = CHARACTER_BODY_PRESETS[cfg.presetId];
+
+    // 1. Preset Selector (5 curated modular body meshes)
+    const presetCard = document.createElement('div');
+    presetCard.className = 'drawer-card';
+
+    const presetTitle = document.createElement('div');
+    presetTitle.className = 'drawer-card__title';
+    presetTitle.textContent = 'Body Presets';
+    presetCard.appendChild(presetTitle);
+
+    const presetGrid = document.createElement('div');
+    presetGrid.className = 'drawer-body-grid';
+    for (const presetId of BODY_PRESET_ORDER) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'drawer-segmented__btn';
+      btn.classList.toggle('is-active', cfg.presetId === presetId);
+      btn.textContent = BODY_PRESET_LABELS[presetId];
+      btn.title = `Load ${BODY_PRESET_LABELS[presetId]} modular body mesh live`;
+      btn.addEventListener('click', () => {
+        this.services.applyBodyPreset(presetId);
+        this.render();
+      });
+      presetGrid.appendChild(btn);
+    }
+    presetCard.appendChild(presetGrid);
+    wrap.appendChild(presetCard);
+
+    // 2. Modular Part Selectors (Head / Helm, Shoulders, Lower Body)
+    const partsCard = document.createElement('div');
+    partsCard.className = 'drawer-card';
+
+    const partsTitle = document.createElement('div');
+    partsTitle.className = 'drawer-card__title';
+    partsTitle.textContent = 'Modular Parts';
+    partsCard.appendChild(partsTitle);
+
+    const addPartSelector = <T extends string>(
+      sublabel: string,
+      options: ReadonlyArray<{ id: T; label: string }>,
+      current: T,
+      onPick: (id: T) => void,
+      twoCol = false,
+    ): void => {
+      const lbl = document.createElement('div');
+      lbl.className = 'loadout-sublabel';
+      lbl.textContent = sublabel;
+      partsCard.appendChild(lbl);
+
+      const grid = document.createElement('div');
+      grid.className = twoCol ? 'drawer-body-grid drawer-body-grid--2' : 'drawer-body-grid';
+      const btns: Array<{ id: T; btn: HTMLButtonElement }> = [];
+      for (const opt of options) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'drawer-segmented__btn';
+        btn.classList.toggle('is-active', current === opt.id);
+        btn.textContent = opt.label;
+        btn.addEventListener('click', () => {
+          onPick(opt.id);
+          for (const entry of btns) {
+            entry.btn.classList.toggle('is-active', entry.id === opt.id);
+          }
+        });
+        btns.push({ id: opt.id, btn });
+        grid.appendChild(btn);
+      }
+      partsCard.appendChild(grid);
+    };
+
+    const headOptions: ReadonlyArray<{ id: BodyHeadVariant; label: string }> = [
+      { id: 'hood', label: 'Hood' },
+      { id: 'greathelm', label: 'Greathelm' },
+      { id: 'kasa_hat', label: 'Kasa Hat' },
+      { id: 'pointed_cowl', label: 'Pointed Cowl' },
+      { id: 'crown', label: 'Crown' },
+    ];
+    addPartSelector('HEAD / HELM', headOptions, cfg.head, (head) => {
+      this.services.setBodyConfig({ head });
+    });
+
+    const shoulderOptions: ReadonlyArray<{ id: BodyShoulderVariant; label: string }> = [
+      { id: 'none', label: 'None' },
+      { id: 'cloak_mantle', label: 'Cloak Mantle' },
+      { id: 'broad_pauldrons', label: 'Broad Pauldrons' },
+      { id: 'sode_plates', label: 'Sode Plates' },
+      { id: 'jagged_shawl', label: 'Jagged Shawl' },
+    ];
+    addPartSelector('SHOULDERS', shoulderOptions, cfg.shoulders, (shoulders) => {
+      this.services.setBodyConfig({ shoulders });
+    });
+
+    const lowerOptions: ReadonlyArray<{ id: BodyLowerVariant; label: string }> = [
+      { id: 'tunic', label: 'Tunic' },
+      { id: 'flowing_cape', label: 'Flowing Cape' },
+      { id: 'hakama_skirt', label: 'Hakama Skirt' },
+      { id: 'split_robes', label: 'Split Robes' },
+    ];
+    addPartSelector(
+      'LOWER BODY',
+      lowerOptions,
+      cfg.lowerBody,
+      (lowerBody) => {
+        this.services.setBodyConfig({ lowerBody });
+      },
+      true,
+    );
+
+    wrap.appendChild(partsCard);
+
+    // 2B. Mixed-Material Lookdev (Cape Finish & Forged-Metal Armor Glyphs)
+    const matCard = document.createElement('div');
+    matCard.className = 'drawer-card';
+
+    const matTitle = document.createElement('div');
+    matTitle.className = 'drawer-card__title';
+    matTitle.textContent = 'Materials & Glyphs';
+    matCard.appendChild(matTitle);
+
+    const addMatSelector = <T extends string>(
+      sublabel: string,
+      options: ReadonlyArray<{ id: T; label: string; hint: string }>,
+      current: T,
+      onPick: (id: T) => void,
+      twoCol = false,
+    ): void => {
+      const lbl = document.createElement('div');
+      lbl.className = 'loadout-sublabel';
+      lbl.textContent = sublabel;
+      matCard.appendChild(lbl);
+
+      const grid = document.createElement('div');
+      grid.className = twoCol ? 'drawer-body-grid drawer-body-grid--2' : 'drawer-body-grid';
+      const btns: Array<{ id: T; btn: HTMLButtonElement }> = [];
+      for (const opt of options) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'drawer-segmented__btn';
+        btn.classList.toggle('is-active', current === opt.id);
+        btn.textContent = opt.label;
+        btn.title = opt.hint;
+        btn.addEventListener('click', () => {
+          onPick(opt.id);
+          for (const entry of btns) {
+            entry.btn.classList.toggle('is-active', entry.id === opt.id);
+          }
+        });
+        btns.push({ id: opt.id, btn });
+        grid.appendChild(btn);
+      }
+      matCard.appendChild(grid);
+    };
+
+    const capeFinishOptions: ReadonlyArray<{ id: CapeFinishMode; label: string; hint: string }> = [
+      {
+        id: 'velvet_smooth',
+        label: 'Velvet Smooth',
+        hint: 'Rich smooth 3D dark-velvet drapery with Fresnel rim sheen and black silhouette halo',
+      },
+      {
+        id: 'woven_knit',
+        label: 'Woven Knit',
+        hint: 'Sculpted 3D velvet cloak with procedural UV-wrapped knit/chain-weave surface texture',
+      },
+      {
+        id: 'ascii_cloth',
+        label: 'ASCII Cloth',
+        hint: 'Quantize cloth cape & hood through the 2x character ASCII grid',
+      },
+    ];
+    addMatSelector('CAPE FINISH', capeFinishOptions, cfg.capeFinish, (capeFinish) => {
+      this.services.setBodyConfig({ capeFinish });
+    });
+
+    const glyphModeOptions: ReadonlyArray<{ id: CharGlyphMode; label: string; hint: string }> = [
+      {
+        id: 'forged_symbols',
+        label: 'Forged Symbols',
+        hint: 'Dedicated forged-metal symbol ramp ( .:-/\\()680&%@#) for armor, helms & weapons',
+      },
+      {
+        id: 'alphanumeric',
+        label: 'Alphanumeric',
+        hint: 'Classic monospace alphanumeric character ramp for armor & weapons',
+      },
+    ];
+    addMatSelector(
+      'ARMOR GLYPHS',
+      glyphModeOptions,
+      cfg.armorGlyphMode,
+      (armorGlyphMode) => {
+        this.services.setBodyConfig({ armorGlyphMode });
+      },
+      true,
+    );
+
+    wrap.appendChild(matCard);
+
+    // 3. Proportion & Cape Shading Sliders (live preview + double-click reset to active preset default)
+    const propCard = document.createElement('div');
+    propCard.className = 'drawer-card';
+
+    const propTitle = document.createElement('div');
+    propTitle.className = 'drawer-card__title';
+    propTitle.textContent = 'Proportions & Cape Drape';
+    propCard.appendChild(propTitle);
+
+    const propSliders: ReadonlyArray<{
+      key:
+        | 'capeFoldDepth'
+        | 'velvetRimSheen'
+        | 'overallScale'
+        | 'shoulderWidth'
+        | 'torsoBulk'
+        | 'limbThickness'
+        | 'cloakLength'
+        | 'headScale'
+        | 'armorRimBrightness';
+      label: string;
+      min: number;
+      max: number;
+      step: number;
+      suffix: string;
+    }> = [
+      { key: 'capeFoldDepth', label: 'Cape Fold Depth', min: 0.40, max: 1.80, step: 0.05, suffix: 'x' },
+      { key: 'velvetRimSheen', label: 'Velvet Rim Sheen', min: 0.00, max: 1.00, step: 0.02, suffix: '' },
+      { key: 'overallScale', label: 'Overall Scale', min: 0.75, max: 1.50, step: 0.01, suffix: 'x' },
+      { key: 'shoulderWidth', label: 'Shoulder Width', min: 0.70, max: 1.60, step: 0.01, suffix: 'x' },
+      { key: 'torsoBulk', label: 'Torso Bulk', min: 0.70, max: 1.50, step: 0.01, suffix: 'x' },
+      { key: 'limbThickness', label: 'Limb Thickness', min: 0.70, max: 1.50, step: 0.01, suffix: 'x' },
+      { key: 'cloakLength', label: 'Cloak Length', min: 0.50, max: 1.60, step: 0.01, suffix: 'x' },
+      { key: 'headScale', label: 'Head Scale', min: 0.75, max: 1.35, step: 0.01, suffix: 'x' },
+      { key: 'armorRimBrightness', label: 'Armor Rim Bright', min: 0.50, max: 1.40, step: 0.02, suffix: 'x' },
+    ];
+
+    const slidersGrid = document.createElement('div');
+    slidersGrid.className = 'inventory-modal__v2-grid';
+    for (const spec of propSliders) {
+      const row = document.createElement('div');
+      row.className = 'inventory-modal__stat-slider';
+      row.title = 'Double-click slider to reset to preset default';
+
+      const head = document.createElement('div');
+      head.className = 'inventory-modal__stat-slider-head';
+
+      const labelEl = document.createElement('span');
+      labelEl.className = 'inventory-modal__stat-slider-label';
+      labelEl.textContent = spec.label;
+
+      const curVal = Number(cfg[spec.key]);
+      const valueEl = document.createElement('span');
+      valueEl.className = 'inventory-modal__stat-slider-value';
+      valueEl.textContent = `${curVal.toFixed(2)}${spec.suffix}`;
+
+      head.append(labelEl, valueEl);
+
+      const input = document.createElement('input');
+      input.type = 'range';
+      input.min = String(spec.min);
+      input.max = String(spec.max);
+      input.step = String(spec.step);
+      input.value = String(curVal);
+
+      input.addEventListener('input', () => {
+        const next = Number(input.value);
+        valueEl.textContent = `${next.toFixed(2)}${spec.suffix}`;
+        this.services.setBodyConfig({ [spec.key]: next } as Partial<CharacterBodyConfig>);
+      });
+
+      input.addEventListener('dblclick', () => {
+        const defVal = Number(basePreset[spec.key]);
+        input.value = String(defVal);
+        valueEl.textContent = `${defVal.toFixed(2)}${spec.suffix}`;
+        this.services.setBodyConfig({ [spec.key]: defVal } as Partial<CharacterBodyConfig>);
+      });
+
+      row.append(head, input);
+      slidersGrid.appendChild(row);
+    }
+    propCard.appendChild(slidersGrid);
+    wrap.appendChild(propCard);
+
+    // 4. Material Tint Pickers (Cape/Cloth, Cape Rim Sheen, Armor/Secondary, Trim/Accent)
+    const tintCard = document.createElement('div');
+    tintCard.className = 'drawer-card';
+
+    const tintTitle = document.createElement('div');
+    tintTitle.className = 'drawer-card__title';
+    tintTitle.textContent = 'Material & Cape Tints';
+    tintCard.appendChild(tintTitle);
+
+    const tintGrid = document.createElement('div');
+    tintGrid.className = 'drawer-color-grid';
+    const tintFields: ReadonlyArray<{
+      key: 'primaryColor' | 'capeSheenColor' | 'secondaryColor' | 'accentColor';
+      label: string;
+    }> = [
+      { key: 'primaryColor', label: 'Cape / Cloth' },
+      { key: 'capeSheenColor', label: 'Cape Rim Sheen' },
+      { key: 'secondaryColor', label: 'Armor / Metal' },
+      { key: 'accentColor', label: 'Trim / Accent' },
+    ];
+    for (const field of tintFields) {
+      const normalized = normalizeHex(cfg[field.key]) ?? '#888888';
+      const item = document.createElement('div');
+      item.className = 'drawer-color-item';
+
+      const label = document.createElement('span');
+      label.className = 'drawer-color-label';
+      label.textContent = field.label;
+
+      const controls = document.createElement('div');
+      controls.className = 'drawer-color-controls';
+
+      const swatch = document.createElement('input');
+      swatch.type = 'color';
+      swatch.className = 'drawer-color-swatch';
+      swatch.value = normalized;
+
+      const hexInput = document.createElement('input');
+      hexInput.type = 'text';
+      hexInput.className = 'drawer-color-hex';
+      hexInput.maxLength = 7;
+      hexInput.spellcheck = false;
+      hexInput.value = normalized;
+
+      const applyTint = (hex: string): void => {
+        this.services.setBodyConfig({ [field.key]: hex } as Partial<CharacterBodyConfig>);
+      };
+
+      swatch.addEventListener('input', () => {
+        const next = swatch.value.toLowerCase();
+        hexInput.value = next;
+        applyTint(next);
+      });
+
+      hexInput.addEventListener('input', () => {
+        const parsed = normalizeHex(hexInput.value);
+        if (parsed) {
+          swatch.value = parsed;
+          applyTint(parsed);
+        }
+      });
+
+      hexInput.addEventListener('blur', () => {
+        const parsed = normalizeHex(hexInput.value);
+        if (parsed) {
+          hexInput.value = parsed;
+          swatch.value = parsed;
+        } else {
+          hexInput.value = swatch.value;
+        }
+      });
+
+      controls.append(swatch, hexInput);
+      item.append(label, controls);
+      tintGrid.appendChild(item);
+    }
+    tintCard.appendChild(tintGrid);
+    wrap.appendChild(tintCard);
+
+    // 5. 1-Click JSON Export & Reset
+    const actionsCard = document.createElement('div');
+    actionsCard.className = 'drawer-card';
+
+    const actionsRow = document.createElement('div');
+    actionsRow.className = 'drawer-body-actions';
+
+    const copyBodyBtn = document.createElement('button');
+    copyBodyBtn.type = 'button';
+    copyBodyBtn.className = 'inventory-modal__footer-btn inventory-modal__footer-btn--primary';
+    copyBodyBtn.textContent = 'Copy Body Preset';
+    copyBodyBtn.title = 'Copy exact CharacterBodyConfig JSON to clipboard';
+    copyBodyBtn.addEventListener('click', () => {
+      const json = JSON.stringify(this.services.getBodyConfig(), null, 2);
+      const confirm = (): void => {
+        copyBodyBtn.textContent = 'Copied Body JSON!';
+        copyBodyBtn.classList.add('is-copied');
+        window.setTimeout(() => {
+          copyBodyBtn.textContent = 'Copy Body Preset';
+          copyBodyBtn.classList.remove('is-copied');
+        }, 1600);
+      };
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        navigator.clipboard.writeText(json).then(confirm).catch(() => {
+          this.fallbackCopyText(json);
+          confirm();
+        });
+      } else {
+        this.fallbackCopyText(json);
+        confirm();
+      }
+    });
+
+    const resetBodyBtn = document.createElement('button');
+    resetBodyBtn.type = 'button';
+    resetBodyBtn.className = 'inventory-modal__footer-btn';
+    resetBodyBtn.textContent = 'Reset Body';
+    resetBodyBtn.title = 'Reset body back to default Traveler Cloak preset';
+    resetBodyBtn.addEventListener('click', () => {
+      this.services.resetBodyConfig();
+      this.render();
+    });
+
+    actionsRow.append(copyBodyBtn, resetBodyBtn);
+    actionsCard.appendChild(actionsRow);
+    wrap.appendChild(actionsCard);
+
+    const tip = document.createElement('p');
+    tip.className = 'inventory-modal__settings-note';
+    tip.textContent =
+      'Updates preview live on your character behind this drawer. Export JSON with Copy Body Preset to paste straight into Characters.ts.';
+    wrap.appendChild(tip);
+
+    this.body.appendChild(wrap);
   }
 
   // =========================================================================
@@ -690,11 +1142,13 @@ export class InventoryModal {
           this.world.setPaletteChannel(field.key, hex);
         };
 
-        swatch.addEventListener('input', () => {
+        const syncSwatch = (): void => {
           const next = swatch.value.toLowerCase();
           hexInput.value = next;
           applyColor(next);
-        });
+        };
+        swatch.addEventListener('input', syncSwatch);
+        swatch.addEventListener('change', syncSwatch);
 
         hexInput.addEventListener('input', () => {
           const parsed = normalizeHex(hexInput.value);

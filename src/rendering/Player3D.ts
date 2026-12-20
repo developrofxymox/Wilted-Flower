@@ -1,7 +1,13 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import type { GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
-import { createDarkSteelMaterial } from './Characters';
+import {
+  CHARACTER_BODY_PRESETS,
+  cloneBodyConfig,
+  createDarkSteelMaterial,
+  type BodyPresetId,
+  type CharacterBodyConfig,
+} from './Characters';
 import {
   createArticulatedRig,
   getCrescentSlashArcGeometry,
@@ -62,6 +68,7 @@ export class Player3D {
   private equippedWeaponId: PlayerWeaponId = 'moonlit_blade';
   private combatReach = 1.9;
   private combatArcHalfAngle = DEFAULT_ARC_HALF_ANGLE;
+  private bodyConfig: CharacterBodyConfig = cloneBodyConfig(CHARACTER_BODY_PRESETS.traveler_cloak);
 
   // Optional GLB hook state.
   private gltfRoot: THREE.Group | null = null;
@@ -112,7 +119,10 @@ export class Player3D {
   private shimmerActive = false;
 
   constructor() {
-    this.rig = createArticulatedRig(PLAYER_TRAVELER_RIG_STYLE);
+    this.rig = createArticulatedRig({
+      ...PLAYER_TRAVELER_RIG_STYLE,
+      enableModularBody: true,
+    });
     this.handPivot = this.rig.joints.weaponMount;
     this.leftHandPivot = this.rig.joints.leftWeaponMount;
     this.group.add(this.rig.root);
@@ -188,8 +198,11 @@ export class Player3D {
       ...PLAYER_TRAVELER_RIG_STYLE,
       hasHipLantern: false,
       attachOdachi: false,
+      enableModularBody: true,
     });
     this.portraitScene.add(this.portraitRig.root);
+    this.rig.applyBodyConfig(this.bodyConfig);
+    this.portraitRig.applyBodyConfig(this.bodyConfig);
 
     const key = new THREE.DirectionalLight(0xffffff, 3.4);
     key.position.set(-2.5, 4.0, 3.0);
@@ -268,6 +281,35 @@ export class Player3D {
     this.equippedWeaponId = id;
     this.slashArcMat.color.setHex(slashArcColorHex);
     this.setCombatArc(reach, arcHalfAngle);
+  }
+
+  /** Return a readonly view of the current modular character body configuration. */
+  public getBodyConfig(): Readonly<CharacterBodyConfig> {
+    return this.bodyConfig;
+  }
+
+  /** Live-update any subset of Body Maker fields on both world and portrait rigs (zero runtime allocs). */
+  public setBodyConfig(patch: Partial<CharacterBodyConfig>): Readonly<CharacterBodyConfig> {
+    Object.assign(this.bodyConfig, patch);
+    this.rig.applyBodyConfig(this.bodyConfig);
+    this.portraitRig.applyBodyConfig(this.bodyConfig);
+    this.portraitDirty = true;
+    return this.bodyConfig;
+  }
+
+  /** Load one of the 5 built-in character body mesh presets live onto the player rig. */
+  public applyBodyPreset(presetId: BodyPresetId): Readonly<CharacterBodyConfig> {
+    const preset = CHARACTER_BODY_PRESETS[presetId];
+    Object.assign(this.bodyConfig, preset);
+    this.rig.applyBodyConfig(this.bodyConfig);
+    this.portraitRig.applyBodyConfig(this.bodyConfig);
+    this.portraitDirty = true;
+    return this.bodyConfig;
+  }
+
+  /** Reset custom body edits back to the default `traveler_cloak` preset. */
+  public resetBodyConfig(): Readonly<CharacterBodyConfig> {
+    return this.applyBodyPreset('traveler_cloak');
   }
 
   /** Toggle the pre-allocated off-hand handheld torch mesh and warm PointLight intensity (zero allocations, no shader recompile). */
@@ -485,6 +527,8 @@ export class Player3D {
     dodgeIFrameRatio = 0,
     swingDir: 1 | -1 = 1,
     emberCastProgress = 0,
+    comboStep = 0,
+    isChainedSwing = false,
   ): void {
     this.group.position.set(worldX, groundY, -worldY);
     this.torchClock += dt;
@@ -559,6 +603,8 @@ export class Player3D {
     ap.stateProgress = stateProgress;
     ap.legsYawOffset = this.legsYaw;
     ap.swingDir = swingDir;
+    ap.comboStep = comboStep;
+    ap.isChainedSwing = isChainedSwing;
     ap.holdingTorch = this.torchActive;
     ap.heavyWeapon = this.equippedWeaponId === 'sentinel_greatsword';
     ap.dualWield = this.equippedWeaponId === 'ash_twin_sickles';
@@ -589,20 +635,20 @@ export class Player3D {
       this.torchFlickerNorm = 0;
     }
 
-    // Sweep & fade the pre-allocated 3D crescent slash arc across the exact horizontal strike zone
+    // Sweep & fade the pre-allocated 3D crescent slash arc across the full horizontal carry-through
     // during active slash frames (visible = false when idle; zero per-frame allocations).
-    if (state === 'slash' && swingProgress >= 0.20 && swingProgress <= 0.68) {
+    if (state === 'slash' && swingProgress >= 0.20 && swingProgress <= 0.72) {
       const activeStart = 0.21;
-      const activeEnd = 0.56;
-      const fadeEnd = 0.68;
+      const activeEnd = 0.58;
+      const fadeEnd = 0.72;
       const sweepT = Math.max(0, Math.min(1, (swingProgress - activeStart) / (activeEnd - activeStart)));
       let alpha: number;
-      if (swingProgress < 0.28) {
-        alpha = (swingProgress - 0.20) / 0.08;
-      } else if (swingProgress <= 0.50) {
+      if (swingProgress < 0.27) {
+        alpha = (swingProgress - 0.20) / 0.07;
+      } else if (swingProgress <= 0.54) {
         alpha = 1.0;
       } else {
-        alpha = Math.max(0, 1 - (swingProgress - 0.50) / (fadeEnd - 0.50));
+        alpha = Math.max(0, 1 - (swingProgress - 0.54) / (fadeEnd - 0.54));
       }
       // Keep peak opacity <= 0.82 (< 0.85) so AsciiPostProcess always renders as luminous VFX.
       this.slashArcMat.opacity = alpha * 0.82;
@@ -610,7 +656,7 @@ export class Player3D {
       const radScale = arcRadius * (0.86 + 0.16 * Math.sin(sweepT * Math.PI * 0.65));
       const arcWidthRatio = this.combatArcHalfAngle / DEFAULT_ARC_HALF_ANGLE;
       this.slashArcMesh.scale.set(radScale * arcWidthRatio * swingDir, 1, radScale);
-      this.slashArcMesh.rotation.y = swingDir * (-0.36 + sweepT * 0.64) * this.combatArcHalfAngle;
+      this.slashArcMesh.rotation.y = swingDir * (-0.48 + sweepT * 0.94) * this.combatArcHalfAngle;
       this.slashArcMesh.visible = true;
     } else if (this.slashArcMesh.visible) {
       this.slashArcMesh.visible = false;

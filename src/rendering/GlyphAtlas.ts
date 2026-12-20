@@ -2,9 +2,9 @@ import * as THREE from 'three';
 import type { GlyphAtlasConfig } from '../core/types';
 
 /**
- * Engine V2.2 11-row specialized monospace ASCII ramps (all baked into 1 texture):
+ * Engine V2.2 12-row specialized monospace ASCII ramps (all baked into 1 texture):
  * - Row 0: World structures / rocks / bark (coarse 1x)
- * - Row 1: 2x Character / Moon / High-detail reflections (26-glyph ramp)
+ * - Row 1: 2x Character / Moon / High-detail reflections (26-glyph alphanumeric ramp)
  * - Row 2: Directional water flow & wakes (cols 0..7 = _ , - ~ / \ ( ), cols 8..25 = foam fallback)
  * - Row 3: Fine micro-ASCII ground stipple (1.5x)
  * - Row 4: Ultra-fine micro-ASCII drifting fog (2x)
@@ -14,7 +14,11 @@ import type { GlyphAtlasConfig } from '../core/types';
  * - Row 8: Material Ramp — Horizontal water waves (_, -, ~, =)
  * - Row 9: Rich Alphanumeric Ink ramp ( .:-=+*rsvczdbpq8BMQ#W@)
  * - Row 10: Unified ASCII Foliage & Canopy (cols 0..22: . , ' ; / \ | v r J L T Y F) + Wildflowers (cols 23..25: o + *)
+ * - Row 11: Forged-Metal Symbol Ramp for character armor, helms & weapons ( .:-/\()680&%@#)
  */
+export const FORGED_METAL_RAMP = ' .:-/\\()680&%@#';
+export const FORGED_METAL_ROW = 11;
+
 export const ASCII_ROWS: readonly string[] = [
   ' .:-rczsvpqdb8BQM#W@',
   " .',:-=+*rcunxzoO0Q8%#MW@$",
@@ -27,6 +31,7 @@ export const ASCII_ROWS: readonly string[] = [
   '  ______------~~~~~~======',
   ' .:-rczsvpqdb8BQM#W@',
   "..,';;/\\|vvrrJJLLTTYYFFo+*",
+  FORGED_METAL_RAMP,
 ];
 
 /** Default 26-glyph ramp (Row 1), kept exported for compatibility. */

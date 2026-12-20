@@ -24,6 +24,8 @@ export type BossAttackKind =
   | 'pushback_pulse'
   | 'backstep_dash'
   | 'clone_ambush'
+  | 'shadow_step_ambush'
+  | 'aoe_slash'
   | 'sky_joust'
   | 'sun_clock';
 
@@ -53,7 +55,8 @@ export type BossControllerState =
   | 'active'
   | 'recovery'
   | 'phase_shift'
-  | 'stagger';
+  | 'stagger'
+  | 'qte_clash';
 
 export interface BossMoveDef {
   id: string;
@@ -145,12 +148,26 @@ export interface BossMoveDef {
   preventPassThrough?: boolean;
   /** True for the Ronin's Sekiro-style Deflect Counter-Riposte (fixed crisp windup + heavy stagger/punish on parry). */
   isCounterRiposte?: boolean;
+  /** True for the Ronin's Shadow-Step behind-player backstab draw-cut (fixed 0.44s full-windup #7ef2ff glint + chime). */
+  isBackstabGlint?: boolean;
+  /** Ground zone radius for `'aoe_slash'` (Crimson Domain Cleave, ~8.0–9.0 units). */
+  aoeRadius?: number;
+  /** Phase 2 ground zone radius override for `'aoe_slash'`. */
+  aoeRadiusP2?: number;
   /** Phase 1 slash-line count for `'blade_flurry'` (default 5). */
   flurryCountP1?: number;
   /** Phase 2 slash-line count for `'blade_flurry'` (default 7). */
   flurryCountP2?: number;
   /** Delay in seconds between stamped razor-thin blade-flurry lines (default 0.11s). */
   flurryInterval?: number;
+  /** Optional Phase 2 rhythmic interval override for `'blade_flurry'` (e.g. Horizon Sever). */
+  flurryIntervalP2?: number;
+  /** Optional Phase 2 enlarged slash-line width override for `'blade_flurry'` (e.g. 1.75x). */
+  flurryWidthP2?: number;
+  /** Optional Phase 2 slower telegraph time override for `'blade_flurry'` (+0.35s). */
+  flurryTelegraphP2?: number;
+  /** Optional Phase 2 Horizon Sever circular ground AOE radius stamped along cuts. */
+  horizonGroundRadius?: number;
   /** Optional custom emission step interval in seconds for `'double_spiral'` / `'curving_ribbons'`. */
   spiralStepInterval?: number;
   /** Optional custom angular step per emission in radians for `'double_spiral'` / `'curving_ribbons'`. */
@@ -236,6 +253,8 @@ export interface BossArchetypeDef {
 export interface BossCombatContext {
   playerX: number;
   playerZ: number;
+  playerAimX?: number;
+  playerAimZ?: number;
   foundRoninShrine: boolean;
   hazardPool: HazardPool;
   onOpeningLine: (speaker: string, line: string) => void;
@@ -246,6 +265,9 @@ export interface BossCombatContext {
   onPhaseShiftPulse: (x: number, z: number, speaker: string, line: string) => void;
   onStaggerTriggered: (x: number, z: number) => void;
   onCloneVanishPuff?: (x: number, z: number) => void;
+  onShadowStepVanish?: (x: number, z: number) => void;
+  onShadowStepTeleport?: (enemy: Enemy, targetX: number, targetZ: number) => void;
+  onRoninBackstabChime?: (x: number, z: number) => void;
   onSpawnBlightClones?: (
     boss: Enemy,
     cloneCount: number,
@@ -373,6 +395,33 @@ const BOSS_RONIN_COUNTER_RIPOSTE_MOVE: BossMoveDef = {
   hitRadius: 2.8,
 };
 
+/** Pre-allocated Ronin Shadow-Step Ambush fallback move (0.22s crimson-white vanish -> behind-player backstab). */
+const BOSS_RONIN_SHADOW_STEP_MOVE: BossMoveDef = {
+  id: '__ronin_shadow_step_ambush',
+  minPhase: 0,
+  minRange: 0,
+  maxRange: 10.5,
+  weight: 0,
+  windup: 0.22,
+  active: 0.04,
+  recovery: 0.04,
+  lungeSpeed: 0,
+  attackKind: 'shadow_step_ambush',
+  parryable: false,
+  chainTo: 'rn_shadow_step_backstab',
+  damage: 0,
+  hitRadius: 0,
+};
+
+// Ronin anti-spam & Iaido Clash QTE tuning constants.
+const RONIN_CLOSE_SPAM_RANGE = 3.0;
+const RONIN_CLOSE_SPAM_THRESHOLD = 3;
+const RONIN_ANTI_SPAM_COOLDOWN = 8.0;
+const RONIN_SHADOW_STEP_OFFSET = 2.8;
+const RONIN_QTE_P1_HP_THRESHOLD = 0.72;
+const RONIN_QTE_P2_HP_THRESHOLD = 0.38;
+const RONIN_QTE_MAX_PER_FIGHT = 2;
+
 // Boss 4 (Spire Vanguard) Sky-Joust & Sun-Clock tuning constants.
 const SKY_JOUST_ASCENT_TIME = 0.35;
 const SKY_JOUST_ASCENT_HEIGHT = 14.0;
@@ -474,6 +523,14 @@ export class BossController {
   private danmakuAimedAccum = 0;
   private danmakuBaseAngle = 0;
 
+  // Boss 3 (The Ronin) anti-spam Shadow-Step & slow-motion Iaido Clash QTE trackers (zero allocations).
+  private closeSpamHits = 0;
+  private closeSpamDecayTimer = 0;
+  private antiSpamCooldown = 0;
+  private qteUsedP1 = false;
+  private qteUsedP2 = false;
+  private qteUsedCount = 0;
+
   constructor(def: BossArchetypeDef, seed = 1337) {
     this.def = def;
     this.rngState = (seed ^ 0x9e3779b9) >>> 0;
@@ -529,7 +586,9 @@ export class BossController {
 
   public get isInvulnerable(): boolean {
     if (this.state === 'phase_shift') return true;
+    if (this.state === 'qte_clash') return true;
     if (this.isCloneVanishing) return true;
+    if (this.isShadowStepVanishing) return true;
     if (this.state === 'active' && this.activeMove?.attackKind === 'sky_joust' && this.skyJoustStage < 3) {
       return true;
     }
@@ -539,6 +598,31 @@ export class BossController {
   /** True during Blind Gardener's 0.22s ash-puff vanish windup before clones appear. */
   public get isCloneVanishing(): boolean {
     return this.state === 'windup' && this.activeMove?.attackKind === 'clone_ambush';
+  }
+
+  /** True during The Ronin's 0.22s crimson-white slash vanish before teleporting behind the player. */
+  public get isShadowStepVanishing(): boolean {
+    return this.state === 'windup' && this.activeMove?.attackKind === 'shadow_step_ambush';
+  }
+
+  /** True while The Ronin is locked in a slow-motion Iaido Clash QTE with the player. */
+  public get isInQteClash(): boolean {
+    return this.state === 'qte_clash';
+  }
+
+  /** True when executing The Ronin's 0.44s Electric Cyan parryable backstab draw-cut after Shadow-Step. */
+  public get isCurrentMoveBackstabGlint(): boolean {
+    return this.activeMove?.isBackstabGlint === true;
+  }
+
+  /** True when anti-spam cooldown is ready so close-range spam reaches the 3-hit Shadow-Step / QTE trigger. */
+  public get canTriggerRoninAntiSpam(): boolean {
+    return this.def.id === 'ronin' && this.antiSpamCooldown <= 0;
+  }
+
+  /** Current consecutive close-range (`< 3.0`u) melee hits tracked against The Ronin. */
+  public get roninCloseSpamHits(): number {
+    return this.closeSpamHits;
   }
 
   /** Vertical elevation offset above ground (used by Spire Vanguard's Sky-Joust & Sun-Clock leap). */
@@ -862,6 +946,140 @@ export class BossController {
     return true;
   }
 
+  /**
+   * Track consecutive close-range (`< 3.0`u) player melee hits on The Ronin (`closeSpamHits`)
+   * and trigger either the slow-motion Iaido Clash QTE (once in P1 below 72% HP, once in P2
+   * below 38% HP, max 2 per fight) OR an immediate behind-the-player `shadow_step_ambush`
+   * once `closeSpamHits >= 3`, gated by an `8.0s` internal cooldown.
+   */
+  public recordRoninCloseHit(
+    enemy: Enemy,
+    dist: number,
+    ctx: BossCombatContext,
+  ): 'none' | 'shadow_step' | 'qte_clash' {
+    if (this.def.id !== 'ronin') return 'none';
+    if (
+      this.state === 'stagger' ||
+      this.state === 'phase_shift' ||
+      this.state === 'qte_clash' ||
+      this.isInStandoff ||
+      this.inPunishWindow ||
+      this.isShadowStepVanishing ||
+      enemy.hp <= 0
+    ) {
+      return 'none';
+    }
+
+    const hpRatio = enemy.maxHp > 0 ? enemy.hp / enemy.maxHp : 1;
+    const canQteP1 =
+      this.phaseIndex === 0 && !this.qteUsedP1 && hpRatio <= RONIN_QTE_P1_HP_THRESHOLD;
+    const canQteP2 =
+      this.phaseIndex >= 1 && !this.qteUsedP2 && hpRatio <= RONIN_QTE_P2_HP_THRESHOLD;
+    const qteEligible =
+      this.qteUsedCount < RONIN_QTE_MAX_PER_FIGHT && (canQteP1 || canQteP2);
+
+    if (dist < RONIN_CLOSE_SPAM_RANGE) {
+      this.closeSpamHits += 1;
+      this.closeSpamDecayTimer = 2.6;
+    }
+
+    // Trigger slow-motion Iaido Clash QTE on a close-range exchange once HP crosses threshold
+    // (or immediately when player hits closeSpamHits >= 3 while QTE is eligible).
+    if (qteEligible && this.antiSpamCooldown <= 0 && dist < 3.4) {
+      if (canQteP1) this.qteUsedP1 = true;
+      if (canQteP2) this.qteUsedP2 = true;
+      this.qteUsedCount += 1;
+      this.closeSpamHits = 0;
+      this.closeSpamDecayTimer = 0;
+      this.antiSpamCooldown = RONIN_ANTI_SPAM_COOLDOWN;
+      this.enterQteClash(enemy);
+      return 'qte_clash';
+    }
+
+    // Anti-spam trigger: 3+ consecutive melee hits while hugging < 3.0u forces an immediate Shadow-Step behind player!
+    if (this.closeSpamHits >= RONIN_CLOSE_SPAM_THRESHOLD && this.antiSpamCooldown <= 0) {
+      this.closeSpamHits = 0;
+      this.closeSpamDecayTimer = 0;
+      this.antiSpamCooldown = RONIN_ANTI_SPAM_COOLDOWN;
+      const dx = ctx.playerX - enemy.x;
+      const dz = ctx.playerZ - enemy.y;
+      const d = Math.hypot(dx, dz);
+      const nx = d > 0.0001 ? dx / d : 0;
+      const nz = d > 0.0001 ? dz / d : 1;
+      const shadowMove = this.findMoveById('rn_shadow_step_ambush') ?? BOSS_RONIN_SHADOW_STEP_MOVE;
+      this.startMoveWindup(shadowMove, enemy, nx, nz, 1.0, ctx, false);
+      return 'shadow_step';
+    }
+
+    return 'none';
+  }
+
+  /** Lock the Ronin into the crossed-blade slow-motion Iaido Clash QTE stance. */
+  public enterQteClash(enemy: Enemy): void {
+    this.state = 'qte_clash';
+    this.stateDuration = 1.6;
+    this.stateTimer = 1.6;
+    this.activeMove = null;
+    this.activeMoveHitRadius = 0;
+    this.moveFired = false;
+    this.moveHitConsumed = true;
+    this.inPunishWindow = false;
+    this.multiBeamRemaining = 0;
+    this.meteorRemaining = 0;
+    this.danmakuWaveRemaining = 0;
+    this.airHeight = 0;
+    enemy.state = 'telegraph';
+    enemy.stateTimer = 1.6;
+    enemy.telegraphDuration = 1.6;
+    enemy.attackHitRadius = 0;
+    enemy.vx = 0;
+    enemy.vy = 0;
+    enemy.kbx = 0;
+    enemy.kby = 0;
+  }
+
+  /** QTE Success: instant heavy posture break (`1.6s` Stagger) + clean punish opening. */
+  public resolveQteClashSuccess(
+    enemy: Enemy,
+    playerX: number,
+    playerZ: number,
+    ctx: BossCombatContext,
+  ): void {
+    if (this.state === 'qte_clash') {
+      this.state = 'chase';
+    }
+    this.posture = this.def.maxPosture;
+    this.addPostureDamage(this.def.maxPosture, enemy, playerX, playerZ, ctx);
+  }
+
+  /** QTE Failure/Timeout: Ronin wins the lock and settles into a brief post-slash recovery. */
+  public resolveQteClashFailure(enemy: Enemy): void {
+    if (this.state !== 'qte_clash') return;
+    this.state = 'recovery';
+    this.inPunishWindow = false;
+    this.stateDuration = 0.62;
+    this.stateTimer = 0.62;
+    this.activeMove = null;
+    this.activeMoveHitRadius = 0;
+    this.moveHitConsumed = true;
+    enemy.state = 'recover';
+    enemy.stateTimer = 0.62;
+    enemy.attackHitRadius = 0;
+    enemy.vx = 0;
+    enemy.vy = 0;
+  }
+
+  /** Cleanly exit QTE lock if interrupted by pause, death, or level reload. */
+  public cancelQteClash(enemy: Enemy): void {
+    if (this.state !== 'qte_clash') return;
+    this.state = 'chase';
+    this.stateTimer = 0;
+    this.stateDuration = 0;
+    enemy.state = 'chase';
+    enemy.vx = 0;
+    enemy.vy = 0;
+  }
+
   /** Notify Boss 4 (Spire Vanguard) / Boss 5 (Pale Sovereign) that its Sun-Banner was destroyed so its respawn cooldown begins. */
   public notifySunBannerDestroyed(): void {
     this.sunBannerCooldown =
@@ -947,6 +1165,12 @@ export class BossController {
     this.danmakuWaveIndex = 0;
     this.danmakuAimedAccum = 0;
     this.danmakuBaseAngle = 0;
+    this.closeSpamHits = 0;
+    this.closeSpamDecayTimer = 0;
+    this.antiSpamCooldown = 0;
+    this.qteUsedP1 = false;
+    this.qteUsedP2 = false;
+    this.qteUsedCount = 0;
   }
 
   /**
@@ -963,8 +1187,15 @@ export class BossController {
   ): boolean {
     const wasSkyJoust = this.activeMove?.attackKind === 'sky_joust';
     const wasCounterRiposte = this.activeMove?.isCounterRiposte === true;
+    const wasAoeSlash = this.activeMove?.attackKind === 'aoe_slash';
+    const wasBackstab = this.activeMove?.isBackstabGlint === true;
     this.moveHitConsumed = true;
     enemy.attackHitRadius = 0;
+
+    if (wasAoeSlash) {
+      // Parrying the electric-cyan core of Crimson Domain Cleave neutralizes its ground detonation!
+      ctx?.hazardPool.cancelGroundCirclesNear(enemy.x, enemy.y, 2.4);
+    }
 
     if (wasSkyJoust) {
       // Anti-air Sky-Joust parry: slam Vanguard into flagstones, shatter Sun-Banner, instant Posture Break (1.6s Stagger)!
@@ -975,9 +1206,10 @@ export class BossController {
       return this.addPostureDamage(this.def.maxPosture, enemy, sourceX, sourceZ, ctx);
     }
 
-    const basePosture = wasCounterRiposte
-      ? Math.max(this.meleeParryPostureDamage, Math.ceil(this.def.maxPosture * 0.58))
-      : this.meleeParryPostureDamage;
+    const basePosture =
+      wasCounterRiposte || wasAoeSlash || wasBackstab
+        ? Math.max(this.meleeParryPostureDamage, Math.ceil(this.def.maxPosture * 0.58))
+        : this.meleeParryPostureDamage;
     const effectivePosture = Math.max(postureAmount, basePosture);
     const broke = this.addPostureDamage(effectivePosture, enemy, sourceX, sourceZ, ctx);
     if (!broke) {
@@ -1076,14 +1308,23 @@ export class BossController {
       out.progress = u;
       return;
     }
+    if (this.state === 'qte_clash') {
+      // Locked crossed-blade stance facing the player during slow-motion Iaido Clash QTE.
+      out.state = 'parry';
+      out.progress = 0.5;
+      return;
+    }
 
     const kind = this.activeMove?.attackKind;
     const isRoninFlowKind =
-      this.def.id === 'ronin' && (kind === 'arc' || kind === 'dash_slash');
+      this.def.id === 'ronin' && (kind === 'arc' || kind === 'dash_slash' || kind === 'aoe_slash');
     if (this.state === 'windup') {
       if (isRoninFlowKind) {
         out.state = 'ronin_flow';
         out.progress = u * 0.25;
+      } else if (kind === 'shadow_step_ambush') {
+        out.state = 'dash';
+        out.progress = u;
       } else if (kind === 'pushback_pulse') {
         out.state = 'phase_shift';
         out.progress = u * 0.35;
@@ -1135,9 +1376,12 @@ export class BossController {
 
     if (this.state === 'active') {
       if (isRoninFlowKind) {
-        // Sweeps smoothly across 0.25..0.70 with torso 15% phase lead so u = 0.50 is exact zenith!
+        // Sweeps smoothly across 0.25..0.68 full carry-through arc so u = 0.50 is exact zenith!
         out.state = 'ronin_flow';
-        out.progress = 0.25 + u * 0.45;
+        out.progress = 0.25 + u * 0.43;
+      } else if (kind === 'shadow_step_ambush') {
+        out.state = 'dash';
+        out.progress = u;
       } else if (kind === 'pushback_pulse') {
         out.state = 'phase_shift';
         out.progress = 0.35 + u * 0.65;
@@ -1210,9 +1454,9 @@ export class BossController {
         out.state = 'punish_recover';
         out.progress = u;
       } else if (this.lastMoveAnimKind === 'ronin_flow') {
-        // Smooth follow-through deceleration (0.70..1.00) back into composed guard instead of snapping!
+        // Smooth follow-through settle (0.68..1.00: 45% inertial hold + 55% guard relax) instead of snapping!
         out.state = 'ronin_flow';
-        out.progress = 0.70 + u * 0.30;
+        out.progress = 0.68 + u * 0.32;
       } else if (this.lastMoveAnimKind === 'slash') {
         out.state = 'slash';
         out.progress = 0.54 + u * 0.46;
@@ -1252,6 +1496,7 @@ export class BossController {
     if (
       nextPhaseIdx < this.def.phases.length &&
       this.state !== 'phase_shift' &&
+      this.state !== 'qte_clash' &&
       this.state !== 'standoff' &&
       this.state !== 'ready_beat'
     ) {
@@ -1280,6 +1525,15 @@ export class BossController {
     }
     if (this.sunBannerCooldown > 0) {
       this.sunBannerCooldown = Math.max(0, this.sunBannerCooldown - dt);
+    }
+    if (this.antiSpamCooldown > 0) {
+      this.antiSpamCooldown = Math.max(0, this.antiSpamCooldown - dt);
+    }
+    if (this.closeSpamDecayTimer > 0) {
+      this.closeSpamDecayTimer = Math.max(0, this.closeSpamDecayTimer - dt);
+      if (this.closeSpamDecayTimer <= 0) {
+        this.closeSpamHits = 0;
+      }
     }
     this.hasActiveClones = ctx.hasActiveBlightClones?.() === true;
 
@@ -1418,6 +1672,19 @@ export class BossController {
           this.state = 'chase';
           enemy.state = 'chase';
         }
+        break;
+      }
+
+      case 'qte_clash': {
+        // Engine drives real-time QTE resolution & slow-motion simDt; boss holds blade-lock stance.
+        enemy.vx = 0;
+        enemy.vy = 0;
+        enemy.kbx = 0;
+        enemy.kby = 0;
+        enemy.attackHitRadius = 0;
+        enemy.state = 'telegraph';
+        this.aimDirX = nx;
+        this.aimDirZ = nz;
         break;
       }
 
@@ -1755,6 +2022,8 @@ export class BossController {
     this.kitingTimer = 0;
     this.closeRangeTimer = 0;
     this.consecutiveMeleeCount = 0;
+    this.closeSpamHits = 0;
+    this.closeSpamDecayTimer = 0;
     this.postSpacingBias = 'none';
     this.pendingFlaskPunish = false;
     this.airHeight = 0;
@@ -1833,7 +2102,15 @@ export class BossController {
     ctx: BossCombatContext,
     isChained: boolean,
   ): void {
-    const windup = Math.max(0.16, move.windup / rateMult);
+    // Keep fixed crisp timings on Shadow-Step vanish (0.22s), backstab draw-cut (0.44s),
+    // and massive slower Crimson Domain Cleave (~1.25-1.35s) regardless of phase speed-up.
+    const effectiveRate =
+      move.attackKind === 'shadow_step_ambush' || move.isBackstabGlint
+        ? 1.0
+        : move.attackKind === 'aoe_slash'
+          ? Math.min(1.04, rateMult)
+          : rateMult;
+    const windup = Math.max(0.16, move.windup / effectiveRate);
     this.activeMove = move;
     this.activeMoveHitRadius = 0;
     this.moveFired = false;
@@ -1851,16 +2128,20 @@ export class BossController {
 
     // Track universal continuous chained swordplay direction & zero-snap transition continuity across ALL 5 bosses.
     const isMeleeSwing =
-      move.attackKind === 'arc' || move.attackKind === 'dash_slash' || move.attackKind === 'thrust';
+      move.attackKind === 'arc' ||
+      move.attackKind === 'dash_slash' ||
+      move.attackKind === 'thrust' ||
+      move.attackKind === 'aoe_slash';
     const prevWasMelee =
       this.lastMoveAnimKind === 'ronin_flow' ||
       this.lastMoveAnimKind === 'slash' ||
       this.lastMoveAnimKind === 'thrust';
     if (isMeleeSwing) {
-      if (isChained && prevWasMelee) {
+      if ((isChained || this.consecutiveMeleeCount > 0) && prevWasMelee) {
+        // Alternate direction directly from the previous carry-through (+110° -> -110°) on chained & follow-up strikes!
         this.swingDir = this.swingDir === 1 ? -1 : 1;
-        this.comboChainIndex += 1;
-        this.isChainedTransition = true;
+        this.comboChainIndex = isChained ? this.comboChainIndex + 1 : 0;
+        this.isChainedTransition = isChained;
       } else {
         this.swingDir = 1;
         this.comboChainIndex = 0;
@@ -1890,8 +2171,20 @@ export class BossController {
     enemy.attackHitRadius = 0;
     enemy.vx = 0;
     enemy.vy = 0;
-    enemy.kbx = move.attackKind === 'sun_clock' ? 0 : -nx * 2.8;
-    enemy.kby = move.attackKind === 'sun_clock' ? 0 : -nz * 2.8;
+    enemy.kbx =
+      move.attackKind === 'sun_clock' ||
+      move.attackKind === 'shadow_step_ambush' ||
+      move.isBackstabGlint ||
+      move.attackKind === 'aoe_slash'
+        ? 0
+        : -nx * 2.8;
+    enemy.kby =
+      move.attackKind === 'sun_clock' ||
+      move.attackKind === 'shadow_step_ambush' ||
+      move.isBackstabGlint ||
+      move.attackKind === 'aoe_slash'
+        ? 0
+        : -nz * 2.8;
 
     if (move.attackKind === 'clone_ambush') {
       // Clear any previous clones and emit a 0.22s ash-puff vanish cloud.
@@ -1899,6 +2192,28 @@ export class BossController {
       ctx.onCloneVanishPuff?.(enemy.x, enemy.y);
       enemy.kbx = 0;
       enemy.kby = 0;
+    } else if (move.attackKind === 'shadow_step_ambush') {
+      // Dissolve in a crimson-white slash afterimage (invulnerable for 0.22s).
+      ctx.onShadowStepVanish?.(enemy.x, enemy.y);
+    } else if (move.isBackstabGlint) {
+      // Materialized behind the player: crisp audio chime + bright Electric Cyan parryable glint!
+      ctx.onRoninBackstabChime?.(enemy.x, enemy.y);
+    } else if (move.attackKind === 'aoe_slash') {
+      // Crimson Domain Cleave: massive slower circular ground zone telegraphing for ~1.3s
+      // (detonates +0.12s into active so parrying the cyan core at zenith cancels the detonation!).
+      const aoeR =
+        this.phaseIndex >= 1 && move.aoeRadiusP2 !== undefined
+          ? move.aoeRadiusP2
+          : (move.aoeRadius ?? 8.2);
+      ctx.hazardPool.spawnGroundCircle(
+        enemy.x,
+        enemy.y,
+        aoeR,
+        windup + 0.12,
+        0.34,
+        move.damage ?? enemy.damageOverride ?? 28,
+        UNPARRYABLE_CRIMSON_HEX,
+      );
     } else if (move.attackKind === 'sun_clock') {
       // Snapshot takeoff position for the center-arena leap arc.
       this.sunClockStartX = enemy.x;
@@ -1940,8 +2255,13 @@ export class BossController {
           ? (move.flurryCountP2 ?? move.beamCount ?? 7)
           : (move.flurryCountP1 ?? move.beamCount ?? 5),
       );
-      const interval = Math.max(0.08, move.flurryInterval ?? move.beamInterval ?? 0.11);
-      activeDur = Math.max(move.active, (count - 1) * interval + 0.14);
+      const interval = Math.max(
+        0.08,
+        this.phaseIndex >= 1
+          ? (move.flurryIntervalP2 ?? move.flurryInterval ?? move.beamInterval ?? 0.16)
+          : (move.flurryInterval ?? move.beamInterval ?? 0.11),
+      );
+      activeDur = Math.max(move.active, (count - 1) * interval + 0.16);
     } else if (move.attackKind === 'double_spiral' || move.attackKind === 'curving_ribbons') {
       // Preserve full authored spiral / curving ribbon barrage duration (e.g. 2.6s Dawn Ribbon Vortex).
       activeDur = Math.max(0.6, move.active);
@@ -2005,6 +2325,83 @@ export class BossController {
 
     const aimAngle = Math.atan2(nz, nx);
     const dmg = move.damage ?? enemy.damageOverride ?? 22;
+
+    if (move.attackKind === 'shadow_step_ambush') {
+      enemy.vx = 0;
+      enemy.vy = 0;
+      enemy.kbx = 0;
+      enemy.kby = 0;
+      if (!this.moveFired) {
+        this.moveFired = true;
+        // Compute player facing vector from live aim direction (fallback to boss->player heading).
+        const rawFx = ctx.playerAimX ?? nx;
+        const rawFz = ctx.playerAimZ ?? nz;
+        const fLen = Math.hypot(rawFx, rawFz);
+        const fx = fLen > 0.001 ? rawFx / fLen : nx;
+        const fz = fLen > 0.001 ? rawFz / fLen : nz;
+
+        // Place Ronin cleanly 2.8 units behind the player's current facing direction.
+        let tx = ctx.playerX - fx * RONIN_SHADOW_STEP_OFFSET;
+        let tz = ctx.playerZ - fz * RONIN_SHADOW_STEP_OFFSET;
+
+        // Clamp strictly inside the boss arena radius so he can never teleport out of bounds.
+        const maxR = Math.max(5.0, this.arenaRadius - 1.4);
+        const offX = tx - this.arenaX;
+        const offZ = tz - this.arenaZ;
+        const offD = Math.hypot(offX, offZ);
+        if (offD > maxR && offD > 0.0001) {
+          const s = maxR / offD;
+          tx = this.arenaX + offX * s;
+          tz = this.arenaZ + offZ * s;
+        }
+
+        if (ctx.onShadowStepTeleport) {
+          ctx.onShadowStepTeleport(enemy, tx, tz);
+        } else {
+          enemy.x = tx;
+          enemy.y = tz;
+        }
+
+        // Re-clamp after collision resolution so Ronin always remains inside the clearing.
+        const postOffX = enemy.x - this.arenaX;
+        const postOffZ = enemy.y - this.arenaZ;
+        const postOffD = Math.hypot(postOffX, postOffZ);
+        if (postOffD > maxR && postOffD > 0.0001) {
+          const s = maxR / postOffD;
+          enemy.x = this.arenaX + postOffX * s;
+          enemy.y = this.arenaZ + postOffZ * s;
+        }
+      }
+      // Snap straight into the chained 0.44s Electric Cyan parryable backstab draw-cut!
+      this.stateTimer = 0.01;
+      return;
+    }
+
+    if (move.attackKind === 'aoe_slash') {
+      // Crimson Domain Cleave: sweeping Parryable Electric Cyan core + massive expanding crimson ring!
+      const roninP2ReachMult = this.def.id === 'ronin' && this.phaseIndex >= 1 ? 1.25 : 1.0;
+      this.activeMoveHitRadius = (move.hitRadius ?? 3.15) * roninP2ReachMult;
+      this.lastMoveAnimKind = 'ronin_flow';
+      enemy.vx = 0;
+      enemy.vy = 0;
+      if (!this.moveFired) {
+        this.moveFired = true;
+        const aoeR =
+          this.phaseIndex >= 1 && move.aoeRadiusP2 !== undefined
+            ? move.aoeRadiusP2
+            : (move.aoeRadius ?? 8.2);
+        ctx.hazardPool.spawnShockwaveRing(
+          enemy.x,
+          enemy.y,
+          Math.max(aoeR + 0.4, move.ringMaxRadius ?? 8.8),
+          11.2,
+          0.88,
+          Math.round(dmg * 0.85),
+          UNPARRYABLE_CRIMSON_HEX,
+        );
+      }
+      return;
+    }
 
     if (move.attackKind === 'clone_ambush') {
       enemy.vx = 0;
@@ -2362,7 +2759,12 @@ export class BossController {
           ? (move.flurryCountP2 ?? move.beamCount ?? 7)
           : (move.flurryCountP1 ?? move.beamCount ?? 5),
       );
-      const interval = Math.max(0.08, move.flurryInterval ?? move.beamInterval ?? 0.11);
+      const interval = Math.max(
+        0.08,
+        this.phaseIndex >= 1
+          ? (move.flurryIntervalP2 ?? move.flurryInterval ?? move.beamInterval ?? 0.16)
+          : (move.flurryInterval ?? move.beamInterval ?? 0.11),
+      );
       this.multiBeamRemaining = count;
       this.multiBeamStamped = 0;
       this.multiBeamAccum = interval;
@@ -2727,10 +3129,19 @@ export class BossController {
   ): void {
     if (this.multiBeamRemaining <= 0) return;
     const isRoninP2 = this.def.id === 'ronin' && this.phaseIndex >= 1;
-    const interval = Math.max(0.08, move.flurryInterval ?? move.beamInterval ?? 0.11);
-    const telegraph = move.beamTelegraphTime ?? 0.92;
-    const width = isRoninP2 ? Math.max(move.beamWidth ?? 0.38, 0.48) : (move.beamWidth ?? 0.38);
-    const length = isRoninP2 ? Math.max(move.beamLength ?? 18.0, 24.5) : (move.beamLength ?? 18.0);
+    const interval = Math.max(
+      0.08,
+      isRoninP2
+        ? (move.flurryIntervalP2 ?? move.flurryInterval ?? move.beamInterval ?? 0.16)
+        : (move.flurryInterval ?? move.beamInterval ?? 0.11),
+    );
+    const telegraph = isRoninP2
+      ? (move.flurryTelegraphP2 ?? move.beamTelegraphTime ?? 1.28)
+      : (move.beamTelegraphTime ?? 1.00);
+    const width = isRoninP2
+      ? (move.flurryWidthP2 ?? Math.max(move.beamWidth ?? 0.44, 0.84))
+      : (move.beamWidth ?? 0.44);
+    const length = isRoninP2 ? Math.max(move.beamLength ?? 19.5, 25.5) : (move.beamLength ?? 19.5);
     const dmg = move.damage ?? enemy.damageOverride ?? 20;
     const colorHex = UNPARRYABLE_CRIMSON_HEX;
 
@@ -2772,7 +3183,7 @@ export class BossController {
       const dirX = Math.cos(slashAng);
       const dirZ = Math.sin(slashAng);
 
-      const flankScale = isRoninP2 ? 1.42 : 1.0;
+      const flankScale = isRoninP2 ? 1.52 : 1.0;
       let centerX = ctx.playerX;
       let centerZ = ctx.playerZ;
       if (idx === 0) {
@@ -2815,10 +3226,23 @@ export class BossController {
         width,
         length,
         telegraph,
-        0.16,
+        isRoninP2 ? 0.22 : 0.16,
         dmg,
         colorHex,
       );
+
+      // Phase 2 Horizon Sever: stamp wide, slower crimson detonation zones on alternate rhythmic beats!
+      if (isRoninP2 && move.horizonGroundRadius && move.horizonGroundRadius > 0 && idx % 2 === 0) {
+        ctx.hazardPool.spawnGroundCircle(
+          centerX,
+          centerZ,
+          move.horizonGroundRadius,
+          telegraph + 0.06,
+          0.26,
+          dmg,
+          colorHex,
+        );
+      }
     }
   }
 

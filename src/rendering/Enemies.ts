@@ -364,7 +364,8 @@ export function createHollowSentinelModel(): THREE.Group {
     torsoWidth: 1.34,
     waistWidth: 1.24,
     hunchPitch: 0.26,
-    clothColor: 0x14181f,
+    clothColor: 0x161b26,
+    capeSheenColor: 0x3e546e,
     armorColor: 0x9aa8ba,
     bladeColor: 0x66c2ff, // Cold glacial frost-blue notched greatsword (#66c2ff)
     eyeGlintColor: 0x66c2ff,
@@ -397,7 +398,8 @@ export function createBlindGardenerModel(): THREE.Group {
     torsoWidth: 0.78,
     waistWidth: 0.72,
     hunchPitch: 0.20,
-    clothColor: 0x161b18,
+    clothColor: 0x171f1a,
+    capeSheenColor: 0x3b5946,
     armorColor: 0xb8c7b0,
     accentColor: 0x4b7054,
     bladeColor: 0x5cf29c, // Eerie jade-emerald twin crescent shears (#5cf29c)
@@ -430,7 +432,8 @@ export function createRoninBossModel(): THREE.Group {
     torsoWidth: 0.96,
     waistWidth: 0.88,
     hunchPitch: 0.04,
-    clothColor: 0x12141a,
+    clothColor: 0x1c141a,
+    capeSheenColor: 0x682e36,
     armorColor: 0xd8c2a8,
     accentColor: 0xb83232,
     bladeColor: 0xff6b4a, // Elongated curved crimson-amber odachi (#ff6b4a)
@@ -463,7 +466,8 @@ export function createSpireVanguardModel(): THREE.Group {
     torsoWidth: 1.06,
     waistWidth: 0.88,
     hunchPitch: 0.0,
-    clothColor: 0x1a1f2a,
+    clothColor: 0x1d2138,
+    capeSheenColor: 0x585282,
     armorColor: 0xf0e2be,
     accentColor: 0xffd25a,
     bladeColor: 0xffe066,     // Morning-gold winged celestial sun-spear (#ffe066)
@@ -500,7 +504,8 @@ export function createPaleSovereignModel(): THREE.Group {
     torsoWidth: 1.18,
     waistWidth: 1.02,
     hunchPitch: 0.0,
-    clothColor: 0x1c1a18,
+    clothColor: 0x261c2e,
+    capeSheenColor: 0x6e587a,
     armorColor: 0xfff0c2,
     accentColor: 0xfff0c2,
     bladeColor: 0xfff2b2,     // Solar-ivory blade (#fff2b2)

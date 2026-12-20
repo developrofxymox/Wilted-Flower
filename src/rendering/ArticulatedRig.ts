@@ -1,5 +1,22 @@
 import * as THREE from 'three';
-import { applyV2SurfacePatch, untrackV2Materials } from './ProceduralNormals';
+import {
+  applyV2SurfacePatch,
+  untrackV2Materials,
+  type CapeAnimUniformRefs,
+  type CharMaterialKind,
+} from './ProceduralNormals';
+import {
+  applyRibbedLeatherShader,
+  applyVelvetClothShader,
+  createSculptedDrapeCapeGeometry,
+  createVelvetClothUniforms,
+  toCapeAnimRefs,
+  type BodyHeadVariant,
+  type BodyLowerVariant,
+  type BodyShoulderVariant,
+  type CharacterBodyConfig,
+  type VelvetClothUniforms,
+} from './Characters';
 
 export type RigAnimationState =
   | 'idle'
@@ -66,9 +83,11 @@ export interface RigStyleConfig {
   waistWidth?: number;
   /** Optional resting forward torso hunch in radians (e.g. hunched husks). */
   hunchPitch?: number;
-  /** Matte dark under-cloth / tunic / cloak hex color (default #131820). */
+  /** Matte dark under-cloth / tunic / cloak hex color (default #241f3d). */
   clothColor: number;
-  /** Bright metallic trim / pauldrons / visor / blade hex color (default #b8c8dc). */
+  /** Optional velvet rim & lower-hem sheen hex color (defaults to a cool-slate tint derived from clothColor). */
+  capeSheenColor?: number;
+  /** Bright metallic trim / pauldrons / visor / blade hex color (default #d0dff2). */
   armorColor: number;
   /** Optional accent belt/sash/emissive trim hex color (e.g. Ronin crimson sash or Sovereign pale gold). */
   accentColor?: number;
@@ -106,6 +125,8 @@ export interface RigStyleConfig {
   staffHaloColor?: number;
   /** Optional royal front/back tabard accent trim on pelvis (e.g. Colonnade Lancer). */
   tabardTrim?: boolean;
+  /** Pre-build all modular Body Maker head/shoulder/lower-body variants for live zero-alloc customization. */
+  enableModularBody?: boolean;
 }
 
 /** Crisp moonlit cyan-white edge tint for the player's blade (#9cecff). */
@@ -118,8 +139,9 @@ export const PLAYER_TRAVELER_RIG_STYLE: Readonly<RigStyleConfig> = {
   shoulderWidth: 0.27,
   torsoWidth: 1.04,
   waistWidth: 0.84,
-  clothColor: 0x131820,
-  armorColor: 0xb8c8dc,
+  clothColor: 0x241f3d,
+  capeSheenColor: 0x4a4470,
+  armorColor: 0xd0dff2,
   accentColor: 0x627c98,
   bladeColor: PLAYER_BLADE_COLOR,
   headStyle: 'hood_visor',
@@ -231,6 +253,10 @@ interface SharedRigGeometries {
   cloakUpper: THREE.BufferGeometry;
   cloakMid: THREE.BufferGeometry;
   cloakLower: THREE.BufferGeometry;
+  sculptedCape: THREE.BufferGeometry;
+  sculptedTatteredCape: THREE.BufferGeometry;
+  sculptedBannerCape: THREE.BufferGeometry;
+  sculptedSplitCape: THREE.BufferGeometry;
   cloakClasp: THREE.BufferGeometry;
   lanternCap: THREE.BufferGeometry;
   lanternCore: THREE.BufferGeometry;
@@ -1058,6 +1084,38 @@ function getSharedRigGeometries(): SharedRigGeometries {
     cloakUpper: createTaperedPanel(0.42, 0.48, 0.34, 0.045),
     cloakMid: createTaperedPanel(0.48, 0.56, 0.36, 0.042),
     cloakLower: createTaperedPanel(0.56, 0.64, 0.36, 0.038),
+    sculptedCape: createSculptedDrapeCapeGeometry({
+      widthSegs: 14,
+      heightSegs: 12,
+      topHalfW: 0.21,
+      botHalfW: 0.40,
+      length: 1.04,
+      scallopStyle: 'smooth',
+    }),
+    sculptedTatteredCape: createSculptedDrapeCapeGeometry({
+      widthSegs: 14,
+      heightSegs: 12,
+      topHalfW: 0.24,
+      botHalfW: 0.45,
+      length: 1.08,
+      scallopStyle: 'tattered',
+    }),
+    sculptedBannerCape: createSculptedDrapeCapeGeometry({
+      widthSegs: 14,
+      heightSegs: 12,
+      topHalfW: 0.19,
+      botHalfW: 0.35,
+      length: 1.12,
+      scallopStyle: 'banner',
+    }),
+    sculptedSplitCape: createSculptedDrapeCapeGeometry({
+      widthSegs: 14,
+      heightSegs: 12,
+      topHalfW: 0.125,
+      botHalfW: 0.235,
+      length: 1.05,
+      scallopStyle: 'smooth',
+    }),
     cloakClasp: createShiftedGeo(new THREE.BoxGeometry(0.14, 0.06, 0.06), 0, -0.02, 0.02),
     lanternCap: createShiftedGeo(new THREE.CylinderGeometry(0.048, 0.065, 0.055, 6), 0, 0, 0),
     lanternCore: new THREE.DodecahedronGeometry(0.064, 0),
@@ -1197,20 +1255,39 @@ function getSharedRigGeometries(): SharedRigGeometries {
 // ============================================================================
 
 /**
- * Inject a soft highlight shoulder on character materials so metallic silver trim
- * (#b8c8dc) gleams crisply at 2x ASCII density without popping into harsh white.
+ * Inject directional 3D rim shading, per-part material contrast (brighter metallic
+ * shoulders/helm/blade vs. darker layered cloak/under-tunic), and a soft highlight shoulder
+ * so every character on `charRT` reads with crisp 3D volume instead of a flat cutout.
  */
-function applyCharacterSpecularShoulder(mat: THREE.MeshPhongMaterial): void {
+function applyCharacterSpecularShoulder(
+  mat: THREE.MeshPhongMaterial,
+  isArmor: boolean,
+  rimBrightnessUniform: { value: number },
+): void {
   const prevCompile = mat.onBeforeCompile;
   const prevKey = mat.customProgramCacheKey;
-  mat.customProgramCacheKey = () => `${prevKey.call(mat)}|v22-char-shoulder`;
+  const roleTag = isArmor ? 'armor' : 'cloth';
+  mat.customProgramCacheKey = () => `${prevKey.call(mat)}|v24-char-rim-${roleTag}`;
   mat.onBeforeCompile = (shader, renderer) => {
     prevCompile.call(mat, shader, renderer);
+    shader.uniforms.uCharRimBrightness = rimBrightnessUniform;
+    if (!shader.fragmentShader.includes('uniform float uCharRimBrightness;')) {
+      shader.fragmentShader = `uniform float uCharRimBrightness;\n${shader.fragmentShader}`;
+    }
+    const rimStrength = isArmor ? '0.36' : '0.13';
+    const contrastMul = isArmor ? '1.14' : '0.86';
+    const rimTint = isArmor ? 'vec3(0.84, 0.92, 1.0)' : 'vec3(0.46, 0.56, 0.72)';
     const snippet = `
       {
+        vec3 cNorm = normalize(normal);
+        vec3 cView = normalize(vViewPosition);
+        float cFresnel = pow(1.0 - max(dot(cNorm, cView), 0.0), 2.30);
+        float cTopBias = 0.52 + 0.48 * clamp(cNorm.y * 0.5 + 0.5, 0.0, 1.0);
+        outgoingLight *= ${contrastMul};
+        outgoingLight += ${rimTint} * (cFresnel * cTopBias * ${rimStrength} * uCharRimBrightness);
         float cLum = dot(max(outgoingLight, vec3(0.0)), vec3(0.299, 0.587, 0.114));
         if (cLum > 0.001) {
-          float capped = cLum / (1.0 + cLum * 0.38);
+          float capped = cLum / (1.0 + cLum * 0.36);
           outgoingLight *= min(1.0, capped / cLum);
         }
       }
@@ -1227,36 +1304,86 @@ function applyCharacterSpecularShoulder(mat: THREE.MeshPhongMaterial): void {
 
 function createRigMaterials(style: Readonly<RigStyleConfig>): {
   clothMat: THREE.MeshPhongMaterial;
+  capeMat: THREE.MeshPhongMaterial;
+  leatherMat: THREE.MeshPhongMaterial;
   armorMat: THREE.MeshPhongMaterial;
   lanternMat: THREE.MeshPhongMaterial | null;
+  rimBrightnessUniform: { value: number };
+  clothUniforms: VelvetClothUniforms;
+  capeAnimRefs: CapeAnimUniformRefs;
 } {
-  // 1. Matte dark under-cloth / cloak (#131820) for crisp dark silhouette framing.
+  const rimBrightnessUniform = { value: 1.0 };
+
+  const derivedSheenHex =
+    style.capeSheenColor ??
+    new THREE.Color(style.clothColor).lerp(new THREE.Color(0x524c78), 0.52).getHex();
+  const clothUniforms = createVelvetClothUniforms(derivedSheenHex, 0.55, 1.0, 1.15);
+  const capeAnimRefs = toCapeAnimRefs(clothUniforms);
+
+  // 1. Rich dark velvet / UV-wrapped woven cloth (hood, cowl, mantle, tunic — charMaskRT Green).
   const clothMat = new THREE.MeshPhongMaterial({
     color: style.clothColor,
-    specular: 0x2c3646,
-    shininess: 8,
+    specular: derivedSheenHex,
+    shininess: 14,
     flatShading: false,
+    side: THREE.DoubleSide,
   });
   applyV2SurfacePatch(clothMat, {
-    normalKind: 'armor',
-    normalScale: 0.65,
+    normalKind: null,
+    normalScale: 0.45,
     isCharacter: true,
+    charMaterialKind: 'cloth',
   });
-  applyCharacterSpecularShoulder(clothMat);
+  applyVelvetClothShader(clothMat, clothUniforms, false);
 
-  // 2. Brighter silver-steel trim / pauldrons / visor / blade (#b8c8dc) for clear 2x ASCII contrast.
+  // 1B. Sculpted vertex-animated drapery cape sharing the same velvet/knit uniforms (charMaskRT Green).
+  const capeMat = new THREE.MeshPhongMaterial({
+    color: style.clothColor,
+    specular: derivedSheenHex,
+    shininess: 16,
+    flatShading: false,
+    side: THREE.DoubleSide,
+  });
+  applyV2SurfacePatch(capeMat, {
+    normalKind: null,
+    normalScale: 0.45,
+    isCharacter: true,
+    charMaterialKind: 'cloth',
+  });
+  applyVelvetClothShader(capeMat, clothUniforms, true);
+
+  // 2. Sleek fitted dark ribbed leather for legs & boots (charMaskRT Blue).
+  const leatherColorHex = new THREE.Color(style.clothColor)
+    .lerp(new THREE.Color(0x161922), 0.62)
+    .getHex();
+  const leatherMat = new THREE.MeshPhongMaterial({
+    color: leatherColorHex,
+    specular: 0x7c8ca8,
+    shininess: 48,
+    flatShading: false,
+  });
+  applyV2SurfacePatch(leatherMat, {
+    normalKind: null,
+    normalScale: 0.55,
+    isCharacter: true,
+    charMaterialKind: 'leather',
+  });
+  applyRibbedLeatherShader(leatherMat, rimBrightnessUniform);
+
+  // 3. Gleaming silver-steel armor / helms / pauldrons / trim (charMaskRT Red -> Forged-Symbol ASCII).
   const armorMat = new THREE.MeshPhongMaterial({
     color: style.armorColor,
     specular: 0xd8e6f8,
-    shininess: 26,
+    shininess: 28,
     flatShading: false,
   });
   applyV2SurfacePatch(armorMat, {
     normalKind: 'armor',
     normalScale: 1.12,
     isCharacter: true,
+    charMaterialKind: 'metal',
   });
-  applyCharacterSpecularShoulder(armorMat);
+  applyCharacterSpecularShoulder(armorMat, true, rimBrightnessUniform);
 
   const lanternMat = style.hasHipLantern
     ? new THREE.MeshPhongMaterial({
@@ -1267,8 +1394,20 @@ function createRigMaterials(style: Readonly<RigStyleConfig>): {
         flatShading: false,
       })
     : null;
+  if (lanternMat) {
+    lanternMat.userData.charMaterialKind = 'metal' satisfies CharMaterialKind;
+  }
 
-  return { clothMat, armorMat, lanternMat };
+  return {
+    clothMat,
+    capeMat,
+    leatherMat,
+    armorMat,
+    lanternMat,
+    rimBrightnessUniform,
+    clothUniforms,
+    capeAnimRefs,
+  };
 }
 
 /**
@@ -1507,6 +1646,30 @@ const BASE_RIG_DEFAULTS: Readonly<RigStyleConfig> = {
   attachOdachi: false,
 };
 
+export interface RigModularBodyHandles {
+  headGroups: Record<BodyHeadVariant, THREE.Group>;
+  shoulderGroups: Record<BodyShoulderVariant, THREE.Object3D[]>;
+  lowerGroups: Record<BodyLowerVariant, THREE.Object3D[]>;
+  torsoScalables: THREE.Object3D[];
+  pelvisScalables: THREE.Object3D[];
+  limbScalables: THREE.Object3D[];
+  cloakLengthScalables: THREE.Object3D[];
+  splitLeftMid: THREE.Group;
+  splitLeftLow: THREE.Group;
+  splitRightMid: THREE.Group;
+  splitRightLow: THREE.Group;
+  baseShoulderWidth: number;
+  baseTorsoWidth: number;
+  baseWaistWidth: number;
+  clothMat: THREE.MeshPhongMaterial;
+  capeMat: THREE.MeshPhongMaterial;
+  leatherMat: THREE.MeshPhongMaterial;
+  armorMat: THREE.MeshPhongMaterial;
+  accentMat: THREE.MeshPhongMaterial;
+  rimBrightnessUniform: { value: number };
+  clothUniforms: VelvetClothUniforms;
+}
+
 export class ArticulatedRig {
   public readonly joints: ArticulatedRigJoints;
   public readonly root: THREE.Group;
@@ -1515,7 +1678,12 @@ export class ArticulatedRig {
   private readonly ownedMaterials: THREE.Material[];
   private readonly pelvisBaseY: number;
   private readonly visualHooks: RigVisualHooks;
+  private readonly modularBody: RigModularBodyHandles | null;
+  private readonly clothUniforms: VelvetClothUniforms;
   private currentPhaseVisual = 0;
+  private bodyHunchExtra = 0;
+  private capeVelCur = 0;
+  private capeSwayCur = 0;
 
   // Adaptive state-transition cross-damping state (all scalar primitives — zero allocations).
   private prevState: RigAnimationState = 'idle';
@@ -1580,14 +1748,124 @@ export class ArticulatedRig {
     style: Readonly<RigStyleConfig>,
     ownedMaterials: THREE.Material[],
     pelvisBaseY: number,
+    clothUniforms: VelvetClothUniforms,
     visualHooks: RigVisualHooks = {},
+    modularBody: RigModularBodyHandles | null = null,
   ) {
     this.joints = joints;
     this.root = joints.root;
     this.style = style;
     this.ownedMaterials = ownedMaterials;
     this.pelvisBaseY = pelvisBaseY;
+    this.clothUniforms = clothUniforms;
     this.visualHooks = visualHooks;
+    this.modularBody = modularBody;
+  }
+
+  /**
+   * Live-apply a `CharacterBodyConfig` (modular head/shoulders/lower-body parts,
+   * proportions, material rim brightness, and primary/secondary/accent colors)
+   * with ZERO allocations and ZERO shader recompiles.
+   */
+  public applyBodyConfig(cfg: Readonly<CharacterBodyConfig>): void {
+    const mb = this.modularBody;
+    if (!mb) return;
+
+    // 1. Toggle modular Head/Helm variants
+    const headKeys: readonly BodyHeadVariant[] = ['hood', 'greathelm', 'kasa_hat', 'pointed_cowl', 'crown'];
+    for (let i = 0; i < headKeys.length; i++) {
+      const k = headKeys[i];
+      mb.headGroups[k].visible = k === cfg.head;
+    }
+
+    // 2. Toggle modular Shoulder variants
+    const shoulderKeys: readonly BodyShoulderVariant[] = [
+      'none',
+      'cloak_mantle',
+      'broad_pauldrons',
+      'sode_plates',
+      'jagged_shawl',
+    ];
+    for (let i = 0; i < shoulderKeys.length; i++) {
+      const k = shoulderKeys[i];
+      const active = k === cfg.shoulders;
+      const list = mb.shoulderGroups[k];
+      for (let j = 0; j < list.length; j++) {
+        list[j].visible = active;
+      }
+    }
+
+    // 3. Toggle modular Lower Body / Cloak variants
+    const lowerKeys: readonly BodyLowerVariant[] = ['tunic', 'flowing_cape', 'hakama_skirt', 'split_robes'];
+    for (let i = 0; i < lowerKeys.length; i++) {
+      const k = lowerKeys[i];
+      const active = k === cfg.lowerBody;
+      const list = mb.lowerGroups[k];
+      for (let j = 0; j < list.length; j++) {
+        list[j].visible = active;
+      }
+    }
+
+    // 4. Proportions (all in-place scale/position mutations — zero allocations)
+    const overall = clamp(cfg.overallScale, 0.75, 1.50);
+    const shWidth = clamp(cfg.shoulderWidth, 0.70, 1.60);
+    const bulk = clamp(cfg.torsoBulk, 0.70, 1.50);
+    const limb = clamp(cfg.limbThickness, 0.70, 1.50);
+    const cloakLen = clamp(cfg.cloakLength, 0.50, 1.60);
+    const headS = clamp(cfg.headScale, 0.75, 1.35);
+    const rimBright = clamp(cfg.armorRimBrightness, 0.50, 1.40);
+
+    this.root.scale.setScalar(overall);
+    const shX = mb.baseShoulderWidth * shWidth;
+    this.joints.leftShoulder.position.x = -shX;
+    this.joints.rightShoulder.position.x = shX;
+
+    const torsoW = mb.baseTorsoWidth * bulk;
+    const torsoDepth = 0.85 + (bulk - 0.7) * 0.45;
+    for (let i = 0; i < mb.torsoScalables.length; i++) {
+      mb.torsoScalables[i].scale.set(torsoW, 1, torsoDepth);
+    }
+
+    const waistW = mb.baseWaistWidth * (0.88 + (bulk - 1.0) * 0.55);
+    for (let i = 0; i < mb.pelvisScalables.length; i++) {
+      mb.pelvisScalables[i].scale.set(waistW, 1, 0.90 + (bulk - 0.7) * 0.35);
+    }
+
+    // Scale ONLY limb cylinder/plate meshes in X/Z so weaponMount & torchGroup stay undistorted!
+    for (let i = 0; i < mb.limbScalables.length; i++) {
+      mb.limbScalables[i].scale.set(limb, 1, limb);
+    }
+
+    this.joints.head.scale.setScalar(headS);
+
+    // Cloak & split-robe segment lengths + hinge offsets
+    for (let i = 0; i < mb.cloakLengthScalables.length; i++) {
+      mb.cloakLengthScalables[i].scale.y = cloakLen;
+    }
+    this.joints.cloakMid.position.y = -0.33 * cloakLen;
+    this.joints.cloakLower.position.y = -0.35 * cloakLen;
+    mb.splitLeftMid.position.y = -0.34 * cloakLen;
+    mb.splitLeftLow.position.y = -0.36 * cloakLen;
+    mb.splitRightMid.position.y = -0.34 * cloakLen;
+    mb.splitRightLow.position.y = -0.36 * cloakLen;
+
+    // Subtle hunched stalker posture when combining pointed cowl + jagged shawl
+    this.bodyHunchExtra = cfg.head === 'pointed_cowl' && cfg.shoulders === 'jagged_shawl' ? 0.16 : 0;
+
+    // 5. Material rim brightness, velvet sheen, knit weave & colors (in-place updates, zero allocs)
+    mb.rimBrightnessUniform.value = rimBright;
+    mb.clothMat.color.set(cfg.primaryColor);
+    mb.capeMat.color.set(cfg.primaryColor);
+    mb.clothUniforms.uVelvetSheenColor.value.set(cfg.capeSheenColor);
+    mb.clothUniforms.uCapeFoldDepth.value = clamp(cfg.capeFoldDepth, 0.4, 1.8);
+    mb.clothUniforms.uVelvetRimSheen.value = clamp(cfg.velvetRimSheen, 0.0, 1.0);
+    mb.clothUniforms.uWeaveStrength.value =
+      cfg.capeFinish === 'woven_knit' ? 1.0 : cfg.capeFinish === 'ascii_cloth' ? 0.25 : 0.0;
+    mb.clothMat.specular.set(cfg.capeSheenColor);
+    mb.capeMat.specular.set(cfg.capeSheenColor);
+    mb.leatherMat.color.set(cfg.primaryColor).multiplyScalar(0.55);
+    mb.armorMat.color.set(cfg.secondaryColor);
+    mb.accentMat.color.set(cfg.accentColor);
   }
 
   /**
@@ -1713,7 +1991,7 @@ export class ArticulatedRig {
     const cosSwing = Math.cos(this.stridePhase);
     const rb = this.runBlend;
 
-    const baseHunch = this.style.hunchPitch ?? 0;
+    const baseHunch = (this.style.hunchPitch ?? 0) + this.bodyHunchExtra;
     const isPlayerHeavy2H = params.heavyWeapon === true;
     const isHeavyGreatsword =
       isPlayerHeavy2H ||
@@ -1786,89 +2064,97 @@ export class ArticulatedRig {
         lowerDamp = dampMed;
       }
     } else if (state === 'ronin_flow') {
-      // Master-swordsman flowing lower-body stance: hips initiate rotation ahead of torso & blade.
+      // Master-swordsman flowing lower-body stance: hips initiate rotation ahead of torso & blade,
+      // then hold through the 45% follow-through settle window before relaxing.
       const dir = params.swingDir ?? 1;
       const step = params.comboStep ?? 0;
       const chained = params.isChainedSwing === true;
       const deepDraw = step >= 2;
+      const hipCoil = deepDraw ? 0.34 : 0.28;
+      const hipEnd = deepDraw ? 0.38 : 0.32;
       if (progress < 0.25) {
         const u = easeInOutCubic(progress / 0.25);
-        const startYaw = chained ? -dir * 0.44 : 0;
-        const startDrop = chained ? -0.10 : 0;
-        pelvisYaw = lerp(startYaw, -dir * (deepDraw ? 0.56 : 0.46), u);
-        pelvisRoll = lerp(chained ? -dir * 0.06 : 0, -dir * 0.09, u);
-        pelvisYOffset = lerp(startDrop, deepDraw ? -0.17 : -0.10, u);
-        lHipX = lerp(chained ? -0.34 : -0.12, deepDraw ? -0.52 : -0.34, u);
-        rHipX = lerp(chained ? 0.30 : 0.12, deepDraw ? 0.46 : 0.32, u);
-        lKneeX = lerp(0.30, deepDraw ? 0.68 : 0.46, u);
-        rKneeX = lerp(0.30, deepDraw ? 0.62 : 0.42, u);
+        const startYaw = chained ? -dir * hipEnd : 0;
+        const startDrop = chained ? -0.12 : 0;
+        pelvisYaw = lerp(startYaw, -dir * hipCoil, u);
+        pelvisRoll = lerp(chained ? -dir * 0.08 : 0, -dir * 0.09, u);
+        pelvisYOffset = lerp(startDrop, deepDraw ? -0.17 : -0.11, u);
+        lHipX = lerp(chained ? -0.40 : -0.12, deepDraw ? -0.52 : -0.34, u);
+        rHipX = lerp(chained ? 0.36 : 0.12, deepDraw ? 0.46 : 0.32, u);
+        lKneeX = lerp(chained ? 0.48 : 0.22, deepDraw ? 0.68 : 0.46, u);
+        rKneeX = lerp(chained ? 0.44 : 0.22, deepDraw ? 0.62 : 0.42, u);
         lowerDamp = dampMed;
-      } else if (progress < 0.70) {
-        const rawU = (progress - 0.25) / 0.45;
-        const hipU = easeInOutCubic(clamp(rawU * 1.24, 0, 1));
-        pelvisYaw = lerp(-dir * (deepDraw ? 0.56 : 0.46), dir * (deepDraw ? 0.54 : 0.44), hipU);
-        pelvisRoll = lerp(-dir * 0.09, dir * 0.09, hipU);
-        pelvisYOffset = lerp(deepDraw ? -0.17 : -0.10, -0.13, hipU) - Math.sin(hipU * Math.PI) * 0.04;
-        lHipX = lerp(deepDraw ? -0.52 : -0.34, -0.44, hipU);
-        rHipX = lerp(deepDraw ? 0.46 : 0.32, 0.42, hipU);
-        lKneeX = lerp(deepDraw ? 0.68 : 0.46, 0.52, hipU);
-        rKneeX = lerp(deepDraw ? 0.62 : 0.42, 0.48, hipU);
+      } else if (progress < 0.68) {
+        const rawU = (progress - 0.25) / 0.43;
+        const hipU = easeInOutCubic(clamp(rawU * 1.22, 0, 1));
+        pelvisYaw = lerp(-dir * hipCoil, dir * hipEnd, hipU);
+        pelvisRoll = lerp(-dir * 0.09, dir * 0.10, hipU);
+        pelvisYOffset = lerp(deepDraw ? -0.17 : -0.11, -0.14, hipU) - Math.sin(hipU * Math.PI) * 0.04;
+        lHipX = lerp(deepDraw ? -0.52 : -0.34, -0.46, hipU);
+        rHipX = lerp(deepDraw ? 0.46 : 0.32, 0.44, hipU);
+        lKneeX = lerp(deepDraw ? 0.68 : 0.46, 0.54, hipU);
+        rKneeX = lerp(deepDraw ? 0.62 : 0.42, 0.50, hipU);
         lowerDamp = dampActive;
       } else {
-        const u = easeInOutCubic((progress - 0.70) / 0.30);
-        pelvisYaw = lerp(dir * (deepDraw ? 0.54 : 0.44), 0, u);
-        pelvisRoll = lerp(dir * 0.09, 0, u);
-        pelvisYOffset = lerp(-0.13, 0, u);
-        lHipX = lerp(-0.44, -0.08, u);
-        rHipX = lerp(0.42, 0.10, u);
-        lKneeX = lerp(0.52, 0.14, u);
-        rKneeX = lerp(0.48, 0.14, u);
-        lowerDamp = dampSoft;
+        // Hold follow-through hip commitment for first 45% of recovery, then relax smoothly.
+        const rawR = clamp((progress - 0.68) / 0.32, 0, 1);
+        const relaxU = rawR < 0.45 ? 0 : easeInOutCubic((rawR - 0.45) / 0.55);
+        const settleOvershoot = rawR < 0.45 ? Math.sin((rawR / 0.45) * Math.PI) * 0.04 : 0;
+        pelvisYaw = lerp(dir * (hipEnd + settleOvershoot), 0, relaxU);
+        pelvisRoll = lerp(dir * 0.10, 0, relaxU);
+        pelvisYOffset = lerp(-0.14, 0, relaxU);
+        lHipX = lerp(-0.46, -0.08, relaxU);
+        rHipX = lerp(0.44, 0.10, relaxU);
+        lKneeX = lerp(0.54, 0.14, relaxU);
+        rKneeX = lerp(0.50, 0.14, relaxU);
+        lowerDamp = rawR < 0.45 ? dampMed : dampSoft;
       }
       lFootX = -lKneeX * 0.35;
       rFootX = -rKneeX * 0.35;
     } else if (state === 'slash') {
-      // Weapon-distinct melee slash footwork: heavy 2H digs deeper with exaggerated hip torque;
-      // agile dual-wield stays coiled & springy!
+      // Weapon-distinct melee footwork with full-arc hip carry-through and 45% follow-through settle.
       const dir = params.swingDir ?? 1;
       const chained = params.isChainedSwing === true;
       const windEnd = isPlayerHeavy2H ? 0.28 : 0.23;
       const activeEnd = isPlayerHeavy2H ? 0.58 : 0.54;
-      const hipCoilMag = isPlayerHeavy2H ? 0.54 : isDualWield ? 0.34 : 0.38;
-      const hipEndMag = isPlayerHeavy2H ? 0.52 : isDualWield ? 0.36 : 0.36;
+      const hipCoilMag = isPlayerHeavy2H ? 0.32 : isDualWield ? 0.24 : 0.24;
+      const hipEndMag = isPlayerHeavy2H ? 0.36 : isDualWield ? 0.28 : 0.28;
       if (progress < windEnd) {
         const u = easeInOutCubic(progress / windEnd);
-        pelvisYaw = lerp(chained ? -dir * hipCoilMag * 0.85 : idleStanceYaw, -dir * hipCoilMag, u);
-        pelvisRoll = lerp(0, -dir * (isPlayerHeavy2H ? 0.12 : 0.06), u);
-        pelvisYOffset = lerp(chained ? -0.09 : idleCrouch, isPlayerHeavy2H ? -0.14 : -0.095, u);
-        lHipX = lerp(chained ? -0.26 : -0.10, isPlayerHeavy2H ? -0.38 : -0.28, u);
-        rHipX = lerp(chained ? 0.24 : 0.10, isPlayerHeavy2H ? 0.34 : 0.26, u);
-        lKneeX = lerp(idleKnee, isPlayerHeavy2H ? 0.50 : 0.38, u);
-        rKneeX = lerp(idleKnee, isPlayerHeavy2H ? 0.48 : 0.36, u);
+        pelvisYaw = lerp(chained ? -dir * hipEndMag : idleStanceYaw, -dir * hipCoilMag, u);
+        pelvisRoll = lerp(chained ? -dir * 0.08 : 0, -dir * (isPlayerHeavy2H ? 0.11 : 0.07), u);
+        pelvisYOffset = lerp(chained ? -0.11 : idleCrouch, isPlayerHeavy2H ? -0.14 : -0.10, u);
+        lHipX = lerp(chained ? -0.36 : -0.10, isPlayerHeavy2H ? -0.38 : -0.28, u);
+        rHipX = lerp(chained ? 0.34 : 0.10, isPlayerHeavy2H ? 0.34 : 0.26, u);
+        lKneeX = lerp(chained ? 0.44 : idleKnee, isPlayerHeavy2H ? 0.50 : 0.38, u);
+        rKneeX = lerp(chained ? 0.40 : idleKnee, isPlayerHeavy2H ? 0.48 : 0.36, u);
         lowerDamp = dampMed;
       } else if (progress < activeEnd) {
         const rawU = (progress - windEnd) / (activeEnd - windEnd);
-        const hipU = easeInOutCubic(clamp((rawU + 0.18) / 1.18, 0, 1));
+        const hipU = easeInOutCubic(clamp((rawU + 0.16) / 1.16, 0, 1));
         pelvisYaw = lerp(-dir * hipCoilMag, dir * hipEndMag, hipU);
-        pelvisRoll = lerp(-dir * (isPlayerHeavy2H ? 0.12 : 0.06), dir * (isPlayerHeavy2H ? 0.11 : 0.07), hipU);
+        pelvisRoll = lerp(-dir * (isPlayerHeavy2H ? 0.11 : 0.07), dir * (isPlayerHeavy2H ? 0.11 : 0.08), hipU);
         pelvisYOffset =
-          lerp(isPlayerHeavy2H ? -0.14 : -0.095, isPlayerHeavy2H ? -0.16 : -0.11, hipU) -
+          lerp(isPlayerHeavy2H ? -0.14 : -0.10, isPlayerHeavy2H ? -0.16 : -0.12, hipU) -
           Math.sin(hipU * Math.PI) * 0.032;
-        lHipX = lerp(isPlayerHeavy2H ? -0.38 : -0.28, isPlayerHeavy2H ? -0.46 : -0.36, hipU);
-        rHipX = lerp(isPlayerHeavy2H ? 0.34 : 0.26, isPlayerHeavy2H ? 0.42 : 0.34, hipU);
-        lKneeX = lerp(isPlayerHeavy2H ? 0.50 : 0.38, isPlayerHeavy2H ? 0.56 : 0.44, hipU);
-        rKneeX = lerp(isPlayerHeavy2H ? 0.48 : 0.36, isPlayerHeavy2H ? 0.52 : 0.40, hipU);
+        lHipX = lerp(isPlayerHeavy2H ? -0.38 : -0.28, isPlayerHeavy2H ? -0.46 : -0.38, hipU);
+        rHipX = lerp(isPlayerHeavy2H ? 0.34 : 0.26, isPlayerHeavy2H ? 0.42 : 0.36, hipU);
+        lKneeX = lerp(isPlayerHeavy2H ? 0.50 : 0.38, isPlayerHeavy2H ? 0.56 : 0.46, hipU);
+        rKneeX = lerp(isPlayerHeavy2H ? 0.48 : 0.36, isPlayerHeavy2H ? 0.52 : 0.42, hipU);
         lowerDamp = dampActive;
       } else {
-        const u = easeInOutCubic((progress - activeEnd) / (1 - activeEnd));
-        pelvisYaw = lerp(dir * hipEndMag, idleStanceYaw, u);
-        pelvisRoll = lerp(dir * (isPlayerHeavy2H ? 0.11 : 0.07), 0, u);
-        pelvisYOffset = lerp(isPlayerHeavy2H ? -0.16 : -0.11, idleCrouch, u);
-        lHipX = lerp(isPlayerHeavy2H ? -0.46 : -0.36, -0.09, u);
-        rHipX = lerp(isPlayerHeavy2H ? 0.42 : 0.34, 0.11, u);
-        lKneeX = lerp(isPlayerHeavy2H ? 0.56 : 0.44, idleKnee, u);
-        rKneeX = lerp(isPlayerHeavy2H ? 0.52 : 0.40, idleKnee, u);
-        lowerDamp = dampSoft;
+        // First 45% of recovery holds the follow-through stance with subtle settle; last 55% relaxes to guard.
+        const rawR = clamp((progress - activeEnd) / (1 - activeEnd), 0, 1);
+        const relaxU = rawR < 0.45 ? 0 : easeInOutCubic((rawR - 0.45) / 0.55);
+        const settleOvershoot = rawR < 0.45 ? Math.sin((rawR / 0.45) * Math.PI) * 0.045 : 0;
+        pelvisYaw = lerp(dir * (hipEndMag + settleOvershoot), idleStanceYaw, relaxU);
+        pelvisRoll = lerp(dir * (isPlayerHeavy2H ? 0.11 : 0.08), 0, relaxU);
+        pelvisYOffset = lerp(isPlayerHeavy2H ? -0.16 : -0.12, idleCrouch, relaxU);
+        lHipX = lerp(isPlayerHeavy2H ? -0.46 : -0.38, -0.09, relaxU);
+        rHipX = lerp(isPlayerHeavy2H ? 0.42 : 0.36, 0.11, relaxU);
+        lKneeX = lerp(isPlayerHeavy2H ? 0.56 : 0.46, idleKnee, relaxU);
+        rKneeX = lerp(isPlayerHeavy2H ? 0.52 : 0.42, idleKnee, relaxU);
+        lowerDamp = rawR < 0.45 ? dampMed : dampSoft;
       }
       lFootX = -lKneeX * 0.36;
       rFootX = -rKneeX * 0.36;
@@ -2175,80 +2461,85 @@ export class ArticulatedRig {
       targetTailFlare = 1.0 * dashHold;
       targetWingFlare = Math.max(targetWingFlare, 0.65 * dashHold);
     } else if (state === 'ronin_flow') {
-      // Fluid, continuous master-swordsman kinematics (zero-snap combo continuity).
+      // True 3-stage full-arc master-swordsman carry-through (Coil -115° -> Carry-Through +110° -> 45% Settle Hold).
       const dir = params.swingDir ?? 1;
       const step = params.comboStep ?? 0;
       const chained = params.isChainedSwing === true;
       const reverseDraw = step >= 2;
 
-      const coilTorsoYaw = -dir * (reverseDraw ? 1.12 : 0.96);
-      const endTorsoYaw = dir * (reverseDraw ? 1.18 : 1.04);
-      const coilRsY = -dir * (reverseDraw ? 1.14 : 0.98);
-      const endRsY = dir * (reverseDraw ? 1.24 : 1.12);
-      const coilRsZ = dir > 0 ? -0.92 : 0.38;
-      const endRsZ = dir > 0 ? 0.38 : -0.92;
-      const coilRhY = -dir * (reverseDraw ? 0.72 : 0.56);
-      const endRhY = dir * (reverseDraw ? 0.74 : 0.60);
-      const coilRhZ = -dir * (reverseDraw ? 0.58 : 0.42);
-      const endRhZ = dir * (reverseDraw ? 0.46 : 0.38);
+      // World torso yaw = pelvisYaw + tYaw:
+      // Windup: -32° (-0.56 rad), Follow-through: +38° (+0.66 rad).
+      // World arm yaw = worldTorsoYaw + rsY (with YXZ Euler order):
+      // Windup: -115° (-2.01 rad), Follow-through: +110° (+1.92 rad).
+      const coilTorsoYaw = -dir * (reverseDraw ? 0.36 : 0.30);
+      const endTorsoYaw = dir * (reverseDraw ? 0.42 : 0.36);
+      const coilRsY = -dir * (reverseDraw ? 1.54 : 1.45);
+      const endRsY = dir * (reverseDraw ? 1.38 : 1.28);
+      const coilRsZ = dir > 0 ? -0.32 : 0.24;
+      const endRsZ = dir > 0 ? 0.26 : -0.34;
+      const coilRhY = -dir * (reverseDraw ? 0.62 : 0.52);
+      const endRhY = dir * (reverseDraw ? 0.66 : 0.58);
+      const coilRhZ = -dir * (reverseDraw ? 0.48 : 0.38);
+      const endRhZ = dir * (reverseDraw ? 0.52 : 0.44);
 
       if (progress < 0.25) {
         poseDamp = dampMed;
         const u = easeInOutCubic(progress / 0.25);
-        const startTorsoYaw = chained ? -dir * 1.02 : 0;
-        const startTorsoPitch = baseHunch + (chained ? 0.26 : 0.08);
-        const startRsX = chained ? -1.04 : -0.22;
-        const startRsY = chained ? -dir * 1.06 : -0.14;
-        const startRsZ = chained ? coilRsZ * 0.85 : -0.18;
-        const startReX = chained ? -0.24 : -0.36;
-        const startRhX = chained ? 0.78 : 0.16;
-        const startRhY = chained ? -dir * 0.54 : -0.22;
-        const startRhZ = chained ? -dir * 0.36 : 0.18;
+        // On chained combos, dir flipped so previous follow-through (+dir_old * 110°) IS -dir * 110°!
+        const startTorsoYaw = chained ? -dir * 0.36 : 0;
+        const startTorsoPitch = baseHunch + (chained ? 0.245 : 0.08);
+        const startRsX = chained ? -1.16 : -0.22;
+        const startRsY = chained ? -dir * 1.28 : -0.14;
+        const startRsZ = chained ? coilRsZ : -0.18;
+        const startReX = chained ? -0.12 : -0.36;
+        const startRhX = chained ? 0.86 : 0.16;
+        const startRhY = chained ? -dir * 0.58 : -0.22;
+        const startRhZ = chained ? -dir * 0.44 : 0.18;
 
-        tPitch = lerp(startTorsoPitch, baseHunch + (reverseDraw ? 0.32 : 0.18), u);
-        tYaw = -pelvisYaw * 0.45 + lerp(startTorsoYaw, coilTorsoYaw, u);
-        tRoll = lerp(chained ? -dir * 0.12 : 0, -dir * (reverseDraw ? 0.20 : 0.14), u);
-        hYaw = lerp(chained ? dir * 0.44 : 0, dir * 0.54, u);
+        tPitch = lerp(startTorsoPitch, baseHunch + (reverseDraw ? 0.22 : 0.14), u);
+        tYaw = lerp(startTorsoYaw, coilTorsoYaw, u);
+        tRoll = lerp(chained ? -dir * 0.14 : 0, -dir * (reverseDraw ? 0.20 : 0.15), u);
+        hYaw = lerp(chained ? dir * 0.48 : 0, dir * 0.52, u);
 
-        rsX = lerp(startRsX, reverseDraw ? -0.86 : dir > 0 ? -1.36 : -1.16, u);
+        rsX = lerp(startRsX, reverseDraw ? -1.08 : -1.34, u);
         rsY = lerp(startRsY, coilRsY, u);
         rsZ = lerp(startRsZ, coilRsZ, u);
-        reX = lerp(startReX, reverseDraw ? -0.82 : -0.58, u);
-        rhX = lerp(startRhX, reverseDraw ? -0.42 : 0.06, u);
+        reX = lerp(startReX, reverseDraw ? -0.78 : -0.62, u);
+        rhX = lerp(startRhX, reverseDraw ? -0.22 : 0.10, u);
         rhY = lerp(startRhY, coilRhY, u);
         rhZ = lerp(startRhZ, coilRhZ, u);
 
-        lsX = lerp(chained ? 0.42 : 0.08, dir > 0 ? -0.62 : 0.46, u);
-        lsY = lerp(0, -dir * 0.34, u);
+        lsX = lerp(chained ? 0.52 : 0.08, dir > 0 ? -0.66 : 0.48, u);
+        lsY = lerp(0, -dir * 0.36, u);
         lsZ = lerp(0.16, 0.38, u);
         leX = lerp(-0.26, -0.78, u);
 
         cloakExtraPitch = 0.22 * u;
         cloakExtraYaw = -dir * 0.42 * u;
         targetTailFlare = 0.55 + 0.25 * u;
-      } else if (progress < 0.70) {
+      } else if (progress < 0.68) {
         poseDamp = dampActive;
-        const rawU = (progress - 0.25) / 0.45;
-        const torsoU = easeInOutCubic(clamp((rawU + 0.15) / 1.15, 0, 1));
-        const armU = easeInOutCubic(clamp((rawU - 0.03) / 0.97, 0, 1));
-        const wristU = easeInOutCubic(clamp((rawU - 0.08) / 0.92, 0, 1));
+        const rawU = (progress - 0.25) / 0.43;
+        const torsoU = easeInOutCubic(clamp((rawU + 0.14) / 1.14, 0, 1));
+        const armU = easeInOutCubic(clamp((rawU - 0.02) / 0.98, 0, 1));
+        const wristU = easeInOutCubic(clamp((rawU - 0.06) / 0.94, 0, 1));
         const sweepPeak = Math.sin(armU * Math.PI);
 
-        tPitch = baseHunch + lerp(reverseDraw ? 0.32 : 0.18, reverseDraw ? 0.36 : 0.26, torsoU);
-        tYaw = -pelvisYaw * 0.40 + lerp(coilTorsoYaw, endTorsoYaw, torsoU);
-        tRoll = lerp(-dir * (reverseDraw ? 0.20 : 0.14), dir * (reverseDraw ? 0.18 : 0.14), torsoU);
-        hYaw = lerp(dir * 0.54, -dir * 0.48, torsoU);
+        tPitch = baseHunch + lerp(reverseDraw ? 0.22 : 0.14, reverseDraw ? 0.30 : 0.245, torsoU);
+        tYaw = lerp(coilTorsoYaw, endTorsoYaw, torsoU);
+        tRoll = lerp(-dir * (reverseDraw ? 0.20 : 0.15), dir * (reverseDraw ? 0.18 : 0.15), torsoU);
+        hYaw = lerp(dir * 0.52, -dir * 0.48, torsoU);
 
-        rsX = lerp(reverseDraw ? -0.86 : dir > 0 ? -1.36 : -1.16, -1.02, armU) - sweepPeak * 0.16;
+        rsX = lerp(reverseDraw ? -1.08 : -1.34, -1.16, armU) - sweepPeak * 0.14;
         rsY = lerp(coilRsY, endRsY, armU);
         rsZ = lerp(coilRsZ, endRsZ, armU);
-        reX = lerp(reverseDraw ? -0.82 : -0.58, -0.14, armU);
-        rhX = lerp(reverseDraw ? 0.28 : 0.44, 0.92, smoothstep(0.0, 0.55, wristU));
+        reX = lerp(reverseDraw ? -0.78 : -0.62, -0.10, armU);
+        rhX = lerp(0.18, 0.88, smoothstep(0.0, 0.55, wristU));
         rhY = lerp(coilRhY, endRhY, wristU);
         rhZ = lerp(coilRhZ, endRhZ, wristU);
 
-        lsX = lerp(dir > 0 ? -0.62 : 0.46, dir > 0 ? 0.58 : -0.54, torsoU);
-        lsY = lerp(-dir * 0.34, dir * 0.34, torsoU);
+        lsX = lerp(dir > 0 ? -0.66 : 0.48, dir > 0 ? 0.58 : -0.54, torsoU);
+        lsY = lerp(-dir * 0.36, dir * 0.38, torsoU);
         lsZ = 0.36 + sweepPeak * 0.12;
         leX = lerp(-0.78, -0.26, torsoU);
 
@@ -2256,179 +2547,199 @@ export class ArticulatedRig {
         cloakExtraYaw = lerp(-dir * 0.42, dir * 0.66, torsoU);
         targetTailFlare = 0.72 + 0.48 * sweepPeak;
       } else {
-        poseDamp = dampSoft;
-        const u = easeInOutCubic((progress - 0.70) / 0.30);
-        tPitch = baseHunch + lerp(reverseDraw ? 0.36 : 0.26, 0.08, u);
-        tYaw = -pelvisYaw * 0.40 + lerp(endTorsoYaw, 0, u);
-        tRoll = lerp(dir * 0.14, 0, u);
-        hYaw = lerp(-dir * 0.48, 0, u);
+        // Recovery settle: hold follow-through (+95°..+110°) with inertial overshoot for first 45%,
+        // then smoothly relax to guard over the final 55% ONLY if no chained swing follows.
+        const rawR = clamp((progress - 0.68) / 0.32, 0, 1);
+        const holdT = clamp(rawR / 0.45, 0, 1);
+        const overshoot = rawR < 0.45 ? Math.sin(holdT * Math.PI) * 0.10 : 0;
+        const settleDrift = -0.08 * holdT;
+        const relaxU = rawR < 0.45 ? 0 : easeInOutCubic((rawR - 0.45) / 0.55);
+        poseDamp = rawR < 0.45 ? dampMed : dampSoft;
 
-        rsX = lerp(-1.02, -0.20, u);
-        rsY = lerp(endRsY, -0.14, u);
-        rsZ = lerp(endRsZ, -0.18, u);
-        reX = lerp(-0.14, -0.36, u);
-        rhX = lerp(0.92, 0.16, u);
-        rhY = lerp(endRhY, -0.22, u);
-        rhZ = lerp(endRhZ, 0.18, u);
+        const holdYaw = endTorsoYaw + dir * (overshoot * 0.40 + settleDrift * 0.35);
+        const holdArmY = endRsY + dir * (overshoot + settleDrift);
+        tPitch = baseHunch + lerp((reverseDraw ? 0.30 : 0.245) + overshoot * 0.35, 0.08, relaxU);
+        tYaw = lerp(holdYaw, 0, relaxU);
+        tRoll = lerp(dir * 0.15, 0, relaxU);
+        hYaw = lerp(-dir * 0.48, 0, relaxU);
 
-        lsX = lerp(dir > 0 ? 0.58 : -0.54, 0.08, u);
-        lsY = lerp(dir * 0.34, 0, u);
-        lsZ = lerp(0.36, 0.14, u);
-        leX = lerp(-0.26, -0.24, u);
-        cloakExtraYaw = lerp(dir * 0.56, 0, u);
-        targetTailFlare = lerp(0.55, 0, u);
+        rsX = lerp(-1.16 + settleDrift * 0.4, -0.20, relaxU);
+        rsY = lerp(holdArmY, -0.14, relaxU);
+        rsZ = lerp(endRsZ, -0.18, relaxU);
+        reX = lerp(-0.10, -0.36, relaxU);
+        rhX = lerp(0.88, 0.16, relaxU);
+        rhY = lerp(endRhY + dir * overshoot * 0.5, -0.22, relaxU);
+        rhZ = lerp(endRhZ, 0.18, relaxU);
+
+        lsX = lerp(dir > 0 ? 0.58 : -0.54, 0.08, relaxU);
+        lsY = lerp(dir * 0.38, 0, relaxU);
+        lsZ = lerp(0.36, 0.14, relaxU);
+        leX = lerp(-0.26, -0.24, relaxU);
+        cloakExtraYaw = lerp(dir * 0.56, 0, relaxU);
+        targetTailFlare = lerp(0.55, 0, relaxU);
       }
     } else if (state === 'slash') {
-      // Weapon-distinct 3-phase articulated sword/greatsword/twin-sickle choreography.
+      // Universal 3-stage full-arc melee carry-through (Coil -115° -> Carry-Through +110° -> 45% Settle Hold)
+      // shared across Player (1H, 2H, Dual), all regular enemies, and all 5 bosses!
       const dir = params.swingDir ?? 1;
       const chained = params.isChainedSwing === true;
       const windEnd = isPlayerHeavy2H ? 0.28 : 0.23;
       const activeEnd = isPlayerHeavy2H ? 0.58 : 0.54;
 
       if (isPlayerHeavy2H) {
-        // HEAVY 2H GREATSWORD: exaggerated hip/shoulder torque, left arm locked dynamically
-        // across chest to support the heavy grip through windup, wide cleave, and weighty drag!
-        const coilTorsoYaw = -dir * 1.12;
-        const endTorsoYaw = dir * 1.18;
-        const coilRsY = -dir * 1.06;
-        const endRsY = dir * 1.24;
-        const coilRsZ = dir > 0 ? -1.04 : 0.40;
-        const endRsZ = dir > 0 ? 0.44 : -0.96;
+        // HEAVY 2H GREATSWORD: full -115° coil -> explosive +110° cleave across body (+15° forward lean)
+        // -> weighty 45% inertial follow-through settle, launching directly from follow-through on chains!
+        const coilTorsoYaw = -dir * 0.30; // + pelvis (-0.32) = -0.62 rad (-35°)
+        const endTorsoYaw = dir * 0.36;   // + pelvis (+0.36) = +0.72 rad (+41°)
+        const coilRsY = -dir * 1.44;      // total arm world yaw ≈ -118°
+        const endRsY = dir * 1.24;        // total arm world yaw ≈ +112°
+        const coilRsZ = dir > 0 ? -0.34 : 0.26;
+        const endRsZ = dir > 0 ? 0.28 : -0.34;
 
         if (progress < windEnd) {
-          poseDamp = dampSoft;
+          poseDamp = dampMed;
           const u = easeInOutCubic(progress / windEnd);
-          tPitch = baseHunch + lerp(0.10, 0.28, u);
-          tYaw = -pelvisYaw * 0.40 + lerp(0, coilTorsoYaw, u);
-          tRoll = lerp(0, -dir * 0.24, u); // Heavy anticipation shoulder drop
-          hYaw = lerp(0, dir * 0.58, u);
+          const startTY = chained ? -dir * 0.36 : 0;
+          const startTP = baseHunch + (chained ? 0.26 : 0.10);
+          const startRsX = chained ? -1.14 : -0.36;
+          const startRsY = chained ? -dir * 1.24 : -0.12;
+          const startRsZ = chained ? coilRsZ : -0.18;
+          const startReX = chained ? -0.12 : -0.62;
+          const startRhX = chained ? 0.90 : -0.34;
+          const startRhY = chained ? -dir * 0.62 : -0.28;
+          const startRhZ = chained ? -dir * 0.44 : 0.56;
+
+          tPitch = lerp(startTP, baseHunch + 0.16, u);
+          tYaw = lerp(startTY, coilTorsoYaw, u);
+          tRoll = lerp(chained ? -dir * 0.18 : 0, -dir * 0.22, u); // Rear shoulder dip
+          hYaw = lerp(chained ? dir * 0.50 : 0, dir * 0.56, u);
           hRoll = -dir * 0.10 * u;
 
-          rsX = lerp(-0.36, -1.58, u);
-          rsY = lerp(-0.12, coilRsY, u);
-          rsZ = lerp(-0.18, coilRsZ, u);
-          reX = lerp(-0.62, -0.78, u);
-          rhX = lerp(-0.34, -0.36, u);
-          rhY = lerp(-0.28, -dir * 0.64, u);
-          rhZ = lerp(0.56, -dir * 0.44, u);
+          rsX = lerp(startRsX, -1.44, u);
+          rsY = lerp(startRsY, coilRsY, u);
+          rsZ = lerp(startRsZ, coilRsZ, u);
+          reX = lerp(startReX, -0.74, u);
+          rhX = lerp(startRhX, -0.18, u);
+          rhY = lerp(startRhY, -dir * 0.58, u);
+          rhZ = lerp(startRhZ, -dir * 0.42, u);
 
-          // Left support hand sweeps across chest to stay locked on the heavy 2H hilt!
-          lsX = lerp(-0.58, -1.24, u);
-          lsY = lerp(-0.54, dir > 0 ? -1.16 : 0.48, u);
-          lsZ = lerp(-0.14, dir > 0 ? -0.34 : 0.42, u);
-          leX = lerp(-0.78, -0.92, u);
-          lhX = lerp(0.14, -0.18, u);
+          // Left support hand tracks the heavy hilt into the coil!
+          lsX = lerp(chained ? -1.04 : -0.58, -1.28, u);
+          lsY = lerp(chained ? -dir * 1.05 : -0.54, dir > 0 ? -1.24 : 0.92, u);
+          lsZ = lerp(-0.14, dir > 0 ? -0.24 : 0.28, u);
+          leX = lerp(chained ? -0.32 : -0.78, -0.84, u);
+          lhX = lerp(0.14, -0.16, u);
           lhY = lerp(0.36, 0.48, u);
 
-          cloakExtraPitch = 0.16 * u;
-          cloakExtraYaw = -dir * 0.44 * u;
+          cloakExtraPitch = 0.18 * u;
+          cloakExtraYaw = -dir * 0.46 * u;
           targetTailFlare = 0.42 * u;
         } else if (progress < activeEnd) {
           poseDamp = dampActive;
           const rawU = (progress - windEnd) / (activeEnd - windEnd);
-          // Torso & hips lead the heavy steel by ~18% phase so momentum drags authentically!
-          const torsoU = easeInOutCubic(clamp((rawU + 0.18) / 1.18, 0, 1));
-          const armU = easeInOutCubic(clamp((rawU - 0.05) / 0.95, 0, 1));
-          const wristU = easeInOutCubic(clamp((rawU - 0.10) / 0.90, 0, 1));
+          const torsoU = easeInOutCubic(clamp((rawU + 0.16) / 1.16, 0, 1));
+          const armU = easeInOutCubic(clamp((rawU - 0.04) / 0.96, 0, 1));
+          const wristU = easeInOutCubic(clamp((rawU - 0.08) / 0.92, 0, 1));
           const sweepPeak = Math.sin(armU * Math.PI);
 
-          tPitch = baseHunch + lerp(0.28, 0.36, torsoU);
-          tYaw = -pelvisYaw * 0.40 + lerp(coilTorsoYaw, endTorsoYaw, torsoU);
-          tRoll = lerp(-dir * 0.24, dir * 0.20, torsoU);
-          hYaw = lerp(dir * 0.58, -dir * 0.56, torsoU);
-          hRoll = lerp(-dir * 0.10, dir * 0.08, torsoU);
+          tPitch = baseHunch + lerp(0.16, 0.27, torsoU); // +15.5° committed forward strike lean
+          tYaw = lerp(coilTorsoYaw, endTorsoYaw, torsoU);
+          tRoll = lerp(-dir * 0.22, dir * 0.20, torsoU);
+          hYaw = lerp(dir * 0.56, -dir * 0.54, torsoU);
+          hRoll = lerp(-dir * 0.10, dir * 0.09, torsoU);
 
-          rsX = lerp(-1.58, -0.96, armU) - sweepPeak * 0.18;
+          rsX = lerp(-1.44, -1.14, armU) - sweepPeak * 0.16;
           rsY = lerp(coilRsY, endRsY, armU);
           rsZ = lerp(coilRsZ, endRsZ, armU);
-          reX = lerp(-0.78, -0.14, armU);
-          rhX = lerp(0.26, 0.96, smoothstep(0.0, 0.62, wristU));
-          rhY = lerp(-dir * 0.64, dir * 0.68, wristU);
-          rhZ = lerp(-dir * 0.44, dir * 0.42, wristU);
+          reX = lerp(-0.74, -0.10, armU);
+          rhX = lerp(0.24, 0.92, smoothstep(0.0, 0.60, wristU));
+          rhY = lerp(-dir * 0.58, dir * 0.62, wristU);
+          rhZ = lerp(-dir * 0.42, dir * 0.46, wristU);
 
-          // Left support arm tracks across the full sweeping cleave arc with the hilt!
-          lsX = lerp(-1.24, -0.92, armU) - sweepPeak * 0.12;
-          lsY = lerp(dir > 0 ? -1.16 : 0.48, dir > 0 ? 0.52 : -1.12, armU);
-          lsZ = lerp(dir > 0 ? -0.34 : 0.42, dir > 0 ? 0.38 : -0.28, armU);
-          leX = lerp(-0.92, -0.34, armU);
-          lhX = lerp(-0.18, 0.34, wristU);
-          lhY = lerp(0.48, -0.18, wristU);
+          // Left support arm carries all the way across with the hilt!
+          lsX = lerp(-1.28, -1.04, armU) - sweepPeak * 0.10;
+          lsY = lerp(dir > 0 ? -1.24 : 0.92, dir > 0 ? 1.02 : -1.12, armU);
+          lsZ = lerp(dir > 0 ? -0.24 : 0.28, dir > 0 ? 0.28 : -0.24, armU);
+          leX = lerp(-0.84, -0.30, armU);
+          lhX = lerp(-0.16, 0.36, wristU);
+          lhY = lerp(0.48, -0.22, wristU);
 
-          cloakExtraPitch = 0.52 * sweepPeak;
-          cloakExtraYaw = lerp(-dir * 0.44, dir * 0.72, torsoU);
+          cloakExtraPitch = 0.54 * sweepPeak;
+          cloakExtraYaw = lerp(-dir * 0.46, dir * 0.72, torsoU);
           targetTailFlare = 0.95 * sweepPeak;
         } else {
-          // Weighty momentum overshoot drag after zenith before returning to 2H guard.
-          poseDamp = dampSoft;
-          const rawR = (progress - activeEnd) / (1 - activeEnd);
-          const drag = Math.sin(clamp(rawR / 0.26, 0, 1) * Math.PI) * 0.14;
-          const u = easeInOutCubic(clamp((rawR - 0.12) / 0.88, 0, 1));
-          tPitch = baseHunch + lerp(0.36 + drag, 0.08, u);
-          tYaw = -pelvisYaw * 0.40 + lerp(endTorsoYaw + dir * drag, 0, u);
-          tRoll = lerp(dir * (0.20 + drag * 0.5), 0, u);
-          hYaw = lerp(-dir * 0.56, 0, u);
-          hRoll = lerp(dir * 0.08, 0, u);
+          // Weighty 45% follow-through settle hold with inertial overshoot before relaxing to 2H guard.
+          const rawR = clamp((progress - activeEnd) / (1 - activeEnd), 0, 1);
+          const holdT = clamp(rawR / 0.45, 0, 1);
+          const overshoot = rawR < 0.45 ? Math.sin(holdT * Math.PI) * 0.13 : 0;
+          const settleDrift = -0.09 * holdT;
+          const relaxU = rawR < 0.45 ? 0 : easeInOutCubic((rawR - 0.45) / 0.55);
+          poseDamp = rawR < 0.45 ? dampMed : dampSoft;
 
-          rsX = lerp(-0.96, -0.36, u);
-          rsY = lerp(endRsY + dir * drag, -0.12, u);
-          rsZ = lerp(endRsZ, -0.18, u);
-          reX = lerp(-0.14, -0.62, u);
-          rhX = lerp(0.96, -0.34, u);
-          rhY = lerp(dir * 0.68, -0.28, u);
-          rhZ = lerp(dir * 0.42, 0.56, u);
+          tPitch = baseHunch + lerp(0.27 + overshoot * 0.45, 0.08, relaxU);
+          tYaw = lerp(endTorsoYaw + dir * (overshoot * 0.45 + settleDrift * 0.35), 0, relaxU);
+          tRoll = lerp(dir * (0.20 + overshoot * 0.4), 0, relaxU);
+          hYaw = lerp(-dir * 0.54, 0, relaxU);
+          hRoll = lerp(dir * 0.09, 0, relaxU);
 
-          lsX = lerp(-0.92, -0.58, u);
-          lsY = lerp(dir > 0 ? 0.52 : -1.12, -0.54, u);
-          lsZ = lerp(dir > 0 ? 0.38 : -0.28, -0.14, u);
-          leX = lerp(-0.34, -0.78, u);
-          lhX = lerp(0.34, 0.14, u);
-          lhY = lerp(-0.18, 0.36, u);
-          cloakExtraYaw = lerp(dir * 0.64, 0, u);
+          rsX = lerp(-1.14 + settleDrift * 0.5, -0.36, relaxU);
+          rsY = lerp(endRsY + dir * (overshoot + settleDrift), -0.12, relaxU);
+          rsZ = lerp(endRsZ, -0.18, relaxU);
+          reX = lerp(-0.10, -0.62, relaxU);
+          rhX = lerp(0.92, -0.34, relaxU);
+          rhY = lerp(dir * (0.62 + overshoot * 0.5), -0.28, relaxU);
+          rhZ = lerp(dir * 0.46, 0.56, relaxU);
+
+          lsX = lerp(-1.04, -0.58, relaxU);
+          lsY = lerp((dir > 0 ? 1.02 : -1.12) + dir * overshoot * 0.6, -0.54, relaxU);
+          lsZ = lerp(dir > 0 ? 0.28 : -0.24, -0.14, relaxU);
+          leX = lerp(-0.30, -0.78, relaxU);
+          lhX = lerp(0.36, 0.14, relaxU);
+          lhY = lerp(-0.22, 0.36, relaxU);
+          cloakExtraYaw = lerp(dir * 0.66, 0, relaxU);
         }
       } else if (isDualWield) {
         // AGILE DUAL-WIELD TWIN SICKLES / SPLIT SHEARS:
-        // Rapid alternating right (+1) and left (-1) sweeping crescents + crossed scissor follow-through!
-        const coilTorsoYaw = -dir * 0.84;
-        const endTorsoYaw = dir * 0.92;
+        // True -115° -> +110° full-arc cross-body sweeps alternating right (+1) and left (-1) + 45% settle!
+        const coilTorsoYaw = -dir * 0.32; // + pelvis (-0.24) = -0.56 rad (-32°)
+        const endTorsoYaw = dir * 0.38;   // + pelvis (+0.28) = +0.66 rad (+38°)
         if (progress < windEnd) {
           poseDamp = dampMed;
           const u = easeInOutCubic(progress / windEnd);
-          const startTY = chained ? -dir * 0.86 : 0;
-          tPitch = baseHunch + lerp(0.14, 0.24, u);
-          tYaw = -pelvisYaw * 0.42 + lerp(startTY, coilTorsoYaw, u);
-          tRoll = lerp(chained ? -dir * 0.10 : 0, -dir * 0.15, u);
-          hYaw = lerp(chained ? dir * 0.40 : 0, dir * 0.48, u);
+          const startTY = chained ? -dir * 0.38 : 0;
+          tPitch = baseHunch + lerp(chained ? 0.245 : 0.12, 0.16, u);
+          tYaw = lerp(startTY, coilTorsoYaw, u);
+          tRoll = lerp(chained ? -dir * 0.14 : 0, -dir * 0.16, u);
+          hYaw = lerp(chained ? dir * 0.44 : 0, dir * 0.48, u);
 
           if (dir > 0) {
-            // Right sickle winds wide back; left sickle cocks low-inward across flank.
-            rsX = lerp(chained ? -0.94 : -0.26, -1.36, u);
-            rsY = lerp(-0.24, -1.04, u);
-            rsZ = lerp(-0.28, -0.98, u);
+            rsX = lerp(chained ? -1.06 : -0.26, -1.32, u);
+            rsY = lerp(chained ? -0.92 : -0.24, -1.45, u);
+            rsZ = lerp(-0.28, -0.32, u);
             reX = lerp(-0.52, -0.68, u);
-            rhX = lerp(0.20, -0.18, u);
-            rhY = lerp(-0.26, -0.64, u);
-            rhZ = lerp(0.24, -0.44, u);
+            rhX = lerp(0.20, -0.12, u);
+            rhY = lerp(-0.26, -0.58, u);
+            rhZ = lerp(0.24, -0.42, u);
 
-            lsX = lerp(chained ? -0.96 : -0.26, 0.34, u);
-            lsY = lerp(0.24, -0.42, u);
-            lsZ = lerp(0.28, 0.46, u);
+            lsX = lerp(chained ? -1.16 : -0.26, 0.24, u);
+            lsY = lerp(chained ? -1.26 : 0.24, -0.46, u);
+            lsZ = lerp(0.28, 0.36, u);
             leX = lerp(-0.52, -0.82, u);
             lhX = lerp(0.20, 0.36, u);
             lhY = lerp(0.26, 0.40, u);
             lhZ = lerp(-0.24, -0.34, u);
           } else {
-            // Left sickle winds wide back; right sickle cocks low-inward across flank!
-            lsX = lerp(chained ? -0.94 : -0.26, -1.36, u);
-            lsY = lerp(0.24, 1.04, u);
-            lsZ = lerp(0.28, 0.98, u);
+            lsX = lerp(chained ? -1.06 : -0.26, -1.32, u);
+            lsY = lerp(chained ? 0.92 : 0.24, 1.45, u);
+            lsZ = lerp(0.28, 0.32, u);
             leX = lerp(-0.52, -0.68, u);
-            lhX = lerp(0.20, -0.18, u);
-            lhY = lerp(0.26, 0.64, u);
-            lhZ = lerp(-0.24, 0.44, u);
+            lhX = lerp(0.20, -0.12, u);
+            lhY = lerp(0.26, 0.58, u);
+            lhZ = lerp(-0.24, 0.42, u);
 
-            rsX = lerp(chained ? -0.96 : -0.26, 0.34, u);
-            rsY = lerp(-0.24, 0.42, u);
-            rsZ = lerp(-0.28, -0.46, u);
+            rsX = lerp(chained ? -1.16 : -0.26, 0.24, u);
+            rsY = lerp(chained ? 1.26 : -0.24, 0.46, u);
+            rsZ = lerp(-0.28, -0.36, u);
             reX = lerp(-0.52, -0.82, u);
             rhX = lerp(0.20, 0.36, u);
             rhY = lerp(-0.26, -0.40, u);
@@ -2443,41 +2754,39 @@ export class ArticulatedRig {
           const armU = easeInOutCubic(clamp((rawU - 0.02) / 0.98, 0, 1));
           const sweepPeak = Math.sin(armU * Math.PI);
 
-          tPitch = baseHunch + lerp(0.24, 0.34, torsoU);
-          tYaw = -pelvisYaw * 0.42 + lerp(coilTorsoYaw, endTorsoYaw, torsoU);
-          tRoll = lerp(-dir * 0.15, dir * 0.15, torsoU);
+          tPitch = baseHunch + lerp(0.16, 0.245, torsoU); // +14° strike lean
+          tYaw = lerp(coilTorsoYaw, endTorsoYaw, torsoU);
+          tRoll = lerp(-dir * 0.16, dir * 0.16, torsoU);
           hYaw = lerp(dir * 0.48, -dir * 0.46, torsoU);
 
           if (dir > 0) {
-            // Lightning right-arm slash across + off-hand begins predatory scissor counter-sweep!
-            rsX = lerp(-1.36, -0.94, armU) - sweepPeak * 0.16;
-            rsY = lerp(-1.04, 1.18, armU);
-            rsZ = lerp(-0.98, 0.36, armU);
-            reX = lerp(-0.68, -0.12, armU);
-            rhX = lerp(0.22, 0.90, smoothstep(0, 0.55, armU));
-            rhY = lerp(-0.64, 0.66, armU);
-            rhZ = lerp(-0.44, 0.42, armU);
+            rsX = lerp(-1.32, -1.16, armU) - sweepPeak * 0.14;
+            rsY = lerp(-1.45, 1.26, armU);
+            rsZ = lerp(-0.32, 0.24, armU);
+            reX = lerp(-0.68, -0.10, armU);
+            rhX = lerp(0.22, 0.88, smoothstep(0, 0.55, armU));
+            rhY = lerp(-0.58, 0.62, armU);
+            rhZ = lerp(-0.42, 0.44, armU);
 
-            lsX = lerp(0.34, -0.68, armU);
-            lsY = lerp(-0.42, -0.62, armU);
-            lsZ = lerp(0.46, 0.12, armU);
+            lsX = lerp(0.24, -0.78, armU);
+            lsY = lerp(-0.46, -0.72, armU);
+            lsZ = lerp(0.36, 0.16, armU);
             leX = lerp(-0.82, -0.48, armU);
             lhX = lerp(0.36, 0.54, armU);
             lhY = lerp(0.40, -0.32, armU);
             lhZ = lerp(-0.34, -0.16, armU);
           } else {
-            // Lightning left-arm slash across + right hand counter-poised in scissor line!
-            lsX = lerp(-1.36, -0.94, armU) - sweepPeak * 0.16;
-            lsY = lerp(1.04, -1.18, armU);
-            lsZ = lerp(0.98, -0.36, armU);
-            leX = lerp(-0.68, -0.12, armU);
-            lhX = lerp(0.22, 0.90, smoothstep(0, 0.55, armU));
-            lhY = lerp(0.64, -0.66, armU);
-            lhZ = lerp(0.44, -0.42, armU);
+            lsX = lerp(-1.32, -1.16, armU) - sweepPeak * 0.14;
+            lsY = lerp(1.45, -1.26, armU);
+            lsZ = lerp(0.32, -0.24, armU);
+            leX = lerp(-0.68, -0.10, armU);
+            lhX = lerp(0.22, 0.88, smoothstep(0, 0.55, armU));
+            lhY = lerp(0.58, -0.62, armU);
+            lhZ = lerp(0.42, -0.44, armU);
 
-            rsX = lerp(0.34, -0.68, armU);
-            rsY = lerp(0.42, 0.62, armU);
-            rsZ = lerp(-0.46, -0.12, armU);
+            rsX = lerp(0.24, -0.78, armU);
+            rsY = lerp(0.46, 0.72, armU);
+            rsZ = lerp(-0.36, -0.16, armU);
             reX = lerp(-0.82, -0.48, armU);
             rhX = lerp(0.36, 0.54, armU);
             rhY = lerp(-0.40, 0.32, armU);
@@ -2487,90 +2796,97 @@ export class ArticulatedRig {
           cloakExtraYaw = lerp(-dir * 0.38, dir * 0.56, torsoU);
           targetTailFlare = 0.85 * sweepPeak;
         } else {
-          // Crossed scissor follow-through snap (0.54..0.76) -> agile twin-sickle settle (0.76..1.0)!
-          poseDamp = dampSoft;
-          const rawR = (progress - activeEnd) / (1 - activeEnd);
-          const scissorCross = Math.sin(clamp(rawR / 0.45, 0, 1) * Math.PI);
-          const u = easeInOutCubic(rawR);
+          // Hold follow-through for first 45% of recovery with inertial settle, then relax to dual guard.
+          const rawR = clamp((progress - activeEnd) / (1 - activeEnd), 0, 1);
+          const holdT = clamp(rawR / 0.45, 0, 1);
+          const overshoot = rawR < 0.45 ? Math.sin(holdT * Math.PI) * 0.10 : 0;
+          const settleDrift = -0.07 * holdT;
+          const relaxU = rawR < 0.45 ? 0 : easeInOutCubic((rawR - 0.45) / 0.55);
+          poseDamp = rawR < 0.45 ? dampMed : dampSoft;
 
-          tPitch = baseHunch + lerp(0.34, 0.12, u);
-          tYaw = -pelvisYaw * 0.42 + lerp(endTorsoYaw, 0, u);
-          tRoll = lerp(dir * 0.15, 0, u);
-          hYaw = lerp(-dir * 0.46, 0, u);
+          tPitch = baseHunch + lerp(0.245 + overshoot * 0.3, 0.12, relaxU);
+          tYaw = lerp(endTorsoYaw + dir * (overshoot * 0.4 + settleDrift * 0.3), 0, relaxU);
+          tRoll = lerp(dir * 0.16, 0, relaxU);
+          hYaw = lerp(-dir * 0.46, 0, relaxU);
 
-          const rStartX = dir > 0 ? -0.94 : -0.68;
-          const rStartY = dir > 0 ? 1.18 : 0.62;
-          const rStartZ = dir > 0 ? 0.36 : -0.12;
-          const lStartX = dir > 0 ? -0.68 : -0.94;
-          const lStartY = dir > 0 ? -0.62 : -1.18;
-          const lStartZ = dir > 0 ? 0.12 : -0.36;
+          const rStartX = dir > 0 ? -1.16 : -0.78;
+          const rStartY = dir > 0 ? 1.26 + overshoot + settleDrift : 0.72;
+          const rStartZ = dir > 0 ? 0.24 : -0.16;
+          const lStartX = dir > 0 ? -0.78 : -1.16;
+          const lStartY = dir > 0 ? -0.72 : -(1.26 + overshoot + settleDrift);
+          const lStartZ = dir > 0 ? 0.16 : -0.24;
 
-          rsX = lerp(rStartX, -0.26, u) - scissorCross * 0.22;
-          rsY = lerp(rStartY, -0.24, u) + scissorCross * 0.36;
-          rsZ = lerp(rStartZ, -0.28, u) + scissorCross * 0.18;
-          reX = lerp(dir > 0 ? -0.12 : -0.48, -0.52, u);
-          rhX = lerp(dir > 0 ? 0.90 : 0.54, 0.20, u);
-          rhY = lerp(dir > 0 ? 0.66 : 0.32, -0.26, u);
-          rhZ = lerp(dir > 0 ? 0.42 : 0.16, 0.24, u);
+          rsX = lerp(rStartX, -0.26, relaxU);
+          rsY = lerp(rStartY, -0.24, relaxU);
+          rsZ = lerp(rStartZ, -0.28, relaxU);
+          reX = lerp(dir > 0 ? -0.10 : -0.48, -0.52, relaxU);
+          rhX = lerp(dir > 0 ? 0.88 : 0.54, 0.20, relaxU);
+          rhY = lerp(dir > 0 ? 0.62 : 0.32, -0.26, relaxU);
+          rhZ = lerp(dir > 0 ? 0.44 : 0.16, 0.24, relaxU);
 
-          lsX = lerp(lStartX, -0.26, u) - scissorCross * 0.22;
-          lsY = lerp(lStartY, 0.24, u) - scissorCross * 0.36;
-          lsZ = lerp(lStartZ, 0.28, u) - scissorCross * 0.18;
-          leX = lerp(dir > 0 ? -0.48 : -0.12, -0.52, u);
-          lhX = lerp(dir > 0 ? 0.54 : 0.90, 0.20, u);
-          lhY = lerp(dir > 0 ? -0.32 : -0.66, 0.26, u);
-          lhZ = lerp(dir > 0 ? -0.16 : -0.42, -0.24, u);
-          cloakExtraYaw = lerp(dir * 0.52, 0, u);
+          lsX = lerp(lStartX, -0.26, relaxU);
+          lsY = lerp(lStartY, 0.24, relaxU);
+          lsZ = lerp(lStartZ, 0.28, relaxU);
+          leX = lerp(dir > 0 ? -0.48 : -0.10, -0.52, relaxU);
+          lhX = lerp(dir > 0 ? 0.54 : 0.88, 0.20, relaxU);
+          lhY = lerp(dir > 0 ? -0.32 : -0.62, 0.26, relaxU);
+          lhZ = lerp(dir > 0 ? -0.16 : -0.44, -0.24, relaxU);
+          cloakExtraYaw = lerp(dir * 0.52, 0, relaxU);
         }
       } else {
-        // STANDARD 1H BLADE / ENEMY / BOSS SWORD SLASH: fluid 3-phase torso-lead arc.
-        const coilTorsoYaw = -dir * 0.88;
-        const endTorsoYaw = dir * 0.96;
-        const coilRsY = -dir * 0.94;
-        const endRsY = dir * 1.12;
-        const coilRsZ = dir > 0 ? -0.96 : 0.34;
-        const endRsZ = dir > 0 ? 0.26 : -0.90;
-        const coilRhY = -dir * 0.58;
-        const endRhY = dir * 0.62;
-        const coilRhZ = -dir * 0.46;
-        const endRhZ = dir * 0.36;
+        // STANDARD 1H BLADE / ALL REGULAR ENEMIES / ALL BOSSES:
+        // Stage 1 (Coil): arm draws back to -115°, torso counter-rotates -32°, rear shoulder dips.
+        // Stage 2 (Carry-Through): whips past 0° all the way to +110°, torso +38° yaw & +14° forward lean.
+        // Stage 3 (Settle): holds +95°..+110° with inertial overshoot for first 45% of recovery,
+        //   then relaxes smoothly ONLY if no chained swing follows; chained combos launch directly
+        //   from previous follow-through (+110° -> -110°) for continuous figure-eight swordsmanship!
+        const coilTorsoYaw = -dir * 0.32; // + pelvis (-0.24) = -0.56 rad (-32°)
+        const endTorsoYaw = dir * 0.38;   // + pelvis (+0.28) = +0.66 rad (+38°)
+        const coilRsY = -dir * 1.45;      // + worldTorso (-0.56) = -2.01 rad (-115°)
+        const endRsY = dir * 1.26;        // + worldTorso (+0.66) = +1.92 rad (+110°)
+        const coilRsZ = dir > 0 ? -0.30 : 0.22;
+        const endRsZ = dir > 0 ? 0.24 : -0.30;
+        const coilRhY = -dir * 0.54;
+        const endRhY = dir * 0.58;
+        const coilRhZ = -dir * 0.40;
+        const endRhZ = dir * 0.44;
 
         if (progress < 0.23) {
           poseDamp = dampMed;
           const u = easeInOutCubic(progress / 0.23);
-          const startTorsoYaw = chained ? -dir * 0.92 : 0;
-          const startTorsoPitch = baseHunch + (chained ? 0.26 : 0.10);
-          const startRsX = chained ? -1.00 : -0.22;
-          const startRsY = chained ? -dir * 1.04 : -0.14;
-          const startRsZ = chained ? coilRsZ * 0.85 : -0.18;
-          const startReX = chained ? -0.20 : -0.36;
-          const startRhX = chained ? 0.78 : 0.16;
-          const startRhY = chained ? -dir * 0.56 : -0.22;
-          const startRhZ = chained ? -dir * 0.34 : 0.18;
+          const startTorsoYaw = chained ? -dir * 0.38 : 0;
+          const startTorsoPitch = baseHunch + (chained ? 0.245 : 0.08);
+          const startRsX = chained ? -1.16 : -0.22;
+          const startRsY = chained ? -dir * 1.26 : -0.14;
+          const startRsZ = chained ? coilRsZ : -0.18;
+          const startReX = chained ? -0.10 : -0.36;
+          const startRhX = chained ? 0.86 : 0.16;
+          const startRhY = chained ? -dir * 0.58 : -0.22;
+          const startRhZ = chained ? -dir * 0.44 : 0.18;
 
-          tPitch = lerp(startTorsoPitch, baseHunch + 0.18, u);
-          tYaw = -pelvisYaw * 0.45 + lerp(startTorsoYaw, coilTorsoYaw, u);
-          tRoll = lerp(chained ? -dir * 0.12 : 0, -dir * 0.14, u);
-          hYaw = lerp(chained ? dir * 0.46 : 0, dir * 0.52, u);
+          tPitch = lerp(startTorsoPitch, baseHunch + 0.12, u);
+          tYaw = lerp(startTorsoYaw, coilTorsoYaw, u);
+          tRoll = lerp(chained ? -dir * 0.14 : 0, -dir * 0.15, u); // Rear shoulder dip
+          hYaw = lerp(chained ? dir * 0.46 : 0, dir * 0.50, u);
 
-          rsX = lerp(startRsX, dir > 0 ? -1.42 : -1.22, u);
+          rsX = lerp(startRsX, -1.32, u);
           rsY = lerp(startRsY, coilRsY, u);
           rsZ = lerp(startRsZ, coilRsZ, u);
-          reX = lerp(startReX, -0.64, u);
-          rhX = lerp(startRhX, -0.24, u);
+          reX = lerp(startReX, -0.66, u);
+          rhX = lerp(startRhX, -0.16, u);
           rhY = lerp(startRhY, coilRhY, u);
           rhZ = lerp(startRhZ, coilRhZ, u);
 
           if (isHoldingTorch) {
-            lsX = -0.70;
+            lsX = -0.72;
             lsY = -0.20;
             lsZ = 0.34;
             leX = -0.54;
             lhX = -0.22;
           } else {
-            lsX = lerp(chained ? 0.46 : 0.08, dir > 0 ? -0.58 : 0.48, u);
-            lsY = lerp(0, -dir * 0.30, u);
-            lsZ = lerp(0.14, 0.42, u);
+            lsX = lerp(chained ? 0.54 : 0.08, dir > 0 ? -0.62 : 0.48, u);
+            lsY = lerp(0, -dir * 0.32, u);
+            lsZ = lerp(0.14, 0.40, u);
             leX = lerp(-0.24, -0.74, u);
           }
           cloakExtraYaw = -dir * 0.38 * u;
@@ -2578,21 +2894,21 @@ export class ArticulatedRig {
         } else if (progress < 0.54) {
           poseDamp = dampActive;
           const rawU = (progress - 0.23) / 0.31;
-          const torsoU = easeInOutCubic(clamp((rawU + 0.15) / 1.15, 0, 1));
-          const armU = easeInOutCubic(clamp((rawU - 0.03) / 0.97, 0, 1));
-          const wristU = easeInOutCubic(clamp((rawU - 0.07) / 0.93, 0, 1));
+          const torsoU = easeInOutCubic(clamp((rawU + 0.14) / 1.14, 0, 1));
+          const armU = easeInOutCubic(clamp((rawU - 0.02) / 0.98, 0, 1));
+          const wristU = easeInOutCubic(clamp((rawU - 0.06) / 0.94, 0, 1));
           const sweepPeak = Math.sin(armU * Math.PI);
 
-          tPitch = baseHunch + lerp(0.18, 0.30, torsoU);
-          tYaw = -pelvisYaw * 0.45 + lerp(coilTorsoYaw, endTorsoYaw, torsoU);
-          tRoll = lerp(-dir * 0.14, dir * 0.14, torsoU);
-          hYaw = lerp(dir * 0.52, -dir * 0.50, torsoU);
+          tPitch = baseHunch + lerp(0.12, 0.245, torsoU); // +14° committed forward lean into strike
+          tYaw = lerp(coilTorsoYaw, endTorsoYaw, torsoU);
+          tRoll = lerp(-dir * 0.15, dir * 0.15, torsoU);
+          hYaw = lerp(dir * 0.50, -dir * 0.48, torsoU);
 
-          rsX = lerp(dir > 0 ? -1.42 : -1.22, -0.98, armU) - sweepPeak * 0.12;
+          rsX = lerp(-1.32, -1.16, armU) - sweepPeak * 0.12;
           rsY = lerp(coilRsY, endRsY, armU);
           rsZ = lerp(coilRsZ, endRsZ, armU);
-          reX = lerp(-0.64, -0.14, armU);
-          rhX = lerp(0.32, 0.88, smoothstep(0.0, 0.55, wristU));
+          reX = lerp(-0.66, -0.10, armU);
+          rhX = lerp(0.24, 0.86, smoothstep(0.0, 0.55, wristU));
           rhY = lerp(coilRhY, endRhY, wristU);
           rhZ = lerp(coilRhZ, endRhZ, wristU);
 
@@ -2603,43 +2919,52 @@ export class ArticulatedRig {
             leX = -0.52;
             lhX = -0.22;
           } else {
-            lsX = lerp(dir > 0 ? -0.58 : 0.48, dir > 0 ? 0.64 : -0.54, torsoU);
-            lsY = lerp(-dir * 0.30, dir * 0.32, torsoU);
-            lsZ = lerp(0.42, 0.34, torsoU);
+            lsX = lerp(dir > 0 ? -0.62 : 0.48, dir > 0 ? 0.62 : -0.54, torsoU);
+            lsY = lerp(-dir * 0.32, dir * 0.34, torsoU);
+            lsZ = lerp(0.40, 0.34, torsoU);
             leX = lerp(-0.74, -0.28, torsoU);
           }
-          cloakExtraPitch = 0.36 * sweepPeak;
+          cloakExtraPitch = 0.38 * sweepPeak;
           cloakExtraYaw = lerp(-dir * 0.38, dir * 0.58, torsoU);
           targetTailFlare = 0.85 * sweepPeak;
         } else {
-          poseDamp = dampSoft;
-          const u = easeInOutCubic((progress - 0.54) / 0.46);
-          tPitch = baseHunch + lerp(0.30, 0.10, u);
-          tYaw = -pelvisYaw * 0.45 + lerp(endTorsoYaw, 0.0, u);
-          tRoll = lerp(dir * 0.14, 0.0, u);
-          hYaw = lerp(-dir * 0.50, 0.0, u);
+          // Hold follow-through (+95°..+110°) with inertial overshoot/settle for first 45% of recovery;
+          // smoothly relax back to guard over remaining 55% ONLY if no chained swing follows.
+          const rawR = clamp((progress - 0.54) / 0.46, 0, 1);
+          const holdT = clamp(rawR / 0.45, 0, 1);
+          const overshoot = rawR < 0.45 ? Math.sin(holdT * Math.PI) * 0.11 : 0;
+          const settleDrift = -0.08 * holdT;
+          const relaxU = rawR < 0.45 ? 0 : easeInOutCubic((rawR - 0.45) / 0.55);
+          poseDamp = rawR < 0.45 ? dampMed : dampSoft;
 
-          rsX = lerp(-0.98, -0.20, u);
-          rsY = lerp(endRsY, -0.14, u);
-          rsZ = lerp(endRsZ, -0.18, u);
-          reX = lerp(-0.14, -0.36, u);
-          rhX = lerp(0.88, 0.16, u);
-          rhY = lerp(endRhY, -0.22, u);
-          rhZ = lerp(endRhZ, 0.18, u);
+          const holdTorsoYaw = endTorsoYaw + dir * (overshoot * 0.40 + settleDrift * 0.35);
+          const holdArmY = endRsY + dir * (overshoot + settleDrift);
+          tPitch = baseHunch + lerp(0.245 + overshoot * 0.35, 0.08, relaxU);
+          tYaw = lerp(holdTorsoYaw, 0.0, relaxU);
+          tRoll = lerp(dir * 0.15, 0.0, relaxU);
+          hYaw = lerp(-dir * 0.48, 0.0, relaxU);
+
+          rsX = lerp(-1.16 + settleDrift * 0.45, -0.20, relaxU);
+          rsY = lerp(holdArmY, -0.14, relaxU);
+          rsZ = lerp(endRsZ, -0.18, relaxU);
+          reX = lerp(-0.10, -0.36, relaxU);
+          rhX = lerp(0.86, 0.16, relaxU);
+          rhY = lerp(endRhY + dir * overshoot * 0.5, -0.22, relaxU);
+          rhZ = lerp(endRhZ, 0.18, relaxU);
 
           if (isHoldingTorch) {
-            lsX = lerp(-0.64, -0.84, u);
-            lsY = lerp(-0.22, -0.16, u);
-            lsZ = lerp(0.38, 0.26, u);
-            leX = lerp(-0.52, -0.56, u);
+            lsX = lerp(-0.64, -0.84, relaxU);
+            lsY = lerp(-0.22, -0.16, relaxU);
+            lsZ = lerp(0.38, 0.26, relaxU);
+            leX = lerp(-0.52, -0.56, relaxU);
             lhX = -0.22;
           } else {
-            lsX = lerp(dir > 0 ? 0.64 : -0.54, 0.08, u);
-            lsY = lerp(dir * 0.32, 0, u);
-            lsZ = lerp(0.34, 0.14, u);
-            leX = lerp(-0.28, -0.24, u);
+            lsX = lerp(dir > 0 ? 0.62 : -0.54, 0.08, relaxU);
+            lsY = lerp(dir * 0.34, 0, relaxU);
+            lsZ = lerp(0.34, 0.14, relaxU);
+            leX = lerp(-0.28, -0.24, relaxU);
           }
-          cloakExtraYaw = lerp(dir * 0.52, 0.0, u);
+          cloakExtraYaw = lerp(dir * 0.52, 0.0, relaxU);
         }
       }
     } else if (state === 'thrust') {
@@ -3269,9 +3594,24 @@ export class ArticulatedRig {
     this.cloakYaw1 += (targetYaw1 - this.cloakYaw1) * k1;
     this.cloakYaw2 += (targetYaw2 - this.cloakYaw2) * k2;
 
-    j.cloakUpper.rotation.set(this.cloakPitch0, this.cloakYaw0, -this.cloakYaw0 * 0.36);
+    j.cloakUpper.rotation.set(
+      this.cloakPitch0 * 0.36,
+      this.cloakYaw0 * 0.34,
+      -this.cloakYaw0 * 0.16,
+    );
     j.cloakMid.rotation.set(this.cloakPitch1, this.cloakYaw1 * 0.48, -this.cloakYaw1 * 0.46);
     j.cloakLower.rotation.set(this.cloakPitch2, this.cloakYaw2 * 0.38, -this.cloakYaw2 * 0.52);
+
+    // Feed velocity-reactive trail & lateral sway into the sculpted cape vertex shader (zero allocations).
+    const targetCapeVel = clamp(
+      speedRatio * 0.92 + cloakExtraPitch * 0.85 + airBlend * 0.95,
+      0,
+      2.2,
+    );
+    const targetCapeSway = clamp(-turnRate * 0.16 + cloakExtraYaw * 0.65, -1.5, 1.5);
+    this.capeVelCur += (targetCapeVel - this.capeVelCur) * k1;
+    this.capeSwayCur += (targetCapeSway - this.capeSwayCur) * k1;
+    this.clothUniforms.uMoveVel.value.set(this.capeVelCur, this.capeSwayCur);
 
     // Dynamic outward split-whip on Ronin's split haori coat tails during iaijutsu dashes & slashes.
     if (this.visualHooks.splitTailLeft && this.visualHooks.splitTailRight) {
@@ -3304,12 +3644,45 @@ export function createArticulatedRig(
   configInput: Partial<RigStyleConfig> = PLAYER_TRAVELER_RIG_STYLE,
 ): ArticulatedRig {
   const style: RigStyleConfig = { ...BASE_RIG_DEFAULTS, ...configInput };
+  const isModular = style.enableModularBody === true;
   const g = getSharedRigGeometries();
-  const { clothMat, armorMat, lanternMat } = createRigMaterials(style);
+  const {
+    clothMat,
+    capeMat,
+    leatherMat,
+    armorMat,
+    lanternMat,
+    rimBrightnessUniform,
+    clothUniforms,
+    capeAnimRefs,
+  } = createRigMaterials(style);
   const visualHooks: RigVisualHooks = {};
 
-  const ownedMaterials: THREE.Material[] = [clothMat, armorMat];
+  const ownedMaterials: THREE.Material[] = [clothMat, capeMat, leatherMat, armorMat];
   if (lanternMat) ownedMaterials.push(lanternMat);
+
+  const torsoScalables: THREE.Object3D[] = [];
+  const pelvisScalables: THREE.Object3D[] = [];
+  const limbScalables: THREE.Object3D[] = [];
+  const cloakLengthScalables: THREE.Object3D[] = [];
+  const modularShoulderGroups: Record<BodyShoulderVariant, THREE.Object3D[]> = {
+    none: [],
+    cloak_mantle: [],
+    broad_pauldrons: [],
+    sode_plates: [],
+    jagged_shawl: [],
+  };
+  const modularLowerGroups: Record<BodyLowerVariant, THREE.Object3D[]> = {
+    tunic: [],
+    flowing_cape: [],
+    hakama_skirt: [],
+    split_robes: [],
+  };
+  let modularHeadGroups: Record<BodyHeadVariant, THREE.Group> | null = null;
+  let modSplitLeftMid: THREE.Group | null = null;
+  let modSplitLeftLow: THREE.Group | null = null;
+  let modSplitRightMid: THREE.Group | null = null;
+  let modSplitRightLow: THREE.Group | null = null;
 
   const root = new THREE.Group();
   root.name = 'articulated_rig';
@@ -3349,11 +3722,11 @@ export function createArticulatedRig(
   pelvis.name = 'pelvis';
   pelvis.position.set(0, pelvisBaseY, 0);
   const accentMat =
-    style.accentColor !== undefined
+    isModular || style.accentColor !== undefined
       ? new THREE.MeshPhongMaterial({
-          color: style.accentColor,
+          color: style.accentColor ?? 0x6c8aa8,
           specular: 0xffe8b8,
-          shininess: 22,
+          shininess: 24,
           flatShading: false,
         })
       : null;
@@ -3363,18 +3736,76 @@ export function createArticulatedRig(
       normalScale: 0.9,
       isCharacter: true,
     });
-    applyCharacterSpecularShoulder(accentMat);
+    applyCharacterSpecularShoulder(accentMat, true, rimBrightnessUniform);
     ownedMaterials.push(accentMat);
   }
-  addMesh(pelvis, g.pelvis, clothMat, 0, 0, 0, 0, 0, 0, waistW, 1, 1);
-  addMesh(pelvis, g.belt, accentMat ?? armorMat, 0, 0, 0, 0, 0, 0, waistW, 1, 1);
+  const pelvisCoreMesh = addMesh(pelvis, g.pelvis, clothMat, 0, 0, 0, 0, 0, 0, waistW, 1, 1);
+  const beltMesh = addMesh(pelvis, g.belt, accentMat ?? armorMat, 0, 0, 0, 0, 0, 0, waistW, 1, 1);
   addMesh(pelvis, g.beltBuckle, armorMat);
   // Layered dark tunic skirts hanging below the belt.
-  addMesh(pelvis, g.tunicSkirtFront, clothMat, 0, 0.06, 0.14, -0.08, 0, 0, waistW, 1, 1);
-  addMesh(pelvis, g.tunicSkirtBack, clothMat, 0, 0.06, -0.14, 0.10, 0, 0, waistW, 1, 1);
+  const tunicFront = addMesh(pelvis, g.tunicSkirtFront, clothMat, 0, 0.06, 0.14, -0.08, 0, 0, waistW, 1, 1);
+  const tunicBack = addMesh(pelvis, g.tunicSkirtBack, clothMat, 0, 0.06, -0.14, 0.10, 0, 0, waistW, 1, 1);
+  if (isModular) {
+    pelvisScalables.push(pelvisCoreMesh, beltMesh, tunicFront, tunicBack);
+  }
 
   const shoulderStyle = style.shoulderStyle ?? 'standard';
-  if (shoulderStyle === 'traveler_mantle') {
+  if (isModular) {
+    // Pre-build modular hakama/kusazuri skirt panels + obi sash for `hakama_skirt` lower body.
+    const hakamaGroup = new THREE.Group();
+    hakamaGroup.name = 'modular_hakama_skirt';
+    const obiMat = accentMat ?? armorMat;
+    const obiMesh = addMesh(hakamaGroup, g.obiSash, obiMat, 0, 0, 0, 0, 0, 0, waistW * 1.04, 1, 1);
+    const knotMesh = addMesh(hakamaGroup, g.obiKnot, obiMat, 0, 0, 0, 0, 0, 0, waistW, 1, 1);
+    pelvisScalables.push(obiMesh, knotMesh);
+    const kusazuriAngles: ReadonlyArray<readonly [number, number, number, number, number]> = [
+      [-0.20 * waistW, 0.05, 0.08, -0.08, -0.35],
+      [0.20 * waistW, 0.05, 0.08, -0.08, 0.35],
+      [-0.23 * waistW, 0.05, -0.04, 0.04, -1.42],
+      [0.23 * waistW, 0.05, -0.04, 0.04, 1.42],
+    ];
+    for (let i = 0; i < kusazuriAngles.length; i++) {
+      const [kx, ky, kz, krx, kry] = kusazuriAngles[i];
+      const panel = new THREE.Group();
+      panel.position.set(kx, ky, kz);
+      panel.rotation.set(krx, kry, 0);
+      addMesh(panel, g.kusazuriPanel, clothMat, 0, 0, 0, 0, 0, 0, 1.12, 1.08, 1.05);
+      addMesh(panel, g.kusazuriLace, obiMat);
+      addMesh(panel, g.kusazuriLace, armorMat, 0, -0.14, 0.002);
+      hakamaGroup.add(panel);
+    }
+    hakamaGroup.visible = false;
+    pelvis.add(hakamaGroup);
+    modularLowerGroups.hakama_skirt.push(hakamaGroup);
+
+    // Subtle royal tabard front strip for `split_robes` lower body.
+    const robeFrontStrip = addMesh(
+      pelvis,
+      g.royalTabardStrip,
+      accentMat ?? armorMat,
+      0,
+      0.06,
+      0.15,
+      -0.08,
+      0,
+      0,
+      waistW,
+      1.18,
+      1,
+    );
+    robeFrontStrip.visible = false;
+    pelvisScalables.push(robeFrontStrip);
+    modularLowerGroups.split_robes.push(robeFrontStrip);
+
+    // Classic sword-belt scabbard mounted on left hip for Traveler / custom builds.
+    const scabbardGroup = new THREE.Group();
+    scabbardGroup.name = 'traveler_scabbard';
+    scabbardGroup.position.set(-0.20 * waistW, 0.06, -0.05);
+    scabbardGroup.rotation.set(0.68, 0.12, 0.24);
+    addMesh(scabbardGroup, g.travelerScabbard, clothMat);
+    addMesh(scabbardGroup, g.travelerScabbardTip, armorMat);
+    pelvis.add(scabbardGroup);
+  } else if (shoulderStyle === 'traveler_mantle') {
     // Player Traveler: sleek diagonal sword-belt scabbard mounted along left hip.
     const scabbardGroup = new THREE.Group();
     scabbardGroup.name = 'traveler_scabbard';
@@ -3422,17 +3853,67 @@ export function createArticulatedRig(
   }
   root.add(pelvis);
 
-  // --- Torso (child of pelvis) ---
+  // --- Torso (child of pelvis; YXZ order for clean horizontal twist + forward strike pitch) ---
   const torso = new THREE.Group();
   torso.name = 'torso';
+  torso.rotation.order = 'YXZ';
   torso.position.set(0, 0.13, 0);
-  addMesh(torso, g.torso, clothMat, 0, 0, 0, 0, 0, 0, style.torsoWidth, 1, 1);
+  const torsoCoreMesh = addMesh(torso, g.torso, clothMat, 0, 0, 0, 0, 0, 0, style.torsoWidth, 1, 1);
   // Silver-steel chest trim + gorget collar so torso twist reads unmistakably at 2x ASCII.
-  addMesh(torso, g.chestPlate, armorMat, 0, 0, 0, 0, 0, 0, style.torsoWidth * 0.94, 1, 1);
-  addMesh(torso, g.gorgetCollar, armorMat, 0, 0, 0, 0, 0, 0, style.torsoWidth, 1, 1);
+  const chestPlateMesh = addMesh(torso, g.chestPlate, armorMat, 0, 0, 0, 0, 0, 0, style.torsoWidth * 0.94, 1, 1);
+  const gorgetMesh = addMesh(torso, g.gorgetCollar, armorMat, 0, 0, 0, 0, 0, 0, style.torsoWidth, 1, 1);
+  if (isModular) {
+    torsoScalables.push(torsoCoreMesh, chestPlateMesh, gorgetMesh);
+  }
 
   // Modular torso/shoulder silhouette overlays attached to torso.
-  if (shoulderStyle === 'traveler_mantle') {
+  if (isModular) {
+    // 1. Cloak Mantle torso overlay (diagonal baldric + elevated cloth gorget + ceremonial collar)
+    const mantleTorso = new THREE.Group();
+    mantleTorso.name = 'mod_torso_cloak_mantle';
+    addMesh(mantleTorso, g.travelerBaldric, accentMat ?? armorMat, 0, 0, 0, 0, 0, 0.56, 1, 1, 1);
+    addMesh(mantleTorso, g.gorgetCollar, clothMat, 0, -0.02, 0, 0, 0, 0, style.torsoWidth * 1.12, 1.15, 1.12);
+    torso.add(mantleTorso);
+    modularShoulderGroups.cloak_mantle.push(mantleTorso);
+
+    // 2. Broad Pauldrons torso overlay (3-tier ribbed heavy sentinel cuirass)
+    const broadTorso = new THREE.Group();
+    broadTorso.name = 'mod_torso_broad_pauldrons';
+    addMesh(broadTorso, g.ribbedChestBar, armorMat, 0, 0.36, 0.015, 0, 0, 0, style.torsoWidth * 0.98, 1, 1);
+    addMesh(broadTorso, g.ribbedChestBar, clothMat, 0, 0.27, 0.018, 0, 0, 0, style.torsoWidth * 0.94, 1, 1);
+    addMesh(broadTorso, g.ribbedChestBar, armorMat, 0, 0.18, 0.012, 0, 0, 0, style.torsoWidth * 0.88, 1, 1);
+    broadTorso.visible = false;
+    torso.add(broadTorso);
+    modularShoulderGroups.broad_pauldrons.push(broadTorso);
+
+    // 3. Sode Plates torso overlay (crossed ronin haori lapels)
+    const sodeTorso = new THREE.Group();
+    sodeTorso.name = 'mod_torso_sode_plates';
+    addMesh(sodeTorso, g.haoriCollarPanel, accentMat ?? armorMat, -0.09, 0.02, 0.01, 0, 0, -0.28);
+    addMesh(sodeTorso, g.haoriCollarPanel, armorMat, 0.09, 0.02, 0.02, 0, 0, 0.28);
+    sodeTorso.visible = false;
+    torso.add(sodeTorso);
+    modularShoulderGroups.sode_plates.push(sodeTorso);
+
+    // 4. Jagged Shawl torso overlay (asymmetrical ragged shoulder shawl + rib arches)
+    const shawlTorso = new THREE.Group();
+    shawlTorso.name = 'mod_torso_jagged_shawl';
+    addMesh(shawlTorso, g.raggedShawlDrape, clothMat, 0, 0.44, 0.0, 0.18, 0, 0, 1.06, 1, 1);
+    addMesh(shawlTorso, g.raggedShawlDrape, accentMat ?? armorMat, -0.04, 0.42, -0.03, 0.24, 0.12, 0.10, 0.94, 0.48, 0.88);
+    addMesh(shawlTorso, g.barkRibArch, armorMat, 0, 0.36, 0.02, 0.22, 0, 0, style.torsoWidth * 1.02, 1, 1);
+    shawlTorso.visible = false;
+    torso.add(shawlTorso);
+    modularShoulderGroups.jagged_shawl.push(shawlTorso);
+
+    // 5. High regal mantle collar shown with `split_robes` lower body (Pale Sovereign)
+    const royalCollar = new THREE.Group();
+    royalCollar.name = 'mod_royal_collar';
+    addMesh(royalCollar, g.royalMantleDrape, clothMat, 0, 0.02, 0, 0, 0, 0, style.torsoWidth * 1.04, 1.12, 1.06);
+    addMesh(royalCollar, g.royalMantleTrim, accentMat ?? armorMat, 0, 0.48, 0.08, 0, 0, 0, style.torsoWidth * 1.08, 0.88, 1.18);
+    royalCollar.visible = false;
+    torso.add(royalCollar);
+    modularLowerGroups.split_robes.push(royalCollar);
+  } else if (shoulderStyle === 'traveler_mantle') {
     // Player Traveler: sleek diagonal chest strap / sword-belt baldric + elevated silver-trimmed gorget rim.
     addMesh(torso, g.travelerBaldric, accentMat ?? armorMat, 0.0, 0.0, 0.0, 0, 0, 0.56, 1, 1, 1);
     addMesh(torso, g.gorgetCollar, clothMat, 0, -0.02, 0, 0, 0, 0, style.torsoWidth * 1.12, 1.15, 1.12);
@@ -3485,7 +3966,91 @@ export function createArticulatedRig(
   addMesh(head, g.headCore, clothMat);
 
   const headAcc = style.headAccessory ?? 'none';
-  if (headAcc === 'visor_rim') {
+  if (isModular) {
+    // Pre-build all 5 modular Body Maker headwear variants once (zero per-frame allocations).
+    const rimMat = new THREE.MeshStandardMaterial({
+      color: PLAYER_VISOR_RIM_COLOR,
+      emissive: PLAYER_VISOR_RIM_COLOR,
+      emissiveIntensity: 0.34,
+      roughness: 0.30,
+      metalness: 0.36,
+      flatShading: true,
+    });
+    const kasaShadowMat = new THREE.MeshPhongMaterial({
+      color: 0x07090d,
+      specular: 0x080a0e,
+      shininess: 2,
+      flatShading: false,
+    });
+    ownedMaterials.push(rimMat, kasaShadowMat);
+
+    // 1. Classic Hooded Cloak
+    const hHood = new THREE.Group();
+    hHood.name = 'mod_head_hood';
+    addMesh(hHood, g.hoodShell, clothMat, 0, 0, 0, 0, 0, 0, 1.08, 1.10, 1.12);
+    addMesh(hHood, g.hoodPeak, clothMat, 0, 0.01, -0.01, -0.46, 0, 0, 1.08, 1.12, 1.08);
+    const brow = addMesh(hHood, g.visorBrow, rimMat);
+    const arch = addMesh(hHood, g.visorRimArch, armorMat);
+    brow.userData.preserveColor = true;
+    arch.userData.preserveColor = true;
+    head.add(hHood);
+
+    // 2. Horned / Crested Greathelm (Heavy Sentinel)
+    const hHelm = new THREE.Group();
+    hHelm.name = 'mod_head_greathelm';
+    addMesh(hHelm, g.helmDome, armorMat, 0, 0.01, 0, 0, 0, 0, 1.16, 1.18, 1.16);
+    addMesh(hHelm, g.greathelmVisor, clothMat, 0, 0, 0.015);
+    addMesh(hHelm, g.visorBrow, armorMat, 0, 0.03, 0.055, 0, 0, 0, 1.20, 1.08, 1.12);
+    addMesh(hHelm, g.helmCrest, accentMat ?? armorMat, 0, 0.02, 0, 0, 0, 0, 1.04, 1.12, 1.06);
+    addMesh(hHelm, g.curvedWarHornL, armorMat);
+    addMesh(hHelm, g.curvedWarHornR, armorMat);
+    hHelm.visible = false;
+    head.add(hHelm);
+
+    // 3. Wide Conical Sedge Kasa Hat (Ronin Duelist)
+    const hKasa = new THREE.Group();
+    hKasa.name = 'mod_head_kasa_hat';
+    addMesh(hKasa, g.kasaWideCone, armorMat);
+    addMesh(hKasa, g.kasaFinial, accentMat ?? armorMat);
+    addMesh(hKasa, g.kasaRimRing, accentMat ?? armorMat);
+    addMesh(hKasa, g.kasaUnderShadow, kasaShadowMat);
+    addMesh(hKasa, g.visorBrow, kasaShadowMat, 0, -0.02, 0.0);
+    hKasa.visible = false;
+    head.add(hKasa);
+
+    // 4. Tall Pointed Cowl Hood (Ashen Stalker)
+    const hCowl = new THREE.Group();
+    hCowl.name = 'mod_head_pointed_cowl';
+    addMesh(hCowl, g.hoodShell, clothMat, 0, 0.02, 0.01, 0.14, 0, 0, 1.06, 1.16, 1.16);
+    addMesh(hCowl, g.cowlDeepPeak, clothMat, 0, 0.04, -0.02, -0.52, 0, 0, 1.04, 1.24, 1.10);
+    addMesh(hCowl, g.visorRimArch, accentMat ?? armorMat, 0, 0.01, 0.02, 0.08, 0, 0, 0.94, 0.96, 1.04);
+    hCowl.visible = false;
+    head.add(hCowl);
+
+    // 5. Fractured Crown & Halo Crest (Pale Sovereign)
+    const hCrown = new THREE.Group();
+    hCrown.name = 'mod_head_crown';
+    const crownTrim = accentMat ?? armorMat;
+    addMesh(hCrown, g.helmDome, clothMat, 0, -0.01, 0, 0, 0, 0, 0.98, 1.02, 0.98);
+    addMesh(hCrown, g.crownBand, crownTrim, 0, 0.01, 0, 0, 0, 0, 1.06, 1.1, 1.06);
+    addMesh(hCrown, g.crownTallSpire, crownTrim, 0, 0.25, 0.17, 0.14, 0, 0, 1.05, 1.42, 1.05);
+    addMesh(hCrown, g.crownTallSpire, crownTrim, -0.15, 0.24, 0.09, 0.08, 0, 0.22, 0.95, 1.22, 0.95);
+    addMesh(hCrown, g.crownTallSpire, crownTrim, 0.15, 0.21, 0.08, 0.08, 0, -0.28, 0.85, 0.62, 0.85);
+    addMesh(hCrown, g.crownTallSpire, crownTrim, -0.11, 0.23, -0.14, -0.18, 0, 0.18, 0.9, 1.08, 0.9);
+    addMesh(hCrown, g.crownTallSpire, crownTrim, 0.11, 0.23, -0.14, -0.18, 0, -0.18, 0.9, 1.10, 0.9);
+    addMesh(hCrown, g.sundialHaloArcMain, crownTrim, 0, 0.26, -0.22, 0, 0, 0.22, 0.72, 0.72, 0.72);
+    addMesh(hCrown, g.sundialHaloArcBroken, armorMat, 0.03, 0.24, -0.22, 0, 0, Math.PI * 1.56, 0.72, 0.72, 0.72);
+    hCrown.visible = false;
+    head.add(hCrown);
+
+    modularHeadGroups = {
+      hood: hHood,
+      greathelm: hHelm,
+      kasa_hat: hKasa,
+      pointed_cowl: hCowl,
+      crown: hCrown,
+    };
+  } else if (headAcc === 'visor_rim') {
     // Player: dark hood cowl + pointed hood ridge + crisp luminous hood/visor rim (#c8dcf0).
     const rimMat = new THREE.MeshStandardMaterial({
       color: PLAYER_VISOR_RIM_COLOR,
@@ -3721,10 +4286,55 @@ export function createArticulatedRig(
   } => {
     const shoulder = new THREE.Group();
     shoulder.name = side < 0 ? 'leftShoulder' : 'rightShoulder';
+    // YXZ order lets Rx lift the arm forward (-1.32 rad) and Ry sweep horizontally (-115° -> +110°).
+    shoulder.rotation.order = 'YXZ';
     shoulder.position.set(side * style.shoulderWidth, 0.39, 0.01);
-    addMesh(shoulder, g.upperArm, clothMat);
+    const upperArmMesh = addMesh(shoulder, g.upperArm, clothMat);
+    if (isModular) {
+      limbScalables.push(upperArmMesh);
 
-    if (shoulderStyle === 'jagged_slab' && side < 0) {
+      // 1. Cloak Mantle shoulders (asymmetric left mantle + balanced silver pauldrons)
+      const shMantle = new THREE.Group();
+      const mScale = side < 0 ? 1.24 : 0.86;
+      addMesh(shMantle, g.pauldronDome, armorMat, side * 0.03, 0.02, 0, 0, 0, -side * 0.24, mScale, mScale * 0.88, mScale);
+      addMesh(shMantle, g.pauldronRim, armorMat, side * 0.04, 0, 0, 0, 0, -side * 0.24, mScale, mScale, mScale);
+      if (side < 0) {
+        addMesh(shMantle, g.travelerMantleCap, clothMat, -0.04, 0.06, -0.02, 0.12, 0.20, 0.32, 1.04, 1.04, 1.04);
+        addMesh(shMantle, g.travelerMantleTrim, armorMat, -0.04, 0.06, -0.02, 0.12, 0.20, 0.32, 1.04, 1.04, 1.04);
+      }
+      shoulder.add(shMantle);
+      modularShoulderGroups.cloak_mantle.push(shMantle);
+
+      // 2. Broad Layered Pauldrons (Heavy Sentinel dreadnought slabs + ridges on both sides)
+      const shBroad = new THREE.Group();
+      addMesh(shBroad, g.jaggedSlabMain, armorMat, side * 0.06, 0.05, 0, 0.06, -side * 0.12, -side * 0.24, 1.28, 1.20, 1.16);
+      addMesh(shBroad, g.jaggedSlabRidge, armorMat, side * 0.15, 0.09, -0.02, 0, 0, -side * 0.46, 1.12, 1.26, 1.12);
+      addMesh(shBroad, g.jaggedSlabRidge, accentMat ?? clothMat, side * 0.02, 0.11, 0.04, 0, 0, -side * 0.12, 0.94, 1.08, 0.94);
+      shBroad.visible = false;
+      shoulder.add(shBroad);
+      modularShoulderGroups.broad_pauldrons.push(shBroad);
+
+      // 3. Layered Samurai Sode Plates (Ronin Duelist)
+      const shSode = new THREE.Group();
+      addMesh(shSode, g.samuraiSodePlate, clothMat, side * 0.06, 0.05, 0, 0, 0, -side * 0.24, 1.04, 1.0, 1.0);
+      addMesh(shSode, g.samuraiSodeTrim, accentMat ?? armorMat, side * 0.06, 0.05, 0, 0, 0, -side * 0.24, 1.04, 1.0, 1.0);
+      addMesh(shSode, g.samuraiSodeTrim, armorMat, side * 0.05, 0.13, 0, 0, 0, -side * 0.24, 0.92, 0.95, 0.95);
+      shSode.visible = false;
+      shoulder.add(shSode);
+      modularShoulderGroups.sode_plates.push(shSode);
+
+      // 4. Jagged Asymmetrical Shoulder Shawl (Ashen Stalker)
+      const shJagged = new THREE.Group();
+      if (side < 0) {
+        addMesh(shJagged, g.travelerMantleCap, clothMat, -0.05, 0.07, -0.02, 0.18, 0.22, 0.42, 1.12, 0.92, 1.06);
+        addMesh(shJagged, g.jaggedSlabRidge, accentMat ?? armorMat, -0.10, 0.08, 0.0, 0.10, 0, 0.36, 0.72, 0.82, 0.78);
+      } else {
+        addMesh(shJagged, g.pauldronRim, clothMat, 0.03, 0.02, 0, 0, 0, -0.22, 0.72, 0.78, 0.72);
+      }
+      shJagged.visible = false;
+      shoulder.add(shJagged);
+      modularShoulderGroups.jagged_shawl.push(shJagged);
+    } else if (shoulderStyle === 'jagged_slab' && side < 0) {
       // Hollow Sentinel: fortified spiked asymmetrical left shoulder dreadnought slab.
       addMesh(shoulder, g.jaggedSlabMain, armorMat, -0.06, 0.05, 0.0, 0.06, 0.12, 0.24, 1.30, 1.22, 1.18);
       addMesh(shoulder, g.jaggedSlabRidge, armorMat, -0.16, 0.09, -0.02, 0, 0, 0.48, 1.15, 1.32, 1.15);
@@ -3778,11 +4388,20 @@ export function createArticulatedRig(
     const elbow = new THREE.Group();
     elbow.name = side < 0 ? 'leftElbow' : 'rightElbow';
     elbow.position.set(0, -0.265, 0);
-    addMesh(elbow, g.forearm, clothMat);
-    addMesh(elbow, g.vambraceTrim, armorMat);
-    if (shoulderStyle === 'traveler_mantle' || shoulderStyle === 'noble_plate' || shoulderStyle === 'royal_mantle') {
+    const forearmMesh = addMesh(elbow, g.forearm, clothMat);
+    const vambraceMesh = addMesh(elbow, g.vambraceTrim, armorMat);
+    if (isModular) {
+      limbScalables.push(forearmMesh, vambraceMesh);
+    }
+    if (
+      isModular ||
+      shoulderStyle === 'traveler_mantle' ||
+      shoulderStyle === 'noble_plate' ||
+      shoulderStyle === 'royal_mantle'
+    ) {
       // Articulated armored bracer cuff accent at upper forearm.
-      addMesh(elbow, g.bracerCuff, armorMat);
+      const bracerMesh = addMesh(elbow, g.bracerCuff, armorMat);
+      if (isModular) limbScalables.push(bracerMesh);
     }
     shoulder.add(elbow);
 
@@ -4069,6 +4688,8 @@ export function createArticulatedRig(
   }
 
   // --- Legs: leftHip -> leftKnee -> leftFoot, rightHip -> rightKnee -> rightFoot ---
+  // Glossy ribbed dark leather thighs, shins, greaves & boots (`leatherMat` -> charMaskRT Blue)
+  // accented by metallic Forged-Symbol knee-cap guards (`armorMat` -> charMaskRT Red).
   const buildLegChain = (
     side: -1 | 1,
   ): {
@@ -4079,28 +4700,33 @@ export function createArticulatedRig(
     const hip = new THREE.Group();
     hip.name = side < 0 ? 'leftHip' : 'rightHip';
     hip.position.set(side * 0.13, -0.05, 0);
-    addMesh(hip, g.thigh, clothMat);
+    const thighMesh = addMesh(hip, g.thigh, leatherMat);
 
     const knee = new THREE.Group();
     knee.name = side < 0 ? 'leftKnee' : 'rightKnee';
     knee.position.set(0, -0.39, 0);
-    addMesh(knee, g.shin, clothMat);
-    addMesh(knee, g.greavePlate, armorMat);
+    const shinMesh = addMesh(knee, g.shin, leatherMat);
+    const greaveMesh = addMesh(knee, g.greavePlate, leatherMat);
+    if (isModular) {
+      limbScalables.push(thighMesh, shinMesh, greaveMesh);
+    }
     if (
+      isModular ||
       shoulderStyle === 'traveler_mantle' ||
       shoulderStyle === 'jagged_slab' ||
       shoulderStyle === 'noble_plate' ||
       shoulderStyle === 'royal_mantle'
     ) {
-      // Layered faceted knee greave cap for sharp leg-bend readability in 2x ASCII.
-      addMesh(knee, g.kneeCapGuard, armorMat);
+      // Layered faceted metallic knee greave cap accent.
+      const kneeCap = addMesh(knee, g.kneeCapGuard, armorMat);
+      if (isModular) limbScalables.push(kneeCap);
     }
     hip.add(knee);
 
     const foot = new THREE.Group();
     foot.name = side < 0 ? 'leftFoot' : 'rightFoot';
     foot.position.set(0, -0.39, 0);
-    addMesh(foot, g.foot, armorMat);
+    addMesh(foot, g.foot, leatherMat);
     knee.add(foot);
 
     pelvis.add(hip);
@@ -4123,95 +4749,165 @@ export function createArticulatedRig(
   cloakLower.name = 'cloakLower';
   cloakLower.position.set(0, -0.35 * Math.max(0.1, style.cloakLength), -0.006);
 
+  const addCapeMesh = (
+    parent: THREE.Object3D,
+    geo: THREE.BufferGeometry,
+    px = 0,
+    py = 0,
+    pz = 0,
+    rx = 0,
+    ry = 0,
+    rz = 0,
+    sx = 1,
+    sy = 1,
+    sz = 1,
+  ): THREE.Mesh => {
+    const m = addMesh(parent, geo, capeMat, px, py, pz, rx, ry, rz, sx, sy, sz);
+    m.userData.charMaterialKind = 'cloth' satisfies CharMaterialKind;
+    m.userData.capeAnimUniforms = capeAnimRefs;
+    return m;
+  };
+
   const backAcc = style.backAccessory ?? 'standard_cloak';
-  if (style.cloakLength > 0.05) {
+  if (isModular) {
+    const cw = style.cloakWidth;
+    const cl = style.cloakLength;
+    const scarfMat = accentMat ?? armorMat;
+
+    // 1. Flowing Cape (Traveler / Sentinel): sculpted 14x12 pleated drapery cape + outer velvet mantle + asymmetric scarf streamer
+    const capeUp = new THREE.Group();
+    addMesh(capeUp, g.cloakClasp, armorMat, 0, -0.01, 0.01);
+    addMesh(capeUp, g.travelerOuterMantle, clothMat, 0, 0.02, -0.032, 0.08, 0, 0, cw * 1.04, 1.0, 1);
+    const sculptedCapeMesh = addCapeMesh(capeUp, g.sculptedCape, 0, 0, 0, 0, 0, 0, cw, cl, 1);
+    const sUpM = addMesh(capeUp, g.scarfUpper, scarfMat, -0.17, 0.01, -0.055, 0.06, 0, -0.10, 1, cl * 1.04, 1);
+    sUpM.userData.charMaterialKind = 'cloth' satisfies CharMaterialKind;
+    cloakUpper.add(capeUp);
+
+    const capeMid = new THREE.Group();
+    const sMidM = addMesh(capeMid, g.scarfMid, scarfMat, -0.19, 0.0, -0.052, 0.08, 0, -0.12, 1, cl * 1.06, 1);
+    sMidM.userData.charMaterialKind = 'cloth' satisfies CharMaterialKind;
+    cloakMid.add(capeMid);
+
+    const capeLow = new THREE.Group();
+    const sLowM = addMesh(capeLow, g.scarfLower, scarfMat, -0.21, 0.0, -0.048, 0.10, 0, -0.14, 1, cl * 1.08, 1);
+    sLowM.userData.charMaterialKind = 'cloth' satisfies CharMaterialKind;
+    cloakLower.add(capeLow);
+
+    cloakLengthScalables.push(sculptedCapeMesh, sUpM, sMidM, sLowM);
+    modularLowerGroups.flowing_cape.push(capeUp, capeMid, capeLow);
+
+    // 2. Tunic (Ashen Stalker): lean back with subtle swaying twin cloth ribbons (no bulky cape)
+    const tunicRibUp = new THREE.Group();
+    const tr0 = addMesh(tunicRibUp, g.shawlStripUpper, clothMat, -0.12, 0, 0, 0, 0, -0.06, 0.85, cl * 0.72, 1);
+    const tr1 = addMesh(tunicRibUp, g.shawlStripUpper, scarfMat, 0.12, 0, 0, 0, 0, 0.06, 0.85, cl * 0.72, 1);
+    tr1.userData.charMaterialKind = 'cloth' satisfies CharMaterialKind;
+    tunicRibUp.visible = false;
+    cloakUpper.add(tunicRibUp);
+    cloakLengthScalables.push(tr0, tr1);
+    modularLowerGroups.tunic.push(tunicRibUp);
+
+    // 3. Split Robes (Pale Sovereign / Ronin): sculpted twin 14x12 split velvet robe tails + metallic mantle trim
+    const splitRoot = new THREE.Group();
+    splitRoot.name = 'mod_split_robes_root';
+    addMesh(splitRoot, g.royalMantleTrim, armorMat, 0, 0.01, -0.01, 0, 0, 0, cw * 1.05, 1, 1);
+
+    const tailLeft = new THREE.Group();
+    tailLeft.name = 'haori_tail_left';
+    tailLeft.position.set(-0.15 * cw, 0, 0);
+    const tlDrape = addCapeMesh(tailLeft, g.sculptedSplitCape, 0, 0, 0, 0, 0, 0, cw * 1.04, cl, 1);
+    const tailLeftMid = new THREE.Group();
+    tailLeftMid.position.set(0, -0.34 * cl, -0.008);
+    const tailLeftLow = new THREE.Group();
+    tailLeftLow.position.set(0, -0.36 * cl, -0.006);
+    tailLeftMid.add(tailLeftLow);
+    tailLeft.add(tailLeftMid);
+    splitRoot.add(tailLeft);
+
+    const tailRight = new THREE.Group();
+    tailRight.name = 'haori_tail_right';
+    tailRight.position.set(0.15 * cw, 0, 0);
+    const trDrape = addCapeMesh(tailRight, g.sculptedSplitCape, 0, 0, 0, 0, 0, 0, cw * 1.04, cl, 1);
+    const tailRightMid = new THREE.Group();
+    tailRightMid.position.set(0, -0.34 * cl, -0.008);
+    const tailRightLow = new THREE.Group();
+    tailRightLow.position.set(0, -0.36 * cl, -0.006);
+    tailRightMid.add(tailRightLow);
+    tailRight.add(tailRightMid);
+    splitRoot.add(tailRight);
+
+    splitRoot.visible = false;
+    cloakUpper.add(splitRoot);
+    visualHooks.splitTailLeft = tailLeft;
+    visualHooks.splitTailRight = tailRight;
+    modSplitLeftMid = tailLeftMid;
+    modSplitLeftLow = tailLeftLow;
+    modSplitRightMid = tailRightMid;
+    modSplitRightLow = tailRightLow;
+    cloakLengthScalables.push(tlDrape, trDrape);
+    modularLowerGroups.split_robes.push(splitRoot);
+
+    // 4. Hakama Skirt back sash tail (pairs with flared kusazuri/obi skirt panels on pelvis)
+    const hakamaBackUp = new THREE.Group();
+    const hbUp = addMesh(hakamaBackUp, g.scarfUpper, scarfMat, 0, 0.0, -0.02, 0.04, 0, 0, 1.3, cl * 0.85, 1);
+    hbUp.userData.charMaterialKind = 'cloth' satisfies CharMaterialKind;
+    hakamaBackUp.visible = false;
+    cloakUpper.add(hakamaBackUp);
+    const hakamaBackMid = new THREE.Group();
+    const hbMid = addMesh(hakamaBackMid, g.scarfMid, clothMat, 0, 0.0, -0.02, 0.06, 0, 0, 1.3, cl * 0.85, 1);
+    hakamaBackMid.visible = false;
+    cloakMid.add(hakamaBackMid);
+    cloakLengthScalables.push(hbUp, hbMid);
+    modularLowerGroups.hakama_skirt.push(hakamaBackUp, hakamaBackMid);
+  } else if (style.cloakLength > 0.05) {
     const cw = style.cloakWidth;
     const cl = style.cloakLength;
     if (backAcc === 'traveler_scarf') {
-      // Player: dual-layered dark traveler cloak (outer shoulder half-mantle + full cloak) + bright-slate trailing scarf streamer!
+      // Player: sculpted 14x12 velvet drapery cloak + outer mantle + asymmetric woven scarf streamer
       const scarfMat = accentMat ?? armorMat;
       addMesh(cloakUpper, g.cloakClasp, armorMat, 0, -0.01, 0.01);
       addMesh(cloakUpper, g.travelerOuterMantle, clothMat, 0, 0.02, -0.032, 0.08, 0, 0, cw * 1.04, 1.0, 1);
-      addMesh(cloakUpper, g.cloakUpper, clothMat, 0, 0, 0, 0, 0, 0, cw, cl, 1);
-      addMesh(cloakMid, g.cloakMid, clothMat, 0, 0, 0, 0, 0, 0, cw, cl, 1);
-      addMesh(cloakLower, g.cloakLower, clothMat, 0, 0, 0, 0, 0, 0, cw, cl, 1);
-      // Expressive asymmetric bright-slate scarf tail riding outside the left shoulder seam.
-      addMesh(cloakUpper, g.scarfUpper, scarfMat, -0.16, 0.01, -0.042, 0.06, 0, -0.10, 1, cl * 1.06, 1);
-      addMesh(cloakMid, g.scarfMid, scarfMat, -0.18, 0.0, -0.038, 0.08, 0, -0.12, 1, cl * 1.08, 1);
-      addMesh(cloakLower, g.scarfLower, scarfMat, -0.20, 0.0, -0.034, 0.10, 0, -0.14, 1, cl * 1.12, 1);
+      addCapeMesh(cloakUpper, g.sculptedCape, 0, 0, 0, 0, 0, 0, cw, cl, 1);
+      const su = addMesh(cloakUpper, g.scarfUpper, scarfMat, -0.17, 0.01, -0.055, 0.06, 0, -0.10, 1, cl * 1.06, 1);
+      const sm = addMesh(cloakMid, g.scarfMid, scarfMat, -0.19, 0.0, -0.052, 0.08, 0, -0.12, 1, cl * 1.08, 1);
+      const sl = addMesh(cloakLower, g.scarfLower, scarfMat, -0.21, 0.0, -0.048, 0.10, 0, -0.14, 1, cl * 1.12, 1);
+      su.userData.charMaterialKind = 'cloth' satisfies CharMaterialKind;
+      sm.userData.charMaterialKind = 'cloth' satisfies CharMaterialKind;
+      sl.userData.charMaterialKind = 'cloth' satisfies CharMaterialKind;
     } else if (backAcc === 'tattered_cape') {
-      // Hollow Sentinel: heavy wide tattered grave-cape with jagged notched lower hem.
+      // Hollow Sentinel: wide sculpted 14x12 tattered velvet grave-cape with jagged hem.
       addMesh(cloakUpper, g.cloakClasp, armorMat, 0, -0.01, 0.01, 0, 0, 0, 1.38, 1.15, 1);
-      addMesh(cloakUpper, g.cloakUpper, clothMat, 0, 0, 0, 0, 0, 0, cw * 1.14, cl, 1.1);
-      addMesh(cloakMid, g.cloakMid, clothMat, 0, 0, 0, 0, 0, 0, cw * 1.14, cl, 1.1);
-      addMesh(cloakLower, g.tatteredCapeLower, clothMat, 0, 0, 0, 0, 0, 0, cw * 1.06, cl, 1.0);
+      addCapeMesh(cloakUpper, g.sculptedTatteredCape, 0, 0, 0, 0, 0, 0, cw * 1.12, cl, 1);
     } else if (backAcc === 'shawl_strips') {
-      // Blind Gardener: 3 separated swaying ragged linen strips.
-      const offsets = [-0.20, 0.0, 0.20];
+      // Blind Gardener: sculpted tattered woven cloak flanked by trailing ragged linen strips.
+      addCapeMesh(cloakUpper, g.sculptedTatteredCape, 0, 0, 0, 0, 0, 0, cw * 0.92, cl * 1.04, 1);
+      const offsets = [-0.22, 0.22];
       for (let i = 0; i < offsets.length; i++) {
         const ox = offsets[i] * cw;
-        addMesh(cloakUpper, g.shawlStripUpper, clothMat, ox, 0, 0, 0, 0, ox * 0.18, 1, cl, 1);
-        addMesh(cloakMid, g.shawlStripMid, clothMat, ox * 1.08, 0, 0, 0, 0, ox * 0.22, 1, cl, 1);
-        addMesh(
-          cloakLower,
-          g.shawlStripLower,
-          i === 1 ? armorMat : clothMat,
-          ox * 1.16,
-          0,
-          0,
-          0,
-          0,
-          ox * 0.24,
-          1,
-          cl * (i === 1 ? 1.15 : 0.94),
-          1,
-        );
+        addMesh(cloakUpper, g.shawlStripUpper, clothMat, ox, 0, -0.03, 0, 0, ox * 0.18, 0.9, cl, 1);
+        addMesh(cloakMid, g.shawlStripMid, clothMat, ox * 1.08, 0, -0.03, 0, 0, ox * 0.22, 0.9, cl, 1);
+        addMesh(cloakLower, g.shawlStripLower, clothMat, ox * 1.16, 0, -0.03, 0, 0, ox * 0.24, 0.9, cl * 0.96, 1);
       }
     } else if (backAcc === 'split_haori') {
-      // The Ronin: split haori coat tails that part and whip dynamically during iaijutsu dashes!
+      // The Ronin: sculpted 14x12 split velvet haori drapery tails that part & whip dynamically!
       const tailLeft = new THREE.Group();
       tailLeft.name = 'haori_tail_left';
       tailLeft.position.set(-0.14 * cw, 0, 0);
-      addMesh(tailLeft, g.haoriTailUpper, clothMat, 0, 0, 0, 0, 0, 0, cw, cl, 1);
-      const tailLeftMid = new THREE.Group();
-      tailLeftMid.position.set(0, -0.34 * cl, -0.008);
-      addMesh(tailLeftMid, g.haoriTailMid, clothMat, 0, 0, 0, 0, 0, 0, cw, cl, 1);
-      const tailLeftLow = new THREE.Group();
-      tailLeftLow.position.set(0, -0.36 * cl, -0.006);
-      addMesh(tailLeftLow, g.haoriTailLower, clothMat, 0, 0, 0, 0, 0, 0, cw, cl, 1);
-      addMesh(tailLeftLow, g.cloakClasp, accentMat ?? armorMat, 0, -0.34 * cl, 0, 0, 0, 0, cw * 1.4, 0.7, 0.8);
-      tailLeftMid.add(tailLeftLow);
-      tailLeft.add(tailLeftMid);
+      addCapeMesh(tailLeft, g.sculptedSplitCape, 0, 0, 0, 0, 0, 0, cw, cl, 1);
       cloakUpper.add(tailLeft);
 
       const tailRight = new THREE.Group();
       tailRight.name = 'haori_tail_right';
       tailRight.position.set(0.14 * cw, 0, 0);
-      addMesh(tailRight, g.haoriTailUpper, clothMat, 0, 0, 0, 0, 0, 0, cw, cl, 1);
-      const tailRightMid = new THREE.Group();
-      tailRightMid.position.set(0, -0.34 * cl, -0.008);
-      addMesh(tailRightMid, g.haoriTailMid, clothMat, 0, 0, 0, 0, 0, 0, cw, cl, 1);
-      const tailRightLow = new THREE.Group();
-      tailRightLow.position.set(0, -0.36 * cl, -0.006);
-      addMesh(tailRightLow, g.haoriTailLower, clothMat, 0, 0, 0, 0, 0, 0, cw, cl, 1);
-      addMesh(tailRightLow, g.cloakClasp, accentMat ?? armorMat, 0, -0.34 * cl, 0, 0, 0, 0, cw * 1.4, 0.7, 0.8);
-      tailRightMid.add(tailRightLow);
-      tailRight.add(tailRightMid);
+      addCapeMesh(tailRight, g.sculptedSplitCape, 0, 0, 0, 0, 0, 0, cw, cl, 1);
       cloakUpper.add(tailRight);
 
       visualHooks.splitTailLeft = tailLeft;
       visualHooks.splitTailRight = tailRight;
     } else if (backAcc === 'banner_cape') {
-      // Spire Vanguard: streaming 3-segment heraldic banner-cape + Articulated Swept Gilded Seraph Wings
+      // Spire Vanguard: sculpted 14x12 swallowtail heraldic velvet banner-cape + Articulated Swept Gilded Seraph Wings
       // + Floating Radiant Halo & 4 Orbiting Golden Prism-Spear Shards!
-      const stripeMat = accentMat ?? armorMat;
       addMesh(cloakUpper, g.cloakClasp, armorMat, 0, 0.02, 0.01, 0, 0, 0, 1.35, 1.15, 1);
-      addMesh(cloakUpper, g.bannerUpper, clothMat, 0, 0.02, 0, 0, 0, 0, cw, cl, 1);
-      addMesh(cloakUpper, g.bannerStripe, stripeMat, 0, 0.02, -0.008, 0, 0, 0, cw, cl, 1);
-      addMesh(cloakMid, g.bannerMid, clothMat, 0, 0, 0, 0, 0, 0, cw, cl, 1);
-      addMesh(cloakMid, g.bannerStripe, stripeMat, 0, 0, -0.008, 0, 0, 0, cw, cl, 1);
-      addMesh(cloakLower, g.bannerLower, clothMat, 0, 0, 0, 0, 0, 0, cw, cl, 1);
-      addMesh(cloakLower, g.bannerStripe, stripeMat, 0, 0, -0.008, 0, 0, 0, cw * 0.9, cl * 0.72, 1);
+      addCapeMesh(cloakUpper, g.sculptedBannerCape, 0, 0.02, 0, 0, 0, 0, cw, cl, 1);
 
       // Articulated swept gilded seraph wings mounted on upper back flanking the banner-cape.
       const wingGlowMat = createVibrantBladeMaterial(0xf2d488, 0.44);
@@ -4307,16 +5003,12 @@ export function createArticulatedRig(
       visualHooks.prismMat = prismMat;
       visualHooks.wingGlowMat = wingGlowMat;
     } else if (backAcc === 'royal_cloak') {
-      // Pale Sovereign: wide commanding tattered royal mantle with ivory-gold upper trim.
+      // Pale Sovereign: wide sculpted 14x12 tattered royal velvet mantle with metallic ivory-gold upper trim.
       addMesh(cloakUpper, g.royalMantleTrim, armorMat, 0, 0.01, -0.01, 0, 0, 0, cw, 1, 1);
-      addMesh(cloakUpper, g.cloakUpper, clothMat, 0, 0, 0, 0, 0, 0, cw * 1.16, cl, 1.05);
-      addMesh(cloakMid, g.cloakMid, clothMat, 0, 0, 0, 0, 0, 0, cw * 1.18, cl, 1.05);
-      addMesh(cloakLower, g.tatteredCapeLower, clothMat, 0, 0, 0, 0, 0, 0, cw * 1.14, cl, 1.05);
+      addCapeMesh(cloakUpper, g.sculptedTatteredCape, 0, 0, 0, 0, 0, 0, cw * 1.15, cl, 1);
     } else {
       addMesh(cloakUpper, g.cloakClasp, armorMat, 0, -0.01, 0.01);
-      addMesh(cloakUpper, g.cloakUpper, clothMat, 0, 0, 0, 0, 0, 0, cw, cl, 1);
-      addMesh(cloakMid, g.cloakMid, clothMat, 0, 0, 0, 0, 0, 0, cw, cl, 1);
-      addMesh(cloakLower, g.cloakLower, clothMat, 0, 0, 0, 0, 0, 0, cw, cl, 1);
+      addCapeMesh(cloakUpper, g.sculptedCape, 0, 0, 0, 0, 0, 0, cw, cl, 1);
     }
   }
 
@@ -4351,5 +5043,46 @@ export function createArticulatedRig(
     cloakLower,
   };
 
-  return new ArticulatedRig(joints, style, ownedMaterials, pelvisBaseY, visualHooks);
+  const modularBody: RigModularBodyHandles | null =
+    isModular &&
+    modularHeadGroups &&
+    accentMat &&
+    modSplitLeftMid &&
+    modSplitLeftLow &&
+    modSplitRightMid &&
+    modSplitRightLow
+      ? {
+          headGroups: modularHeadGroups,
+          shoulderGroups: modularShoulderGroups,
+          lowerGroups: modularLowerGroups,
+          torsoScalables,
+          pelvisScalables,
+          limbScalables,
+          cloakLengthScalables,
+          splitLeftMid: modSplitLeftMid,
+          splitLeftLow: modSplitLeftLow,
+          splitRightMid: modSplitRightMid,
+          splitRightLow: modSplitRightLow,
+          baseShoulderWidth: style.shoulderWidth,
+          baseTorsoWidth: style.torsoWidth,
+          baseWaistWidth: waistW,
+          clothMat,
+          capeMat,
+          leatherMat,
+          armorMat,
+          accentMat,
+          rimBrightnessUniform,
+          clothUniforms,
+        }
+      : null;
+
+  return new ArticulatedRig(
+    joints,
+    style,
+    ownedMaterials,
+    pelvisBaseY,
+    clothUniforms,
+    visualHooks,
+    modularBody,
+  );
 }

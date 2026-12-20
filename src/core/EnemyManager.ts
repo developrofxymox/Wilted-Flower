@@ -391,6 +391,8 @@ export class EnemyManager implements HazardEnemyBridge {
     this.bossCtxScratch = {
       playerX: 0,
       playerZ: 0,
+      playerAimX: 0,
+      playerAimZ: 1,
       foundRoninShrine: false,
       hazardPool: engine.hazardPool,
       onOpeningLine: (speaker, line) => {
@@ -432,6 +434,24 @@ export class EnemyManager implements HazardEnemyBridge {
       },
       onCloneVanishPuff: (bx, bz) => {
         this.spawnShockwave(bx, bz, 0.56, 0.72, 0.62);
+      },
+      onShadowStepVanish: (bx, bz) => {
+        // Brief crimson-white slash afterimage burst as The Ronin dissolves.
+        this.spawnShockwave(bx, bz, 1.0, 0.34, 0.30);
+        this.spawnHitSparks(bx, bz, 1.15, 0, 1, 8);
+      },
+      onShadowStepTeleport: (boss, tx, tz) => {
+        boss.x = tx;
+        boss.y = tz;
+        const arch = AssetRegistry.getEnemyArchetype(boss.assetId);
+        this.engine.collision.resolve(boss, arch.radius);
+        // Arrival crimson-cyan slash flash behind the player.
+        this.spawnShockwave(boss.x, boss.y, 0.55, 0.92, 1.0);
+        this.spawnHitSparks(boss.x, boss.y, 1.15, this.engine.playerPos.x - boss.x, this.engine.playerPos.y - boss.y, 7);
+      },
+      onRoninBackstabChime: (bx, bz) => {
+        this.spawnClashSpark(bx, bz, this.engine.playerPos.x, this.engine.playerPos.y);
+        this.engine.playClang();
       },
       onSpawnBlightClones: (boss, cloneCount, px, pz, arenaX, arenaZ, arenaRadius, phaseIndex, baseAngle) => {
         this.spawnBlightCloneRing(boss, cloneCount, px, pz, arenaX, arenaZ, arenaRadius, phaseIndex, baseAngle);
@@ -672,6 +692,37 @@ export class EnemyManager implements HazardEnemyBridge {
     this.sunBanner.hp = 0;
     this.sunBanner.hitFlashTimer = 0;
     this.engine.hazardPool.clearRotatingBeams();
+  }
+
+  /** Trigger explosive electric-cyan clash burst + instant 1.6s Stagger on Ronin QTE success. */
+  public resolveRoninQteSuccess(boss: Enemy, px: number, py: number): void {
+    this.spawnClashSpark(px, py, boss.x, boss.y);
+    this.spawnShockwave((px + boss.x) * 0.5, (py + boss.y) * 0.5, 0.49, 0.95, 1.0);
+    if (boss.bossController) {
+      this.bossCtxScratch.playerX = px;
+      this.bossCtxScratch.playerZ = py;
+      this.bossCtxScratch.playerAimX = this.engine.playerAimX;
+      this.bossCtxScratch.playerAimZ = this.engine.playerAimY;
+      this.bossCtxScratch.foundRoninShrine = this.engine.hasFoundRoninShrine();
+      boss.bossController.resolveQteClashSuccess(boss, px, py, this.bossCtxScratch);
+    }
+  }
+
+  /** Ronin wins the QTE lock: crimson clash burst + settle cleanly into brief recovery. */
+  public resolveRoninQteFailure(boss: Enemy, px: number, py: number): void {
+    this.spawnClashSpark(px, py, boss.x, boss.y);
+    this.spawnShockwave(boss.x, boss.y, 1.0, 0.24, 0.19);
+    boss.bossController?.resolveQteClashFailure(boss);
+  }
+
+  /** Cleanly exit QTE lock on pause/death/level-reload. */
+  public cancelRoninQte(boss: Enemy): void {
+    boss.bossController?.cancelQteClash(boss);
+  }
+
+  /** Spawn crisp blade-lock sparks between player and Ronin during QTE beats. */
+  public spawnRoninQteClashSparks(boss: Enemy, px: number, py: number): void {
+    this.spawnClashSpark(px, py, boss.x, boss.y);
   }
 
   /** True when the current level's boss is alive and engaged/aggroed in combat (used for per-boss death tracking). */
@@ -1025,6 +1076,8 @@ export class EnemyManager implements HazardEnemyBridge {
         }
         this.bossCtxScratch.playerX = px;
         this.bossCtxScratch.playerZ = py;
+        this.bossCtxScratch.playerAimX = this.engine.playerAimX;
+        this.bossCtxScratch.playerAimZ = this.engine.playerAimY;
         this.bossCtxScratch.foundRoninShrine = this.engine.hasFoundRoninShrine();
         const baseSpeed = enemy.speedOverride ?? enemy.bossController.def.baseSpeed;
         const aggro = enemy.bossController.def.aggroRange;
@@ -2629,15 +2682,45 @@ export class EnemyManager implements HazardEnemyBridge {
         enemy.bossController.interruptStandoffToCombat(enemy, this.bossCtxScratch);
       }
 
-      // Level 3 (The Ronin): Sekiro-style Deflect & Counter-Riposte!
-      // After 2 consecutive melee hits while NOT staggered and NOT in a deep punish window,
-      // roll 55% (P1) / 75% (P2) to deflect the next swing with 0 damage & snap into a crisp parryable Counter-Riposte.
+      // Level 3 (The Ronin): Anti-spam Shadow-Step Ambush, Slow-Motion Iaido Clash QTE, & Sekiro Deflect-Riposte!
       if (enemy.assetId === 'the_ronin' && enemy.bossController) {
         if (!enemy.bossController.isStaggered && !enemy.bossController.isInPunishWindow) {
-          if ((enemy.roninHits ?? 0) >= 2) {
-            this.bossCtxScratch.playerX = px;
-            this.bossCtxScratch.playerZ = py;
-            this.bossCtxScratch.foundRoninShrine = this.engine.hasFoundRoninShrine();
+          this.bossCtxScratch.playerX = px;
+          this.bossCtxScratch.playerZ = py;
+          this.bossCtxScratch.playerAimX = this.engine.playerAimX;
+          this.bossCtxScratch.playerAimZ = this.engine.playerAimY;
+          this.bossCtxScratch.foundRoninShrine = this.engine.hasFoundRoninShrine();
+
+          const closeReaction = enemy.bossController.recordRoninCloseHit(
+            enemy,
+            dist,
+            this.bossCtxScratch,
+          );
+          if (closeReaction === 'qte_clash') {
+            enemy.roninHits = 0;
+            enemy.roninHitsTimer = 0;
+            enemy.hitFlashTimer = 0;
+            this.spawnClashSpark(px, py, enemy.x, enemy.y);
+            this.engine.startRoninQteClash(enemy);
+            continue;
+          }
+          if (closeReaction === 'shadow_step') {
+            enemy.roninHits = 0;
+            enemy.roninHitsTimer = 0;
+            enemy.hitFlashTimer = 0;
+            this.spawnClashSpark(px, py, enemy.x, enemy.y);
+            this.engine.playClang();
+            this.engine.triggerHitstop(0.055);
+            continue;
+          }
+
+          // When anti-spam cooldown is ready and player is hugging close, allow the 3rd close hit
+          // to reach the Shadow-Step / QTE trigger; otherwise roll Sekiro Deflect Counter-Riposte.
+          const deferForAntiSpam =
+            dist < 3.0 &&
+            enemy.bossController.canTriggerRoninAntiSpam &&
+            enemy.bossController.roninCloseSpamHits >= 2;
+          if (!deferForAntiSpam && (enemy.roninHits ?? 0) >= 2) {
             if (enemy.bossController.tryRoninDeflect(enemy, px, py, this.bossCtxScratch)) {
               enemy.roninHits = 0;
               enemy.roninHitsTimer = 0;

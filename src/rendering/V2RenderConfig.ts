@@ -4,6 +4,7 @@ export type FogMode = 'micro-ascii' | 'fine-ascii' | 'smooth';
 export type GridLockMode = 'entity-world' | 'screen';
 export type WaterMode = 'true-ascii' | 'hybrid';
 export type GrassStyleMode = 'typographic_strokes' | 'blades_3d';
+export type CharGlyphMode = 'forged_symbols' | 'alphanumeric';
 export type AsciiStyleMode =
   | 'classic_fine'
   | 'edge_ink'
@@ -13,6 +14,7 @@ export type AsciiStyleMode =
 
 export interface V2RenderConfig {
   asciiStyleMode: AsciiStyleMode;
+  charGlyphMode: CharGlyphMode;
   asciiEdgeStrength: number;
   asciiToneSteps: number;
   asciiCellScale: number;
@@ -68,6 +70,7 @@ export interface V2RenderConfig {
 /** Locked Engine V2.2 "Moonlit Ruins" default rendering configuration. */
 export const V2_RENDER_DEFAULTS: Readonly<V2RenderConfig> = {
   asciiStyleMode: 'alphanumeric_ink',
+  charGlyphMode: 'forged_symbols',
   asciiEdgeStrength: 0.75,
   asciiToneSteps: 0,
   asciiCellScale: 0.9,

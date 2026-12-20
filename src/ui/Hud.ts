@@ -160,6 +160,12 @@ export class Hud {
   private readonly bossFill: HTMLDivElement;
   private readonly bossPostureFill: HTMLDivElement;
 
+  private readonly qteEl: HTMLDivElement;
+  private readonly qteKeyEl: HTMLSpanElement;
+  private readonly qteLabelEl: HTMLSpanElement;
+  private readonly qteBeatEl: HTMLSpanElement;
+  private readonly qteBarFillEl: HTMLDivElement;
+
   private readonly inventoryButton: HTMLButtonElement;
   private readonly inventoryKeyEl: HTMLSpanElement;
 
@@ -209,6 +215,13 @@ export class Hud {
   private lastBossCaptionSpeaker = '';
   private lastBossCaptionLine = '';
   private lastFadeStep = 0;
+  private lastQteVisible = false;
+  private lastQteKey = '';
+  private lastQteLabel = '';
+  private lastQteBeat = '';
+  private lastQteBarPct = -1;
+  private lastQteScreenX = -9999;
+  private lastQteScreenY = -9999;
 
   constructor(container: HTMLElement) {
     this.element = document.createElement('div');
@@ -225,6 +238,17 @@ export class Hud {
         <div class="hud-boss-caption__line"></div>
       </div>
       <div class="hud-interact" hidden></div>
+      <div class="hud-qte" hidden>
+        <div class="hud-qte__head">
+          <span class="hud-qte__tag">IAIDO CLASH</span>
+          <span class="hud-qte__beat"></span>
+        </div>
+        <div class="hud-qte__prompt">
+          <span class="hud-qte__key">[ RMB ]</span>
+          <span class="hud-qte__label">DEFLECT CLASH</span>
+        </div>
+        <div class="hud-qte__bar"><div class="hud-qte__bar-fill"></div></div>
+      </div>
       <div class="hud-bossbar" hidden>
         <div class="hud-bossbar__title"><span class="hud-bossbar__name"></span><span class="hud-bossbar__sub"></span></div>
         <div class="hud-bossbar__meter"><div class="hud-bossbar__fill"></div></div>
@@ -419,6 +443,12 @@ export class Hud {
     this.bossSub = this.element.querySelector('.hud-bossbar__sub') as HTMLSpanElement;
     this.bossFill = this.element.querySelector('.hud-bossbar__fill') as HTMLDivElement;
     this.bossPostureFill = this.element.querySelector('.hud-bossbar__posture-fill') as HTMLDivElement;
+
+    this.qteEl = this.element.querySelector('.hud-qte') as HTMLDivElement;
+    this.qteKeyEl = this.qteEl.querySelector('.hud-qte__key') as HTMLSpanElement;
+    this.qteLabelEl = this.qteEl.querySelector('.hud-qte__label') as HTMLSpanElement;
+    this.qteBeatEl = this.qteEl.querySelector('.hud-qte__beat') as HTMLSpanElement;
+    this.qteBarFillEl = this.qteEl.querySelector('.hud-qte__bar-fill') as HTMLDivElement;
 
     this.inventoryButton = this.element.querySelector('.hud-inventory-button') as HTMLButtonElement;
     this.inventoryKeyEl = this.inventoryButton.querySelector('.hud-ability__key') as HTMLSpanElement;
@@ -775,6 +805,51 @@ export class Hud {
       this.interactEl.hidden = false;
     } else {
       this.interactEl.hidden = true;
+    }
+  }
+
+  /**
+   * Update the slow-motion Iaido Clash QTE terminal prompt positioned above the crossed blades.
+   * Strictly dirty-checked with zero per-frame DOM node creation.
+   */
+  public updateQte(
+    visible: boolean,
+    keyText = '',
+    actionLabel = '',
+    beatText = '',
+    remainingFrac = 0,
+    screenX = 0,
+    screenY = 0,
+  ): void {
+    if (visible !== this.lastQteVisible) {
+      this.lastQteVisible = visible;
+      this.qteEl.hidden = !visible;
+    }
+    if (!visible) return;
+
+    if (keyText !== this.lastQteKey) {
+      this.lastQteKey = keyText;
+      this.qteKeyEl.textContent = keyText;
+    }
+    if (actionLabel !== this.lastQteLabel) {
+      this.lastQteLabel = actionLabel;
+      this.qteLabelEl.textContent = actionLabel;
+    }
+    if (beatText !== this.lastQteBeat) {
+      this.lastQteBeat = beatText;
+      this.qteBeatEl.textContent = beatText;
+    }
+    const barPct = Math.round(Math.max(0, Math.min(1, remainingFrac)) * 100);
+    if (barPct !== this.lastQteBarPct) {
+      this.lastQteBarPct = barPct;
+      this.qteBarFillEl.style.width = `${barPct}%`;
+    }
+    const sx = Math.round(screenX);
+    const sy = Math.round(screenY);
+    if (sx !== this.lastQteScreenX || sy !== this.lastQteScreenY) {
+      this.lastQteScreenX = sx;
+      this.lastQteScreenY = sy;
+      this.qteEl.style.transform = `translate3d(${sx}px, ${sy}px, 0) translate(-50%, -100%)`;
     }
   }
 

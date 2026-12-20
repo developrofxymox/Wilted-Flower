@@ -1576,7 +1576,35 @@ export class HazardPool {
   }
 
   /**
-   * Spawn a razor-thin fast iaido blade-flurry slash line (`width ~0.38`, `telegraph 0.85s-1.00s`,
+   * Cancel any active circular ground telegraph near `(x, z)` (e.g. when the player parries
+   * the electric-cyan core of The Ronin's Crimson Domain Cleave). Zero allocations.
+   */
+  public cancelGroundCirclesNear(x: number, z: number, maxDist = 2.4): void {
+    const maxDistSq = maxDist * maxDist;
+    let cancelled = false;
+    for (let i = 0; i < MAX_HAZARD_ZONES; i++) {
+      const slot = this.zones[i];
+      if (!slot.active || slot.isMeteor || slot.isBlightPool) continue;
+      const dx = slot.x - x;
+      const dz = slot.z - z;
+      if (dx * dx + dz * dz <= maxDistSq) {
+        slot.active = false;
+        slot.hasHitPlayer = true;
+        this.circleOuterMesh.setMatrixAt(i, this.hiddenMatrix);
+        this.circleInnerMesh.setMatrixAt(i, this.hiddenMatrix);
+        this.circleBurstMesh.setMatrixAt(i, this.hiddenMatrix);
+        cancelled = true;
+      }
+    }
+    if (cancelled) {
+      this.circleOuterMesh.instanceMatrix.needsUpdate = true;
+      this.circleInnerMesh.instanceMatrix.needsUpdate = true;
+      this.circleBurstMesh.instanceMatrix.needsUpdate = true;
+    }
+  }
+
+  /**
+   * Spawn a razor-thin fast iaido blade-flurry slash line (`width ~0.38..1.15`, `telegraph 0.85s-1.55s`,
    * unified Deep Crimson `#ff3b2f` blade sheen). Reuses the instanced beam-lane pool (zero extra draw calls).
    */
   public spawnBladeFlurryLine(
@@ -1590,9 +1618,9 @@ export class HazardPool {
     damage = 20,
     colorHex = 0xff3b2f,
   ): void {
-    const clampedWidth = Math.max(0.28, Math.min(0.55, Number.isFinite(width) ? width : 0.38));
-    const clampedTele = Math.max(0.82, Math.min(1.05, Number.isFinite(telegraphTime) ? telegraphTime : 0.90));
-    const clampedActive = Math.max(0.12, Math.min(0.24, Number.isFinite(activeTime) ? activeTime : 0.16));
+    const clampedWidth = Math.max(0.28, Math.min(1.25, Number.isFinite(width) ? width : 0.38));
+    const clampedTele = Math.max(0.82, Math.min(1.65, Number.isFinite(telegraphTime) ? telegraphTime : 0.90));
+    const clampedActive = Math.max(0.12, Math.min(0.28, Number.isFinite(activeTime) ? activeTime : 0.16));
     this.spawnGroundLine(x, z, rotY, clampedWidth, length, clampedTele, clampedActive, damage, colorHex);
   }
 

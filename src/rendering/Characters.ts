@@ -1,4 +1,10 @@
 import * as THREE from 'three';
+import {
+  V2_SURFACE_UNIFORMS,
+  type CapeAnimUniformRefs,
+  type CharMaterialKind,
+} from './ProceduralNormals';
+import type { CharGlyphMode } from './V2RenderConfig';
 
 export type CharacterAssetId =
   | 'player_traveler'
@@ -7,6 +13,367 @@ export type CharacterAssetId =
   | 'npc_lantern_keeper'
   | 'npc_herbalist'
   | 'npc_elder';
+
+export type CapeFinishMode = 'velvet_smooth' | 'woven_knit' | 'ascii_cloth';
+
+export interface SculptedCapeOptions {
+  /** Horizontal subdivisions across the cloak width (default 14). */
+  widthSegs?: number;
+  /** Vertical subdivisions from collar to hem (default 12). */
+  heightSegs?: number;
+  /** Half-width pinned across upper shoulders/collar (default 0.21). */
+  topHalfW?: number;
+  /** Flared half-width along the lower hem (default 0.40). */
+  botHalfW?: number;
+  /** Hanging cloak length along -Y from collar y = 0 (default 1.04). */
+  length?: number;
+  /** Lower hem contour profile. */
+  scallopStyle?: 'smooth' | 'tattered' | 'banner';
+}
+
+/**
+ * Build a smooth curved 14x12 drapery cloak mesh pivoted at the upper shoulder collar (`y = 0`),
+ * flaring gracefully toward a scalloped/tapered hem with 3 vertical drapery pleats and clean
+ * `(u, v)` coordinates (`u` across width `0..1`, `v` from collar `0` to bottom hem `1`).
+ * Allocated once in geometry caches (zero per-frame allocations).
+ */
+export function createSculptedDrapeCapeGeometry(
+  opts: SculptedCapeOptions = {},
+): THREE.BufferGeometry {
+  const widthSegs = opts.widthSegs ?? 14;
+  const heightSegs = opts.heightSegs ?? 12;
+  const topHalfW = opts.topHalfW ?? 0.21;
+  const botHalfW = opts.botHalfW ?? 0.40;
+  const length = opts.length ?? 1.04;
+  const scallopStyle = opts.scallopStyle ?? 'smooth';
+
+  const cols = widthSegs + 1;
+  const rows = heightSegs + 1;
+  const positions = new Float32Array(cols * rows * 3);
+  const uvs = new Float32Array(cols * rows * 2);
+  const indices: number[] = [];
+
+  let pIdx = 0;
+  let uvIdx = 0;
+
+  for (let iy = 0; iy <= heightSegs; iy++) {
+    const v = iy / heightSegs; // 0 = pinned collar, 1 = bottom hem
+    const halfW = topHalfW + (botHalfW - topHalfW) * Math.pow(v, 0.84);
+    const hemBlend = Math.pow(v, 1.35);
+
+    for (let ix = 0; ix <= widthSegs; ix++) {
+      const u = ix / widthSegs; // 0..1 across cloak width
+      const uC = u * 2.0 - 1.0; // -1..+1 centered
+
+      let hemFactor = 1.0;
+      if (scallopStyle === 'tattered') {
+        hemFactor =
+          1.0 +
+          0.105 * Math.cos(uC * Math.PI * 3.0) -
+          0.085 * Math.abs(Math.sin(uC * Math.PI * 4.5)) -
+          0.045 * uC * uC;
+      } else if (scallopStyle === 'banner') {
+        hemFactor =
+          1.0 -
+          0.15 * (1.0 - Math.abs(uC)) * v +
+          0.035 * Math.cos(uC * Math.PI * 3.0);
+      } else {
+        // Gentle 3-crest scalloped/tapered dark-fantasy hemline matching the 3 vertical pleats.
+        hemFactor = 1.0 + 0.042 * Math.cos(uC * Math.PI * 3.0) - 0.062 * uC * uC;
+      }
+
+      const x = uC * halfW;
+      const y = -v * length * (1.0 + (hemFactor - 1.0) * hemBlend);
+
+      // Narrow shoulder-collar forward wrap near v=0, sweeping cleanly backward behind the back & heels.
+      const shoulderWrap = 0.068 * uC * uC * (1.0 - v * 0.78);
+      const backArch = -0.026 - 0.102 * Math.pow(v, 1.12);
+      // Subtle static pleat seed (full fold depth + wind wave are driven analytically in the vertex shader).
+      const basePleat = -Math.sin(u * Math.PI * 3.0) * 0.012 * v;
+      const z = backArch + shoulderWrap + basePleat;
+
+      positions[pIdx++] = x;
+      positions[pIdx++] = y;
+      positions[pIdx++] = z;
+
+      uvs[uvIdx++] = u;
+      uvs[uvIdx++] = v;
+    }
+  }
+
+  // CCW winding facing -Z (outward from the character's back).
+  for (let iy = 0; iy < heightSegs; iy++) {
+    const row0 = iy * cols;
+    const row1 = (iy + 1) * cols;
+    for (let ix = 0; ix < widthSegs; ix++) {
+      const a = row0 + ix;
+      const b = row0 + ix + 1;
+      const c = row1 + ix;
+      const d = row1 + ix + 1;
+      indices.push(a, b, c);
+      indices.push(b, d, c);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+export interface VelvetClothUniforms {
+  uVelvetSheenColor: { value: THREE.Color };
+  uVelvetRimSheen: { value: number };
+  uWeaveStrength: { value: number };
+  uCapeFoldDepth: { value: number };
+  uMoveVel: { value: THREE.Vector2 };
+  uTime: { value: number };
+  uWindSpeed: { value: number };
+}
+
+/** Create a shared per-rig cloth uniform bank (allocated once per character, zero per-frame allocs). */
+export function createVelvetClothUniforms(
+  sheenColorHex = 0x4a4470,
+  velvetRimSheen = 0.55,
+  weaveStrength = 1.0,
+  capeFoldDepth = 1.15,
+): VelvetClothUniforms {
+  return {
+    uVelvetSheenColor: { value: new THREE.Color(sheenColorHex) },
+    uVelvetRimSheen: { value: velvetRimSheen },
+    uWeaveStrength: { value: weaveStrength },
+    uCapeFoldDepth: { value: capeFoldDepth },
+    uMoveVel: { value: new THREE.Vector2(0, 0) },
+    uTime: V2_SURFACE_UNIFORMS.uTime,
+    uWindSpeed: V2_SURFACE_UNIFORMS.uWindSpeed,
+  };
+}
+
+/** Extract the lightweight `CapeAnimUniformRefs` view for `charMaskRT` silhouette syncing. */
+export function toCapeAnimRefs(u: VelvetClothUniforms): CapeAnimUniformRefs {
+  return {
+    uTime: u.uTime,
+    uMoveVel: u.uMoveVel,
+    uWindSpeed: u.uWindSpeed,
+    uCapeFoldDepth: u.uCapeFoldDepth,
+  };
+}
+
+/**
+ * Patch a character cloth or cape material with:
+ * - Optional vertex-shader 3-pleat vertical drapery folds + velocity-reactive sway & wind ripples
+ *   with analytical normal perturbation (`animateCape = true`, zero CPU loops, zero allocations).
+ * - Rich view-space Fresnel velvet rim sheen (`pow(1 - abs(dot(N, V)), 2.2)`) + lower-hem grazing highlight.
+ * - Procedural UV-space woven knit / chain-weave surface texture (`sin(uv.x * 70 + sin(uv.y * 35))`).
+ * Tags `mat.userData.charMaterialKind = 'cloth'` for `charMaskRT` Green-channel separation.
+ */
+export function applyVelvetClothShader(
+  mat: THREE.MeshPhongMaterial | THREE.MeshStandardMaterial,
+  uniforms: VelvetClothUniforms,
+  animateCape: boolean,
+): void {
+  mat.userData.charMaterialKind = 'cloth' satisfies CharMaterialKind;
+  mat.side = THREE.DoubleSide;
+
+  const prevCompile = mat.onBeforeCompile;
+  const prevKey = mat.customProgramCacheKey;
+  const tag = animateCape ? 'velvet-cape-v1' : 'velvet-hood-v1';
+  mat.customProgramCacheKey = () => `${prevKey.call(mat)}|${tag}`;
+
+  mat.onBeforeCompile = (shader, renderer) => {
+    prevCompile.call(mat, shader, renderer);
+    shader.uniforms.uVelvetSheenColor = uniforms.uVelvetSheenColor;
+    shader.uniforms.uVelvetRimSheen = uniforms.uVelvetRimSheen;
+    shader.uniforms.uWeaveStrength = uniforms.uWeaveStrength;
+    shader.uniforms.uCapeFoldDepth = uniforms.uCapeFoldDepth;
+    shader.uniforms.uCapeMoveVel = uniforms.uMoveVel;
+    shader.uniforms.uCapeTime = uniforms.uTime;
+    shader.uniforms.uCapeWindSpeed = uniforms.uWindSpeed;
+
+    shader.vertexShader = shader.vertexShader.replace(
+      '#include <common>',
+      `#include <common>
+      varying vec2 vClothUv;
+      varying float vCapePleat;
+      uniform float uCapeTime;
+      uniform vec2 uCapeMoveVel;
+      uniform float uCapeWindSpeed;
+      uniform float uCapeFoldDepth;`,
+    );
+
+    if (animateCape) {
+      shader.vertexShader = shader.vertexShader.replace(
+        '#include <beginnormal_vertex>',
+        `#include <beginnormal_vertex>
+        {
+          float cU = uv.x;
+          float cV = uv.y;
+          float cFlow = pow(clamp(cV, 0.0, 1.0), 1.55);
+          float cFoldMask = smoothstep(0.03, 0.90, cV);
+          float cTrail = clamp(uCapeMoveVel.x, 0.0, 2.2);
+          float cWavePhase = uCapeTime * (2.6 + uCapeWindSpeed * 3.2 + cTrail * 4.5) - cV * 5.2 + cU * 3.4;
+          float cWindAmp = (0.024 + uCapeWindSpeed * 0.045 + cTrail * 0.048) * cFlow;
+          float cPleatPhase = cU * 3.14159265 * 3.0 + sin(uCapeTime * 1.4 + cV * 2.4) * 0.14 * cFlow;
+          // Analytical pleat + ripple normal gradient so moonlight & torchlight carve deep ridges/valleys.
+          float dPleatDu = -cos(cPleatPhase) * 3.14159265 * 3.0 * 0.068 * cFoldMask * uCapeFoldDepth;
+          float dRippleDv = -cos(cWavePhase) * 5.2 * cWindAmp;
+          objectNormal = normalize(objectNormal + vec3(-dPleatDu * 1.55, dRippleDv * 0.75, 0.0));
+        }`,
+      );
+
+      shader.vertexShader = shader.vertexShader.replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+        {
+          float cU = uv.x;
+          float cV = uv.y;
+          float cFlow = pow(clamp(cV, 0.0, 1.0), 1.55);
+          float cFoldMask = smoothstep(0.03, 0.90, cV);
+          float cTrail = clamp(uCapeMoveVel.x, 0.0, 2.2);
+          float cSway = clamp(uCapeMoveVel.y, -1.6, 1.6);
+          float cWavePhase = uCapeTime * (2.6 + uCapeWindSpeed * 3.2 + cTrail * 4.5) - cV * 5.2 + cU * 3.4;
+          float cWindAmp = (0.024 + uCapeWindSpeed * 0.045 + cTrail * 0.048) * cFlow;
+          float cRippleZ = sin(cWavePhase) * cWindAmp + cos(cWavePhase * 1.63 + cU * 6.28318) * cWindAmp * 0.35;
+          float cRippleX = sin(cWavePhase * 0.82 + 1.1) * cWindAmp * 0.45;
+          float cPleatWave = sin(cU * 3.14159265 * 3.0 + sin(uCapeTime * 1.4 + cV * 2.4) * 0.14 * cFlow);
+          float cPleatZ = -cPleatWave * 0.068 * cFoldMask * uCapeFoldDepth;
+          float cBackZ = -(cTrail * 0.24) * cFlow;
+          float cBackY = (cTrail * 0.10) * cFlow * cFlow;
+          float cTurnX = cSway * 0.18 * cFlow;
+          transformed.x += cRippleX + cTurnX;
+          transformed.y += cBackY;
+          transformed.z += cPleatZ + cBackZ + cRippleZ;
+          vClothUv = uv;
+          vCapePleat = cPleatWave * cFoldMask;
+        }`,
+      );
+    } else {
+      shader.vertexShader = shader.vertexShader.replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+        vClothUv = uv;
+        vCapePleat = 0.0;`,
+      );
+    }
+
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <common>',
+      `#include <common>
+      varying vec2 vClothUv;
+      varying float vCapePleat;
+      uniform vec3 uVelvetSheenColor;
+      uniform float uVelvetRimSheen;
+      uniform float uWeaveStrength;`,
+    );
+
+    const isCapeLit = animateCape ? '1.0' : '0.0';
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <color_fragment>',
+      `#include <color_fragment>
+      {
+        // Procedural UV-space woven knit / chain-weave surface texture that curves naturally with 3D folds.
+        float wWarp = sin(vClothUv.x * 70.0 + sin(vClothUv.y * 35.0) * 1.35);
+        float wWeft = sin(vClothUv.y * 84.0 + cos(vClothUv.x * 35.0) * 0.95);
+        float wKnit = (wWarp * 0.56 + wWeft * 0.44) * 0.5 + 0.5;
+        float wMod = mix(1.0, mix(0.84, 1.18, wKnit), clamp(uWeaveStrength, 0.0, 1.0));
+        // Subtle fold-valley AO deepens the 3 vertical pleats on sculpted capes.
+        float pleatAo = mix(1.0, mix(0.76, 1.14, clamp(vCapePleat * 0.5 + 0.5, 0.0, 1.0)), ${isCapeLit});
+        diffuseColor.rgb *= wMod * pleatAo;
+      }`,
+    );
+
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <opaque_fragment>',
+      `{
+        vec3 vN = normalize(normal);
+        vec3 vV = normalize(vViewPosition);
+        // View-space Fresnel velvet rim sheen along vertical fold crests and silhouette edges.
+        float vFresnel = pow(1.0 - clamp(abs(dot(vN, vV)), 0.0, 1.0), 2.2);
+        float wThread = sin(vClothUv.x * 70.0 + sin(vClothUv.y * 35.0) * 1.35) * 0.5 + 0.5;
+        float wSheenMod = mix(1.0, mix(0.88, 1.16, wThread), clamp(uWeaveStrength, 0.0, 1.0));
+        float ridgeBoost = mix(1.0, mix(0.62, 1.38, clamp(vCapePleat * 0.5 + 0.5, 0.0, 1.0)), ${isCapeLit});
+        float hemGraze = smoothstep(0.56, 1.0, vClothUv.y) * ${isCapeLit};
+        vec3 velvetGlow = uVelvetSheenColor * (vFresnel * ridgeBoost * 0.72 + hemGraze * 0.24) * uVelvetRimSheen * wSheenMod;
+        // Soft silky micro-lift along woven knit crests so dark velvet reads richly from the 3/4 camera.
+        vec3 knitLift = (diffuseColor.rgb * 0.24 + uVelvetSheenColor * 0.08) * (0.28 + 0.72 * wThread) * clamp(uWeaveStrength, 0.0, 1.0) * 0.35;
+        outgoingLight += velvetGlow + knitLift;
+        float clLuma = dot(max(outgoingLight, vec3(0.0)), vec3(0.299, 0.587, 0.114));
+        if (clLuma > 1.05) {
+          outgoingLight *= 1.05 / max(clLuma, 0.0001);
+        }
+      }
+      #include <opaque_fragment>`,
+    );
+  };
+  mat.needsUpdate = true;
+}
+
+/**
+ * Patch a character leather leg/boot material with sleek dark specular shading and
+ * horizontal ribbed normal-sheen (`sin(vUv.y * 55.0)`) so legs & boots read as fitted dark leather.
+ * Tags `mat.userData.charMaterialKind = 'leather'` for `charMaskRT` Blue-channel separation.
+ */
+export function applyRibbedLeatherShader(
+  mat: THREE.MeshPhongMaterial | THREE.MeshStandardMaterial,
+  rimBrightnessUniform?: { value: number },
+): void {
+  mat.userData.charMaterialKind = 'leather' satisfies CharMaterialKind;
+
+  const prevCompile = mat.onBeforeCompile;
+  const prevKey = mat.customProgramCacheKey;
+  mat.customProgramCacheKey = () => `${prevKey.call(mat)}|ribbed-leather-v1`;
+
+  mat.onBeforeCompile = (shader, renderer) => {
+    prevCompile.call(mat, shader, renderer);
+    shader.uniforms.uLeatherRimBright = rimBrightnessUniform ?? { value: 1.0 };
+
+    shader.vertexShader = shader.vertexShader.replace(
+      '#include <common>',
+      `#include <common>
+      varying vec2 vLeatherUv;`,
+    );
+    shader.vertexShader = shader.vertexShader.replace(
+      '#include <begin_vertex>',
+      `#include <begin_vertex>
+      vLeatherUv = uv;`,
+    );
+
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <common>',
+      `#include <common>
+      varying vec2 vLeatherUv;
+      uniform float uLeatherRimBright;`,
+    );
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <color_fragment>',
+      `#include <color_fragment>
+      {
+        float ribWave = sin(vLeatherUv.y * 55.0);
+        diffuseColor.rgb *= mix(0.84, 1.14, ribWave * 0.5 + 0.5);
+      }`,
+    );
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <opaque_fragment>',
+      `{
+        float ribWave = sin(vLeatherUv.y * 55.0);
+        vec3 lNorm = normalize(normal + vec3(0.0, ribWave * 0.22, 0.0));
+        vec3 lView = normalize(vViewPosition);
+        float lFresnel = pow(1.0 - clamp(abs(dot(lNorm, lView)), 0.0, 1.0), 2.5);
+        float ribCrest = smoothstep(-0.2, 0.95, ribWave);
+        vec3 leatherSheen = vec3(0.32, 0.38, 0.50) * (lFresnel * (0.48 + 0.36 * ribCrest) + ribCrest * 0.06) * uLeatherRimBright;
+        outgoingLight += leatherSheen;
+        float ltLuma = dot(max(outgoingLight, vec3(0.0)), vec3(0.299, 0.587, 0.114));
+        if (ltLuma > 1.05) {
+          outgoingLight *= 1.05 / max(ltLuma, 0.0001);
+        }
+      }
+      #include <opaque_fragment>`,
+    );
+  };
+  mat.needsUpdate = true;
+}
 
 // High-contrast palette tuned for luminance-to-ASCII glyph ramps
 const PALETTE = {
@@ -26,17 +393,30 @@ const PALETTE = {
 
 type Vec3Tuple = readonly [number, number, number];
 
-function createFlatMaterial(color: number, roughness = 0.85): THREE.MeshStandardMaterial {
-  return new THREE.MeshStandardMaterial({
+function createFlatMaterial(
+  color: number,
+  roughness = 0.85,
+  charKind: CharMaterialKind = 'metal',
+): THREE.MeshStandardMaterial {
+  const mat = new THREE.MeshStandardMaterial({
     color,
     roughness,
-    metalness: 0.05,
-    flatShading: true,
+    metalness: charKind === 'metal' ? 0.25 : 0.05,
+    flatShading: charKind === 'metal',
   });
+  mat.userData.charMaterialKind = charKind;
+  if (charKind === 'cloth') {
+    const sheenCol = new THREE.Color(color).lerp(new THREE.Color(0x6c7296), 0.45);
+    const u = createVelvetClothUniforms(sheenCol.getHex(), 0.46, 0.85, 1.0);
+    applyVelvetClothShader(mat, u, false);
+  } else if (charKind === 'leather') {
+    applyRibbedLeatherShader(mat);
+  }
+  return mat;
 }
 
 function createEmissiveMaterial(color: number, emissive: number): THREE.MeshStandardMaterial {
-  return new THREE.MeshStandardMaterial({
+  const mat = new THREE.MeshStandardMaterial({
     color,
     emissive,
     emissiveIntensity: 1.5,
@@ -44,6 +424,8 @@ function createEmissiveMaterial(color: number, emissive: number): THREE.MeshStan
     metalness: 0.0,
     flatShading: true,
   });
+  mat.userData.charMaterialKind = 'metal';
+  return mat;
 }
 
 /**
@@ -61,18 +443,23 @@ export function createDarkSteelMaterial(): THREE.MeshPhongMaterial {
     shininess: 24,
     flatShading: false,
   });
+  material.userData.charMaterialKind = 'metal';
   addFresnelRim(material);
   return material;
 }
 
-/** Darker, softer inner cloak/tunic fabric so metal reads sharply against cloth. */
+/** Darker, softer inner cloak/tunic velvet fabric so metal reads sharply against cloth. */
 export function createDarkClothMaterial(): THREE.MeshPhongMaterial {
-  return new THREE.MeshPhongMaterial({
-    color: 0x222936,
-    specular: 0x708098,
+  const material = new THREE.MeshPhongMaterial({
+    color: 0x241f3d,
+    specular: 0x4a4470,
     shininess: 14,
     flatShading: false,
+    side: THREE.DoubleSide,
   });
+  const clothUniforms = createVelvetClothUniforms(0x4a4470, 0.55, 1.0, 1.15);
+  applyVelvetClothShader(material, clothUniforms, false);
+  return material;
 }
 
 /**
@@ -185,16 +572,32 @@ export function createPlayerTravelerModel(): THREE.Group {
   addPart(head, new THREE.ConeGeometry(0.13, 0.32, 8), steelMat, [0, 0.26, -0.1], [-0.4, 0, 0]);
   torso.add(head);
 
-  // --- Cape (sleek tapered mantle hanging down the back only) ---
+  // --- Cape (sculpted 14x12 curved drapery cloak hanging down the back) ---
   const cape = new THREE.Group();
   cape.position.set(0, 0.34, -0.14);
-  addPart(cape, new THREE.BoxGeometry(0.36, 0.5, 0.06), clothMat, [0, -0.24, -0.02]);
-  addPart(cape, new THREE.BoxGeometry(0.2, 0.26, 0.06), clothMat, [0, -0.56, -0.01]);
+  const capeUniforms = createVelvetClothUniforms(0x4a4470, 0.55, 1.0, 1.15);
+  const capeMat = new THREE.MeshPhongMaterial({
+    color: 0x241f3d,
+    specular: 0x4a4470,
+    shininess: 14,
+    flatShading: false,
+    side: THREE.DoubleSide,
+  });
+  applyVelvetClothShader(capeMat, capeUniforms, true);
+  const capeMesh = addPart(cape, createSculptedDrapeCapeGeometry(), capeMat, [0, 0, 0]);
+  capeMesh.userData.capeAnimUniforms = toCapeAnimRefs(capeUniforms);
   torso.add(cape);
 
-  // --- Legs (hip + knee pivots, cleanly spaced at x = +-0.17) ---
-  const leftLeg = buildLeg(-1, steelMat, clothMat);
-  const rightLeg = buildLeg(1, steelMat, clothMat);
+  // --- Legs (hip + knee pivots, glossy ribbed dark leather) ---
+  const leatherMat = new THREE.MeshPhongMaterial({
+    color: 0x1b1e28,
+    specular: 0x7888a4,
+    shininess: 46,
+    flatShading: false,
+  });
+  applyRibbedLeatherShader(leatherMat);
+  const leftLeg = buildLeg(-1, leatherMat, clothMat);
+  const rightLeg = buildLeg(1, leatherMat, clothMat);
   hips.add(leftLeg.thigh);
   hips.add(rightLeg.thigh);
 
@@ -284,10 +687,10 @@ export function createSiblingModel(): THREE.Group {
   const root = new THREE.Group();
   root.name = 'npc_sibling';
 
-  const darkMat = createFlatMaterial(PALETTE.charcoal);
-  const cloakMat = createFlatMaterial(PALETTE.midSlate);
-  const scarfMat = createFlatMaterial(PALETTE.warmIvory);
-  const woodMat = createFlatMaterial(PALETTE.warmUmber);
+  const darkMat = createFlatMaterial(PALETTE.charcoal, 0.65, 'leather');
+  const cloakMat = createFlatMaterial(PALETTE.midSlate, 0.88, 'cloth');
+  const scarfMat = createFlatMaterial(PALETTE.warmIvory, 0.85, 'cloth');
+  const woodMat = createFlatMaterial(PALETTE.warmUmber, 0.80, 'metal');
   const staffGlowMat = createEmissiveMaterial(PALETTE.staffWarm, PALETTE.staffWarm);
 
   // Visible chunky legs & boots (shorter cloak exposes lower legs)
@@ -338,11 +741,11 @@ export function createFerrymanModel(): THREE.Group {
   const root = new THREE.Group();
   root.name = 'npc_ferryman';
 
-  const darkMat = createFlatMaterial(PALETTE.charcoal);
-  const coatMat = createFlatMaterial(PALETTE.deepSlate);
-  const oilskinMat = createFlatMaterial(PALETTE.weatheredOchre);
-  const paleMat = createFlatMaterial(PALETTE.paleStone);
-  const woodMat = createFlatMaterial(PALETTE.warmUmber);
+  const darkMat = createFlatMaterial(PALETTE.charcoal, 0.65, 'leather');
+  const coatMat = createFlatMaterial(PALETTE.deepSlate, 0.88, 'cloth');
+  const oilskinMat = createFlatMaterial(PALETTE.weatheredOchre, 0.82, 'cloth');
+  const paleMat = createFlatMaterial(PALETTE.paleStone, 0.78, 'metal');
+  const woodMat = createFlatMaterial(PALETTE.warmUmber, 0.80, 'metal');
 
   // Heavy sea boots in wide dock stance
   const bootGeo = new THREE.CylinderGeometry(0.12, 0.14, 0.34, 6);
@@ -408,10 +811,10 @@ export function createLanternKeeperModel(): THREE.Group {
   const root = new THREE.Group();
   root.name = 'npc_lantern_keeper';
 
-  const darkMat = createFlatMaterial(PALETTE.charcoal);
-  const coatMat = createFlatMaterial(PALETTE.deepSlate);
-  const trimMat = createFlatMaterial(PALETTE.paleStone);
-  const metalMat = createFlatMaterial(PALETTE.midSlate, 0.55);
+  const darkMat = createFlatMaterial(PALETTE.charcoal, 0.65, 'leather');
+  const coatMat = createFlatMaterial(PALETTE.deepSlate, 0.88, 'cloth');
+  const trimMat = createFlatMaterial(PALETTE.paleStone, 0.78, 'cloth');
+  const metalMat = createFlatMaterial(PALETTE.midSlate, 0.55, 'metal');
   const lanternGlowMat = createEmissiveMaterial(PALETTE.lanternWarm, PALETTE.lanternWarm);
 
   // Boots at y = 0
@@ -472,10 +875,10 @@ export function createHerbalistModel(): THREE.Group {
   const root = new THREE.Group();
   root.name = 'npc_herbalist';
 
-  const darkMat = createFlatMaterial(PALETTE.charcoal);
-  const robeMat = createFlatMaterial(PALETTE.deepSlate);
-  const hoodMat = createFlatMaterial(PALETTE.paleStone);
-  const basketMat = createFlatMaterial(PALETTE.weatheredOchre);
+  const darkMat = createFlatMaterial(PALETTE.charcoal, 0.65, 'leather');
+  const robeMat = createFlatMaterial(PALETTE.deepSlate, 0.88, 'cloth');
+  const hoodMat = createFlatMaterial(PALETTE.paleStone, 0.84, 'cloth');
+  const basketMat = createFlatMaterial(PALETTE.weatheredOchre, 0.80, 'metal');
   const herbGlowMat = createEmissiveMaterial(PALETTE.herbGreen, PALETTE.herbGreen);
 
   // Grounded boots & lower robe
@@ -528,10 +931,10 @@ export function createElderModel(): THREE.Group {
   const root = new THREE.Group();
   root.name = 'npc_elder';
 
-  const darkMat = createFlatMaterial(PALETTE.charcoal);
-  const robeMat = createFlatMaterial(PALETTE.deepSlate);
-  const shawlMat = createFlatMaterial(PALETTE.brightHighlight);
-  const woodMat = createFlatMaterial(PALETTE.warmUmber);
+  const darkMat = createFlatMaterial(PALETTE.charcoal, 0.65, 'leather');
+  const robeMat = createFlatMaterial(PALETTE.deepSlate, 0.88, 'cloth');
+  const shawlMat = createFlatMaterial(PALETTE.brightHighlight, 0.85, 'cloth');
+  const woodMat = createFlatMaterial(PALETTE.warmUmber, 0.80, 'metal');
 
   // Full grounded robe base reaching y = 0
   const robePoints = [
@@ -589,3 +992,190 @@ export const CHARACTER_MODEL_FACTORIES: Record<CharacterAssetId, () => THREE.Gro
   npc_herbalist: createHerbalistModel,
   npc_elder: createElderModel,
 };
+
+// ============================================================================
+// MODULAR CHARACTER BODY SCHEMA & 5 CURATED PRESETS (JSON-SERIALIZABLE)
+// ============================================================================
+
+export type BodyPresetId =
+  | 'traveler_cloak'
+  | 'heavy_sentinel'
+  | 'ronin_duelist'
+  | 'ashen_stalker'
+  | 'pale_sovereign';
+
+export type BodyHeadVariant = 'hood' | 'greathelm' | 'kasa_hat' | 'pointed_cowl' | 'crown';
+
+export type BodyShoulderVariant =
+  | 'none'
+  | 'cloak_mantle'
+  | 'broad_pauldrons'
+  | 'sode_plates'
+  | 'jagged_shawl';
+
+export type BodyLowerVariant = 'tunic' | 'flowing_cape' | 'hakama_skirt' | 'split_robes';
+
+export interface CharacterBodyConfig {
+  presetId: BodyPresetId;
+  head: BodyHeadVariant;
+  shoulders: BodyShoulderVariant;
+  lowerBody: BodyLowerVariant;
+  /** Cape & cloth compositing finish (`velvet_smooth`, `woven_knit`, or `ascii_cloth`). */
+  capeFinish: CapeFinishMode;
+  /** Armor & weapon 2x ASCII glyph set (`forged_symbols` or `alphanumeric`). */
+  armorGlyphMode: CharGlyphMode;
+  /** Sculpted vertical drapery pleat depth (0.40–1.80). */
+  capeFoldDepth: number;
+  /** Velvet Fresnel rim & lower-hem sheen intensity (0.00–1.00). */
+  velvetRimSheen: number;
+  /** Overall character scale multiplier (0.75–1.50). */
+  overallScale: number;
+  /** Shoulder breadth multiplier (0.70–1.60). */
+  shoulderWidth: number;
+  /** Torso bulk / chest width multiplier (0.70–1.50). */
+  torsoBulk: number;
+  /** Arm & leg thickness multiplier (0.70–1.50). */
+  limbThickness: number;
+  /** Trailing cloak / cape / robe tail length multiplier (0.50–1.60). */
+  cloakLength: number;
+  /** Head & headwear scale multiplier (0.75–1.35). */
+  headScale: number;
+  /** Directional armor rim & metallic highlight brightness (0.50–1.40). */
+  armorRimBrightness: number;
+  /** Primary cloak / cloth / under-tunic hex color (#rrggbb). */
+  primaryColor: string;
+  /** Velvet rim & hem grazing sheen hex color (#rrggbb). */
+  capeSheenColor: string;
+  /** Secondary armor / helm / pauldron hex color (#rrggbb). */
+  secondaryColor: string;
+  /** Trim / sash / crest accent hex color (#rrggbb). */
+  accentColor: string;
+}
+
+export const BODY_PRESET_ORDER: readonly BodyPresetId[] = [
+  'traveler_cloak',
+  'heavy_sentinel',
+  'ronin_duelist',
+  'ashen_stalker',
+  'pale_sovereign',
+];
+
+export const BODY_PRESET_LABELS: Readonly<Record<BodyPresetId, string>> = {
+  traveler_cloak: 'Traveler',
+  heavy_sentinel: 'Sentinel',
+  ronin_duelist: 'Ronin',
+  ashen_stalker: 'Stalker',
+  pale_sovereign: 'Sovereign',
+};
+
+export const CHARACTER_BODY_PRESETS: Readonly<Record<BodyPresetId, Readonly<CharacterBodyConfig>>> = {
+  traveler_cloak: {
+    presetId: 'traveler_cloak',
+    head: 'hood',
+    shoulders: 'cloak_mantle',
+    lowerBody: 'flowing_cape',
+    capeFinish: 'woven_knit',
+    armorGlyphMode: 'forged_symbols',
+    capeFoldDepth: 1.15,
+    velvetRimSheen: 0.55,
+    overallScale: 1.0,
+    shoulderWidth: 1.0,
+    torsoBulk: 1.0,
+    limbThickness: 1.0,
+    cloakLength: 1.12,
+    headScale: 1.0,
+    armorRimBrightness: 1.0,
+    primaryColor: '#241f3d',
+    capeSheenColor: '#4a4470',
+    secondaryColor: '#d0dff2',
+    accentColor: '#6c8aa8',
+  },
+  heavy_sentinel: {
+    presetId: 'heavy_sentinel',
+    head: 'greathelm',
+    shoulders: 'broad_pauldrons',
+    lowerBody: 'flowing_cape',
+    capeFinish: 'woven_knit',
+    armorGlyphMode: 'forged_symbols',
+    capeFoldDepth: 1.30,
+    velvetRimSheen: 0.48,
+    overallScale: 1.18,
+    shoulderWidth: 1.42,
+    torsoBulk: 1.36,
+    limbThickness: 1.32,
+    cloakLength: 1.18,
+    headScale: 1.08,
+    armorRimBrightness: 1.18,
+    primaryColor: '#1d2230',
+    capeSheenColor: '#43536e',
+    secondaryColor: '#a8bdd4',
+    accentColor: '#66b8f0',
+  },
+  ronin_duelist: {
+    presetId: 'ronin_duelist',
+    head: 'kasa_hat',
+    shoulders: 'sode_plates',
+    lowerBody: 'hakama_skirt',
+    capeFinish: 'woven_knit',
+    armorGlyphMode: 'forged_symbols',
+    capeFoldDepth: 1.05,
+    velvetRimSheen: 0.58,
+    overallScale: 1.02,
+    shoulderWidth: 1.06,
+    torsoBulk: 0.90,
+    limbThickness: 0.92,
+    cloakLength: 0.95,
+    headScale: 1.04,
+    armorRimBrightness: 1.05,
+    primaryColor: '#251a24',
+    capeSheenColor: '#6b3a44',
+    secondaryColor: '#d0c2a8',
+    accentColor: '#c94c3a',
+  },
+  ashen_stalker: {
+    presetId: 'ashen_stalker',
+    head: 'pointed_cowl',
+    shoulders: 'jagged_shawl',
+    lowerBody: 'tunic',
+    capeFinish: 'velvet_smooth',
+    armorGlyphMode: 'forged_symbols',
+    capeFoldDepth: 0.95,
+    velvetRimSheen: 0.52,
+    overallScale: 0.96,
+    shoulderWidth: 0.84,
+    torsoBulk: 0.82,
+    limbThickness: 0.82,
+    cloakLength: 0.85,
+    headScale: 1.02,
+    armorRimBrightness: 0.92,
+    primaryColor: '#1b2622',
+    capeSheenColor: '#3f5e53',
+    secondaryColor: '#98aba0',
+    accentColor: '#6db588',
+  },
+  pale_sovereign: {
+    presetId: 'pale_sovereign',
+    head: 'crown',
+    shoulders: 'cloak_mantle',
+    lowerBody: 'split_robes',
+    capeFinish: 'velvet_smooth',
+    armorGlyphMode: 'forged_symbols',
+    capeFoldDepth: 1.40,
+    velvetRimSheen: 0.68,
+    overallScale: 1.24,
+    shoulderWidth: 1.14,
+    torsoBulk: 0.96,
+    limbThickness: 0.94,
+    cloakLength: 1.42,
+    headScale: 1.06,
+    armorRimBrightness: 1.28,
+    primaryColor: '#271e30',
+    capeSheenColor: '#6e5c78',
+    secondaryColor: '#e2dccb',
+    accentColor: '#e6bc5c',
+  },
+};
+
+export function cloneBodyConfig(cfg: Readonly<CharacterBodyConfig>): CharacterBodyConfig {
+  return { ...cfg };
+}

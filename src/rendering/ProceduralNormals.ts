@@ -2,6 +2,15 @@ import * as THREE from 'three';
 import { V2_RENDER_DEFAULTS, type V2RenderConfig } from './V2RenderConfig';
 
 export type ProceduralNormalKind = 'stone' | 'rock' | 'bark' | 'armor';
+export type CharMaterialKind = 'metal' | 'cloth' | 'leather';
+
+/** Uniform references shared between a sculpted cape's shaded material and `charMaskRT`'s override shader. */
+export interface CapeAnimUniformRefs {
+  uTime: { value: number };
+  uMoveVel: { value: THREE.Vector2 };
+  uWindSpeed: { value: number };
+  uCapeFoldDepth: { value: number };
+}
 
 export interface ProceduralNormalMaps {
   stone: THREE.CanvasTexture;
@@ -23,6 +32,8 @@ export interface V2SurfaceUniforms {
   uKeyLightDir: { value: THREE.Vector3 };
   uOverallLightColor: { value: THREE.Color };
   uAmbientTintColor: { value: THREE.Color };
+  uTime: { value: number };
+  uWindSpeed: { value: number };
 }
 
 export interface V2SurfacePatchOptions {
@@ -30,6 +41,7 @@ export interface V2SurfacePatchOptions {
   normalScale?: number;
   isCharacter?: boolean;
   isTreeCanopy?: boolean;
+  charMaterialKind?: CharMaterialKind;
 }
 
 type PatchableMaterial = THREE.MeshStandardMaterial | THREE.MeshPhongMaterial;
@@ -61,6 +73,8 @@ export const V2_SURFACE_UNIFORMS: V2SurfaceUniforms = {
   },
   uOverallLightColor: { value: new THREE.Color(V2_RENDER_DEFAULTS.overallLightColor) },
   uAmbientTintColor: { value: new THREE.Color(V2_RENDER_DEFAULTS.ambientTintColor) },
+  uTime: { value: 0 },
+  uWindSpeed: { value: V2_RENDER_DEFAULTS.windSpeed },
 };
 
 // --- Tileable value noise & FBM for mipmapped procedural normal maps --------
@@ -282,6 +296,7 @@ export function syncV2SurfaceConfig(config: Readonly<V2RenderConfig>): void {
   V2_SURFACE_UNIFORMS.uOuterEdgeDarkening.value = config.outerEdgeDarkening;
   V2_SURFACE_UNIFORMS.uNormalBumpStrength.value = config.normalBumpStrength;
   V2_SURFACE_UNIFORMS.uSilverTreeContour.value = config.silverTreeContour;
+  V2_SURFACE_UNIFORMS.uWindSpeed.value = config.windSpeed;
 
   currentBumpStrength = config.normalBumpStrength;
   const scaleMul = currentBumpStrength / 1.95;
@@ -307,17 +322,21 @@ export function syncV2SurfaceLighting(
 
 const playerViewScratch = new THREE.Vector3();
 
-/** Update the decoupled player aura world + view-space positions each frame. */
+/** Update the decoupled player aura world + view-space positions and shared shader clock each frame. */
 export function syncV2SurfacePlayer(
   playerPos: THREE.Vector2,
   camera: THREE.Camera,
   playerY = 0,
+  elapsed?: number,
 ): void {
   const wx = playerPos.x;
   const wz = -playerPos.y;
   V2_SURFACE_UNIFORMS.uPlayerPos.value.set(wx, playerY, wz);
   playerViewScratch.set(wx, playerY + 1.0, wz).applyMatrix4(camera.matrixWorldInverse);
   V2_SURFACE_UNIFORMS.uPlayerViewPos.value.copy(playerViewScratch);
+  if (elapsed !== undefined) {
+    V2_SURFACE_UNIFORMS.uTime.value = elapsed;
+  }
 }
 
 /**
@@ -333,8 +352,13 @@ export function applyV2SurfacePatch(
 
   const isCharacter = opts.isCharacter === true;
   const isTreeCanopy = opts.isTreeCanopy === true;
+  const charMatKind: CharMaterialKind = opts.charMaterialKind ?? 'metal';
   const normalKind = opts.normalKind ?? null;
   const baseNormalScale = opts.normalScale ?? (isCharacter ? 1.05 : 1.85);
+
+  if (isCharacter) {
+    mat.userData.charMaterialKind = charMatKind;
+  }
 
   if (normalKind !== null) {
     const maps = getProceduralNormals();
@@ -349,7 +373,10 @@ export function applyV2SurfacePatch(
 
   const isCharU = { value: isCharacter ? 1.0 : 0.0 };
   const isCanopyU = { value: isTreeCanopy ? 1.0 : 0.0 };
-  const cacheTag = `v22-proxnorm-v2-${mat.type}-${isCharacter ? 'char' : isTreeCanopy ? 'canopy' : 'world'}-${normalKind ?? 'none'}`;
+  const charRimScaleU = {
+    value: charMatKind === 'metal' ? 0.76 : charMatKind === 'leather' ? 0.18 : 0.0,
+  };
+  const cacheTag = `v22-proxnorm-v3-${mat.type}-${isCharacter ? `char-${charMatKind}` : isTreeCanopy ? 'canopy' : 'world'}-${normalKind ?? 'none'}`;
 
   mat.customProgramCacheKey = () => cacheTag;
   mat.onBeforeCompile = (shader) => {
@@ -366,6 +393,7 @@ export function applyV2SurfacePatch(
     shader.uniforms.uAmbientTintColor = V2_SURFACE_UNIFORMS.uAmbientTintColor;
     shader.uniforms.uIsCharacter = isCharU;
     shader.uniforms.uIsTreeCanopy = isCanopyU;
+    shader.uniforms.uCharRimScale = charRimScaleU;
 
     shader.vertexShader = shader.vertexShader.replace(
       '#include <common>',
@@ -409,7 +437,8 @@ export function applyV2SurfacePatch(
       uniform vec3 uOverallLightColor;
       uniform vec3 uAmbientTintColor;
       uniform float uIsCharacter;
-      uniform float uIsTreeCanopy;`,
+      uniform float uIsTreeCanopy;
+      uniform float uCharRimScale;`,
     );
 
     // Clamp bright upward-facing floor/dais albedo slightly (<= 0.76) so horizontal limestone
@@ -515,11 +544,13 @@ export function applyV2SurfacePatch(
         }
       } else {
         // Glossy dark-steel Fresnel rim tinted by overall scene light + gentle backside fill.
+        // Cloth & ribbed leather skip the harsh steel rim (uCharRimScale == 0 / 0.18) so their
+        // dedicated velvet-sheen & ribbed-leather shaders control highlight richness cleanly.
         float fresnel = pow(1.0 - v22GeoNdotV, 2.2);
         vec3 rimTint = mix(vec3(0.92, 0.96, 1.0), uOverallLightColor, 0.52);
         float normalUp = clamp(normal.y * 0.5 + 0.5, 0.0, 1.0);
         vec3 charBackBounce = diffuseColor.rgb * (uAmbientTintColor * 0.32 + vec3(0.025, 0.032, 0.044)) * (0.5 + 0.5 * normalUp);
-        outgoingLight += charBackBounce + rimTint * fresnel * 0.76;
+        outgoingLight += charBackBounce + rimTint * fresnel * uCharRimScale;
       }
       #include <opaque_fragment>`,
     );

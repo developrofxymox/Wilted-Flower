@@ -1,12 +1,67 @@
 import * as THREE from 'three';
 import type { GlyphAtlas } from './GlyphAtlas';
-import { createV2RenderConfig, type V2RenderConfig } from './V2RenderConfig';
+import type { CapeAnimUniformRefs, CharMaterialKind } from './ProceduralNormals';
+import {
+  createV2RenderConfig,
+  type CharGlyphMode,
+  type V2RenderConfig,
+} from './V2RenderConfig';
+import type { CapeFinishMode } from './Characters';
 
 const FULLSCREEN_VERTEX_SHADER = /* glsl */ `
   varying vec2 vUv;
   void main() {
     vUv = uv;
     gl_Position = vec4(position.xy, 0.0, 1.0);
+  }
+`;
+
+// Mixed-Material Character Mask Pass (charMaskRT — ZERO extra passes):
+// Encodes per-mesh material class in RGB (R=1 Metal ASCII, G=1 Smooth/Woven Cloth, B=1 Ribbed Leather)
+// and Player vs NPC grid-lock identity in Alpha (A=1.0 Player, A=0.5 Enemy/NPC), while mirroring
+// vertex-animated cape displacement so waving cloaks stay pixel-locked to charRT.
+const CHAR_MASK_VERTEX_SHADER = /* glsl */ `
+  uniform float uCapeActive;
+  uniform float uCapeTime;
+  uniform vec2 uCapeMoveVel;
+  uniform float uCapeWindSpeed;
+  uniform float uCapeFoldDepth;
+
+  void main() {
+    vec3 pos = position;
+    if (uCapeActive > 0.5) {
+      float u = uv.x;
+      float v = uv.y;
+      float flow = pow(clamp(v, 0.0, 1.0), 1.55);
+      float foldMask = smoothstep(0.03, 0.90, v);
+      float trailAmt = clamp(uCapeMoveVel.x, 0.0, 2.2);
+      float swayLat = clamp(uCapeMoveVel.y, -1.6, 1.6);
+      float wavePhase = uCapeTime * (2.6 + uCapeWindSpeed * 3.2 + trailAmt * 4.5) - v * 5.2 + u * 3.4;
+      float windAmp = (0.024 + uCapeWindSpeed * 0.045 + trailAmt * 0.048) * flow;
+      float rippleZ = sin(wavePhase) * windAmp + cos(wavePhase * 1.63 + u * 6.28318) * windAmp * 0.35;
+      float rippleX = sin(wavePhase * 0.82 + 1.1) * windAmp * 0.45;
+      float pleatWave = sin(u * 3.14159265 * 3.0 + sin(uCapeTime * 1.4 + v * 2.4) * 0.14 * flow);
+      float pleatZ = -pleatWave * 0.068 * foldMask * uCapeFoldDepth;
+      float backTrailZ = -(trailAmt * 0.24) * flow;
+      float backTrailY = (trailAmt * 0.10) * flow * flow;
+      float turnSwingX = swayLat * 0.18 * flow;
+      pos.x += rippleX + turnSwingX;
+      pos.y += backTrailY;
+      pos.z += pleatZ + backTrailZ + rippleZ;
+    }
+    vec4 mvPosition = vec4(pos, 1.0);
+    #ifdef USE_INSTANCING
+      mvPosition = instanceMatrix * mvPosition;
+    #endif
+    gl_Position = projectionMatrix * modelViewMatrix * mvPosition;
+  }
+`;
+
+const CHAR_MASK_FRAGMENT_SHADER = /* glsl */ `
+  precision highp float;
+  uniform vec4 uMaskCode;
+  void main() {
+    gl_FragColor = uMaskCode;
   }
 `;
 
@@ -23,7 +78,9 @@ const BLACK_SEED_FRAGMENT_SHADER = /* glsl */ `
   float sampleSeed(vec2 uv) {
     vec2 sUv = clamp(uv, vec2(0.0), vec2(1.0));
     float wSolid = texture2D(uWorldMaskTex, sUv).g * step(0.5, texture2D(uWorldTex, sUv).a);
-    float cSolid = texture2D(uCharMaskTex, sUv).r * step(0.25, texture2D(uCharTex, sUv).a);
+    vec4 cM = texture2D(uCharMaskTex, sUv);
+    float cPresent = step(0.22, max(cM.a, max(cM.r, max(cM.g, cM.b))));
+    float cSolid = cPresent * step(0.25, texture2D(uCharTex, sUv).a);
     return max(wSolid, cSolid);
   }
 
@@ -123,6 +180,8 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
   uniform int uWaterMode; // 1: true-ascii, 0: hybrid smooth
   uniform int uFogMode;   // 0/1: smooth mist + static 8px overlay, 2: smooth mist only
   uniform int uAsciiStyleMode; // 0: classic_fine, 1: edge_ink, 2: material_ramps, 3: bold_terminal, 4: alphanumeric_ink
+  uniform int uCharGlyphMode;  // 0: forged_symbols (Row 11), 1: alphanumeric (Row 1/9)
+  uniform float uAsciiClothMode; // 0.0: smooth 3D velvet/woven cloth, 1.0: 2x ASCII cloth
   uniform float uAsciiEdgeStrength;
   uniform float uAsciiToneSteps;
   uniform float uAsciiGlyphJitter;
@@ -373,6 +432,13 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
   float sampleFlowerGlyph(float flowerPick, vec2 cellUv, vec2 cellSize, float smoothing) {
     float colIdx = 23.0 + clamp(floor(flowerPick * 3.0), 0.0, 2.0);
     return sampleGlyphAASmooth(10.0, colIdx, cellUv, cellSize, smoothing);
+  }
+
+  // Returns 1.0 when a charMaskRT texel belongs to an ASCII-quantized character material
+  // (Metal/Armor/Weapons on R, or Cloth on G when uAsciiClothMode > 0.5).
+  float evalAsciiCharMask(vec4 m) {
+    float isAsciiMat = max(m.r, m.g * step(0.5, uAsciiClothMode));
+    return step(0.22, m.a) * isAsciiMat;
   }
 
   void main() {
@@ -849,7 +915,7 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
 
       if (isSolidWorld) {
         if (uOuterEdgeDarkening > 0.01) {
-          float wDepthSeam = evalDepthSeam(uWorldDepthTex, wBase, wCellSize, 0.018);
+          float wDepthSeam = evalDepthSeam(uWorldDepthTex, wBase, wCellSize, 0.0082);
           float wSeamMix = wDepthSeam * clamp(uOuterEdgeDarkening * 0.86, 0.0, 0.90);
           worldAsciiOut = mix(worldAsciiOut, vec3(0.003, 0.005, 0.009), wSeamMix);
         }
@@ -860,10 +926,21 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
     }
 
     // ------------------------------------------------------------
-    // 6. SPLIT-LOCKED 2x FINE CHARACTER ASCII (Row 1, Zero Oscillation!)
-    //    Player (charMask.g > 0.75) -> player-locked uCharAnchorPx
-    //    Enemies / NPCs (charMask.g <= 0.75) -> world-locked uWorldAnchorPx
+    // 6. MIXED-MATERIAL 2x CHARACTER COMPOSITING (Zero Extra Passes!)
+    //    charMaskRT channels:
+    //      R = 1.0 -> Metal / Armor / Helm / Weapons (2x Forged-Symbol ASCII)
+    //      G = 1.0 -> Cloth Cape / Hood / Scarf (Smooth 3D Velvet/Woven, or ASCII when uAsciiClothMode > 0.5)
+    //      B = 1.0 -> Glossy Ribbed Leather Legs / Boots (Smooth High-Res Shaded 3D Leather)
+    //      A = 1.0 -> Player (player-locked uCharAnchorPx), A = 0.5 -> Enemies/NPCs (world-locked)
     // ------------------------------------------------------------
+    vec4 pxCharMask = texture2D(uCharMaskTex, snapPx(gl_FragCoord.xy));
+    float pxMaskMax = max(pxCharMask.r, max(pxCharMask.g, pxCharMask.b));
+    bool pxIsSolidChar = (pxCharMask.a > 0.22) && (pxMaskMax > 0.22);
+    bool pxIsCloth = pxIsSolidChar && (pxCharMask.g > pxCharMask.r) && (pxCharMask.g >= pxCharMask.b);
+    bool pxIsLeather = pxIsSolidChar && (pxCharMask.b > pxCharMask.r) && (pxCharMask.b > pxCharMask.g);
+    bool pxUseSmoothCloth = pxIsCloth && (uAsciiClothMode < 0.5);
+    bool pxUseSmoothLeather = pxIsLeather;
+
     vec2 cCellSize = quantizeCell(uCharCell);
     vec2 cOff = cCellSize * 0.25;
 
@@ -871,21 +948,21 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
     vec2 pBase;
     evalLockedGrid(uCharAnchorPx, cCellSize, pCellUv, pBase);
 
-    float pMaskG = max(
-      texture2D(uCharMaskTex, clampPx(pBase)).g,
+    float pMaskA = max(
+      texture2D(uCharMaskTex, clampPx(pBase)).a,
       max(
         max(
-          texture2D(uCharMaskTex, clampPx(pBase + vec2(-cOff.x, -cOff.y))).g,
-          texture2D(uCharMaskTex, clampPx(pBase + vec2( cOff.x, -cOff.y))).g
+          texture2D(uCharMaskTex, clampPx(pBase + vec2(-cOff.x, -cOff.y))).a,
+          texture2D(uCharMaskTex, clampPx(pBase + vec2( cOff.x, -cOff.y))).a
         ),
         max(
-          texture2D(uCharMaskTex, clampPx(pBase + vec2(-cOff.x,  cOff.y))).g,
-          texture2D(uCharMaskTex, clampPx(pBase + vec2( cOff.x,  cOff.y))).g
+          texture2D(uCharMaskTex, clampPx(pBase + vec2(-cOff.x,  cOff.y))).a,
+          texture2D(uCharMaskTex, clampPx(pBase + vec2( cOff.x,  cOff.y))).a
         )
       )
     );
 
-    bool isPlayerChar = pMaskG > 0.75;
+    bool isPlayerChar = pMaskA > 0.75;
     vec2 cCellUv;
     vec2 cBase;
     if (isPlayerChar) {
@@ -895,19 +972,17 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
       evalLockedGrid(uWorldAnchorPx, cCellSize, cCellUv, cBase);
     }
 
-    float cMaskPresent = max(
-      texture2D(uCharMaskTex, clampPx(cBase)).r,
-      max(
-        max(
-          texture2D(uCharMaskTex, clampPx(cBase + vec2(-cOff.x, -cOff.y))).r,
-          texture2D(uCharMaskTex, clampPx(cBase + vec2( cOff.x, -cOff.y))).r
-        ),
-        max(
-          texture2D(uCharMaskTex, clampPx(cBase + vec2(-cOff.x,  cOff.y))).r,
-          texture2D(uCharMaskTex, clampPx(cBase + vec2( cOff.x,  cOff.y))).r
-        )
-      )
-    );
+    vec4 mC = texture2D(uCharMaskTex, clampPx(cBase));
+    vec4 m0 = texture2D(uCharMaskTex, clampPx(cBase + vec2(-cOff.x, -cOff.y)));
+    vec4 m1 = texture2D(uCharMaskTex, clampPx(cBase + vec2( cOff.x, -cOff.y)));
+    vec4 m2 = texture2D(uCharMaskTex, clampPx(cBase + vec2(-cOff.x,  cOff.y)));
+    vec4 m3 = texture2D(uCharMaskTex, clampPx(cBase + vec2( cOff.x,  cOff.y)));
+    float amC = evalAsciiCharMask(mC);
+    float am0 = evalAsciiCharMask(m0);
+    float am1 = evalAsciiCharMask(m1);
+    float am2 = evalAsciiCharMask(m2);
+    float am3 = evalAsciiCharMask(m3);
+    float cMaskPresent = max(amC, max(max(am0, am1), max(am2, am3)));
 
     // 2x2 sub-cell box filter across charRT (LinearFilter) to smooth sharp moving highlights.
     vec4 cS0 = texture2D(uCharTex, clampPx(cBase + vec2(-cOff.x, -cOff.y)));
@@ -917,12 +992,38 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
     vec3 cSum = cS0.rgb + cS1.rgb + cS2.rgb + cS3.rgb;
     float cAlpha = (cS0.a + cS1.a + cS2.a + cS3.a) * 0.25;
 
-    bool isSolidChar = (cMaskPresent > 0.22) && (cAlpha > 0.12);
-    bool isCharVfx = (!isSolidChar) && (cAlpha > 0.04);
+    bool isSolidCharAscii = (!pxUseSmoothCloth) && (!pxUseSmoothLeather) && (cMaskPresent > 0.22) && (cAlpha > 0.12);
+    bool isSolidChar = isSolidCharAscii || pxUseSmoothCloth || pxUseSmoothLeather;
+    bool isCharVfx = (!isSolidChar) && (!pxIsSolidChar) && (cAlpha > 0.04);
     float charSmooth = clamp(uGlyphSmoothing + 0.20, 0.0, 1.0);
 
-    if (isSolidChar) {
-      vec3 cAvg = cSum * 0.25;
+    if (pxUseSmoothCloth || pxUseSmoothLeather) {
+      // Smooth high-resolution 3D velvet/woven cloth cape/hood OR glossy ribbed dark leather legs/boots.
+      // Preserves the quarter-res black bloom outer silhouette halo already applied to bg underneath.
+      vec4 rawChar = texture2D(uCharTex, vUv);
+      vec3 smoothLin = rawChar.rgb * (pxUseSmoothLeather ? 1.40 : 1.36);
+      vec3 smoothTn = tonemap(smoothLin);
+      float sL = dot(smoothTn, LUMA);
+      float sCurveL = mix(sL, sL * sL * (3.0 - 2.0 * clamp(sL, 0.0, 1.0)), 0.16);
+      vec3 smoothCol = smoothTn * (sCurveL / max(sL, 0.0005));
+      // Keep deep indigo/velvet/crimson cloth chroma rich against bright forged-metal ASCII.
+      vec3 sGray = vec3(dot(smoothCol, LUMA));
+      smoothCol = mix(sGray, smoothCol, pxUseSmoothCloth ? 1.20 : 1.08);
+      if (uLightningFlash > 0.001) {
+        float lCatch = pxUseSmoothLeather ? (0.14 + 0.30 * sL) : (0.10 + 0.24 * sL);
+        smoothCol = min(smoothCol + vec3(0.52, 0.68, 0.92) * uLightningFlash * lCatch, vec3(0.96, 0.98, 1.0));
+      }
+      float smOutL = dot(smoothCol, LUMA);
+      if (smOutL > 1.05) {
+        smoothCol *= 1.05 / max(smOutL, 0.0001);
+      }
+      comp = mix(comp, smoothCol, smoothstep(0.06, 0.86, rawChar.a));
+    } else if (isSolidCharAscii) {
+      // Weight ASCII color taps by ASCII-masked corners so adjacent dark cloth never dims silver armor edges.
+      float mwSum = am0 + am1 + am2 + am3;
+      vec3 cAvg = mwSum > 0.5
+        ? (cS0.rgb * am0 + cS1.rgb * am1 + cS2.rgb * am2 + cS3.rgb * am3) / mwSum
+        : cSum * 0.25;
       // Gentle specular shoulder on enemy/NPC armor (e.g. The Ronin) so moving blades and
       // shoulders transition smoothly across 2x world-locked cells without glyph popping.
       if (!isPlayerChar) {
@@ -933,13 +1034,13 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
         }
       }
 
-      vec3 cTn = tonemap(cAvg * 1.40);
+      vec3 cTn = tonemap(cAvg * (uCharGlyphMode == 0 ? 1.48 : 1.40));
       float cL = dot(cTn, LUMA);
       vec3 inkBg = uAsciiStyleMode == 3 ? vec3(0.004, 0.006, 0.011) : vec3(0.007, 0.009, 0.015);
       float cBP = uBlackPoint * 0.72;
-      // Subtle character contour rim-pop along cloak, weapon & armor silhouettes (zero extra taps).
+      // Subtle character contour rim-pop along weapon & armor silhouettes (zero extra taps).
       float cRimEdge = smoothstep(0.95, 0.36, cAlpha);
-      float cRimLift = cRimEdge * smoothstep(0.14, 0.52, cL) * (1.0 - smoothstep(0.76, 0.96, cL)) * 0.16;
+      float cRimLift = cRimEdge * smoothstep(0.14, 0.52, cL) * (1.0 - smoothstep(0.76, 0.96, cL)) * 0.18;
 
       bool cEdgeHit = false;
       float cContourCol = 0.0;
@@ -954,7 +1055,7 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
         if (uAsciiStyleMode == 4 && uAsciiGlyphJitter > 0.0005) {
           vec2 cOrigin = isPlayerChar ? uCharOriginPx : uWorldOriginPx;
           vec2 cCellId = floor((cBase - cOrigin) / cCellSize);
-          float cJitter = (staticHash(cCellId) - 0.5) * uAsciiGlyphJitter * 0.70;
+          float cJitter = (staticHash(cCellId) - 0.5) * uAsciiGlyphJitter * (uCharGlyphMode == 0 ? 0.45 : 0.70);
           cLGlyph = clamp(cLGlyph + cJitter, cBP + 0.01, 0.74);
         }
         float mapped = clamp((cLGlyph - cBP) / max(0.05, 0.74 - cBP), 0.0, 1.0);
@@ -968,6 +1069,15 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
             gAlpha = ceInBounds * sampleGlyphAASmooth(5.0, cContourCol, cePadUv, cCellSize, uGlyphSmoothing * 0.20);
           } else {
             gAlpha = sampleGlyphAASmooth(5.0, cContourCol, cCellUv, cCellSize, uGlyphSmoothing * 0.30);
+          }
+        } else if (uCharGlyphMode == 0) {
+          // Forged-Metal Symbol Ramp (Row 11: ' .:-/\()680&%@#') for gleaming plate, helms & blades.
+          if (uAsciiStyleMode == 3) {
+            float fmInBounds;
+            vec2 fmPadUv = applyTerminalPad(cCellUv, fmInBounds);
+            gAlpha = fmInBounds * sampleGlyphSmooth(11.0, mapped, fmPadUv, cCellSize, uGlyphSmoothing * 0.22, 0.36, 0.64);
+          } else {
+            gAlpha = sampleGlyphSmooth(11.0, mapped, cCellUv, cCellSize, uGlyphSmoothing * 0.28, 0.36, 0.64);
           }
         } else if (uAsciiStyleMode == 2) {
           // Material Ramps: crisp high-contrast character & weapon silhouettes on Row 1.
@@ -984,10 +1094,12 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
 
         vec3 chroma = cTn / max(max(cTn.r, max(cTn.g, cTn.b)), 0.001);
         vec3 fg = mix(cTn, chroma, uAsciiStyleMode == 2 || uAsciiStyleMode == 3 ? 0.38 : (uAsciiStyleMode == 4 ? 0.36 : 0.28));
-        fg = mix(fg, vec3(1.0), smoothstep(isPlayerChar ? 0.68 : 0.74, 0.96, cL));
+        fg = mix(fg, vec3(1.0), smoothstep(isPlayerChar ? 0.64 : 0.72, 0.94, cL));
         float cGain = mix(0.28, 1.24, pow(mapped, 1.06));
         if (cEdgeHit) {
           cGain = max(cGain, mix(0.65, 1.18, clamp(uAsciiEdgeStrength, 0.0, 1.0)));
+        } else if (uCharGlyphMode == 0) {
+          cGain = mix(0.34, 1.30, pow(mapped, 0.98));
         } else if (uAsciiStyleMode == 2 || uAsciiStyleMode == 3) {
           cGain = mix(0.36, 1.26, pow(mapped, 1.0));
         } else if (uAsciiStyleMode == 4) {
@@ -1022,97 +1134,97 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
     }
 
     // ------------------------------------------------------------
-    // 6B. TYPOGRAPHIC \ | / SPIRE TREE CANOPY (Level 1 depth-tested over world & chars)
-    //     When uUnifiedFoliage > 0.5, quantize spire canopies into the locked monospace
-    //     uWorldCell grid using Row 10 cascading foliage letters with subtle wind flicker.
-    //     Softened shadowBlackCrush (0.35x) keeps foliage volumetric even in high-crush acts.
+    // 6B. COHESIVE ALPHANUMERIC CANOPY FOLIAGE (depth-tested over world & chars)
+    //     Quantizes perforated 3D organic canopy volumes through the EXACT same locked 1:2
+    //     world cell grid & alphanumeric ink ramp (Row 9: ' .:-rczsvpqdb8BQM#W@') as worldRT,
+    //     preserving designated #000000 Fresnel silhouette contours & ragged perforated edges.
     // ------------------------------------------------------------
     float canopyAlpha = 0.0;
     if (uHasCanopy > 0.5) {
-      float canopyCrush = uShadowBlackCrush * 0.35;
-      float canopyExpScale = mix(1.0, clamp(expScale, 0.80, 1.32), 0.60);
-      if (uUnifiedFoliage > 0.5) {
-        vec2 tOff = wCellSize * 0.24;
-        vec4 tSC = texture2D(uCanopyTex, clampPx(wBase));
-        vec4 tS0 = texture2D(uCanopyTex, clampPx(wBase + vec2(-tOff.x, -tOff.y)));
-        vec4 tS1 = texture2D(uCanopyTex, clampPx(wBase + vec2( tOff.x, -tOff.y)));
-        vec4 tS2 = texture2D(uCanopyTex, clampPx(wBase + vec2(-tOff.x,  tOff.y)));
-        vec4 tS3 = texture2D(uCanopyTex, clampPx(wBase + vec2( tOff.x,  tOff.y)));
-        float tAlphaSum = tSC.a + tS0.a + tS1.a + tS2.a + tS3.a;
-        float tCov = tAlphaSum * 0.20;
-        if (tCov > 0.07) {
-          vec3 tAvg = ((
-            tSC.rgb * tSC.a +
-            tS0.rgb * tS0.a +
-            tS1.rgb * tS1.a +
-            tS2.rgb * tS2.a +
-            tS3.rgb * tS3.a
-          ) / max(tAlphaSum, 0.0001)) * canopyExpScale;
-          float tL = dot(tAvg, LUMA);
-          // Smooth density-and-luminance gradient: moonlit canopy ridges -> F Y T L J,
-          // mid boughs -> r v | \ /, deep shadow & soft outer edges -> ; ' , .
-          float tEdgeGrad = smoothstep(0.07, 0.62, tCov);
-          float tLAdj = max(0.0, tL - canopyCrush * 0.40);
-          float tBaseMapped = pow(clamp(tLAdj / max(0.24, 0.62 - canopyCrush * 0.40), 0.0, 1.0), 0.62) * (0.34 + 0.66 * tEdgeGrad);
+      vec2 tOff = wCellSize * 0.22;
+      vec4 tS0 = texture2D(uCanopyTex, clampPx(wBase + vec2(-tOff.x, -tOff.y)));
+      vec4 tS1 = texture2D(uCanopyTex, clampPx(wBase + vec2( tOff.x, -tOff.y)));
+      vec4 tS2 = texture2D(uCanopyTex, clampPx(wBase + vec2(-tOff.x,  tOff.y)));
+      vec4 tS3 = texture2D(uCanopyTex, clampPx(wBase + vec2( tOff.x,  tOff.y)));
+      float tAlphaSum = tS0.a + tS1.a + tS2.a + tS3.a;
+      float tCov = tAlphaSum * 0.25;
 
+      // Only cover cells where perforated canopy clusters actually land (clean ragged holes).
+      if (tCov > 0.24) {
+        vec3 tLin = (
+          tS0.rgb * tS0.a +
+          tS1.rgb * tS1.a +
+          tS2.rgb * tS2.a +
+          tS3.rgb * tS3.a
+        ) / max(tAlphaSum, 0.0001);
+
+        vec3 tTn = applyChiaroscuroRgb(tonemap(tLin * 1.18 * expScale));
+        float tL = dot(tTn, LUMA);
+        float canopyCutoff = max(uBlackPoint * 0.65, uShadowBlackCrush * 0.72);
+        vec3 canopyBacking = mix(vec3(0.006, 0.009, 0.014), vec3(0.0), smoothstep(0.0, 0.06, uShadowBlackCrush));
+        vec3 canopyCellCol = canopyBacking;
+
+        // Lit canopy interior renders cohesive 1:2 alphanumeric ink glyphs;
+        // Fresnel black outer contours (tL < canopyCutoff) collapse cleanly to #000000 ink!
+        if (tL >= canopyCutoff) {
+          float tLGlyph = worldGlyphShoulder(tL);
           vec2 tCellId = floor((wBase - uWorldOriginPx) / wCellSize);
           float tHash = staticHash(tCellId);
           float tWind = sin(
-            uTime * max(0.25, uWindSpeed) * 1.85 +
+            uTime * max(0.20, uWindSpeed) * 1.65 +
             tCellId.x * 0.19 -
             tCellId.y * 0.27 +
             tHash * 6.28318
           );
-          float tJitterAmt = (uAsciiStyleMode == 4) ? max(0.12, uAsciiGlyphJitter) : 0.12;
-          float tMapped = clamp(tBaseMapped + tWind * 0.07 + (tHash - 0.5) * tJitterAmt, 0.05, 1.0);
+          if ((uAsciiStyleMode == 0 || uAsciiStyleMode == 1 || uAsciiStyleMode == 4) && uAsciiGlyphJitter > 0.0005) {
+            float tJit = (tHash - 0.5) * uAsciiGlyphJitter + tWind * 0.035;
+            tLGlyph = clamp(tLGlyph + tJit, canopyCutoff + 0.01, 0.86);
+          }
+          float tMapped = clamp((tLGlyph - canopyCutoff) / max(0.05, 0.86 - canopyCutoff), 0.0, 1.0);
           tMapped = quantizeTone(tMapped, activeToneSteps);
 
-          vec2 tGlyphUv = wCellUv;
-          float tPadMask = 1.0;
-          if (uAsciiStyleMode == 3) {
-            tGlyphUv = applyTerminalPad(wCellUv, tPadMask);
-          }
-          float tGlyph = tPadMask * sampleFoliageGlyph(tMapped, tGlyphUv, wCellSize, uGlyphSmoothing * 0.28);
+          float tHiBand = smoothstep(0.65, 0.92, tL);
+          float tSmooth = clamp(uGlyphSmoothing + tHiBand * 0.24, 0.0, 1.0);
+          float tBandLo = mix(0.36, 0.18, tHiBand);
+          float tBandHi = mix(0.64, 0.82, tHiBand);
 
-          vec3 canopyBacking = mix(max(tAvg * 0.34, vec3(0.024, 0.036, 0.030)), uBgColor * 0.65, 0.32);
-          vec3 tInk = max(
-            tAvg * (1.28 + max(0.0, tWind) * 0.08),
-            vec3(0.068, 0.095, 0.078) * smoothstep(0.02, 0.24, tMapped)
-          );
-          float tInkL = dot(tInk, LUMA);
-          if (tInkL > 1.04) tInk *= 1.04 / max(tInkL, 0.0001);
-
-          vec3 canopyCellCol = mix(canopyBacking, tInk, tGlyph);
-          if (uOuterEdgeDarkening > 0.01) {
-            float cDepthSeam = evalDepthSeam(uCanopyDepthTex, wBase, wCellSize, 0.024);
-            float cSeamMix = cDepthSeam * clamp(uOuterEdgeDarkening * 0.40, 0.0, 0.44);
-            vec3 seamTone = max(canopyCellCol * 0.42, vec3(0.022, 0.032, 0.028));
-            canopyCellCol = mix(canopyCellCol, seamTone, cSeamMix);
+          float tGlyph;
+          if (uAsciiStyleMode == 2) {
+            tGlyph = sampleGlyphSmooth(7.0, tMapped, wCellUv, wCellSize, uGlyphSmoothing * 0.35, 0.38, 0.62);
+          } else if (uAsciiStyleMode == 3) {
+            tGlyph = sampleBoldTerminal(tMapped, wCellUv, wCellSize, uGlyphSmoothing * 0.22);
+          } else if (uAsciiStyleMode == 4) {
+            // Alphanumeric Ink: exact same 1:2 alphanumeric ramp ( .:-rczsvpqdb8BQM#W@) as trunks & ruins!
+            tGlyph = sampleGlyphSmooth(9.0, tMapped, wCellUv, wCellSize, uGlyphSmoothing * 0.28, 0.42, 0.58);
+          } else {
+            tGlyph = sampleGlyphSmooth(0.0, tMapped, wCellUv, wCellSize, tSmooth, tBandLo, tBandHi);
           }
-          canopyAlpha = smoothstep(0.07, 0.40, tCov);
-          comp = mix(comp, canopyCellCol, canopyAlpha);
+
+          vec3 tChroma = tTn / max(max(tTn.r, max(tTn.g, tTn.b)), 0.001);
+          vec3 tFg = mix(tTn, tChroma, uAsciiStyleMode == 3 ? 0.42 : (uAsciiStyleMode == 4 ? 0.38 : 0.34));
+          tFg = mix(tFg, vec3(0.95, 0.98, 1.0), smoothstep(0.76, 0.96, tL));
+          float tGain = uAsciiStyleMode == 4
+            ? mix(0.28, 1.18, pow(tMapped, 1.06))
+            : mix(0.26, 1.16, pow(tMapped, 1.10));
+          tFg *= tGain * (1.0 + max(0.0, tWind) * 0.05);
+          if (uLightningFlash > 0.001) {
+            float tFlashCatch = 0.14 + 0.36 * tMapped;
+            tFg = min(tFg + vec3(0.52, 0.68, 0.92) * uLightningFlash * tFlashCatch, vec3(0.96, 0.98, 1.0));
+          }
+          float tFgL = dot(tFg, LUMA);
+          if (tFgL > 1.10) {
+            tFg *= 1.10 / max(tFgL, 0.0001);
+          }
+          canopyCellCol = mix(canopyBacking, tFg, tGlyph);
         }
-      } else {
-        vec4 canopySample = texture2D(uCanopyTex, vUv);
-        canopyAlpha = canopySample.a;
-        vec3 canopyExp = canopySample.rgb * canopyExpScale;
-        float cExpL = dot(canopyExp, LUMA);
-        if (canopyCrush > 0.001 && canopyAlpha > 0.05) {
-          // Softened shadowBlackCrush (0.35x) deepens extreme canopy crevices slightly
-          // while preserving volumetric foliage color even in Act V (0.225 crush).
-          float cCrushGain = mix(0.72, 1.0, smoothstep(canopyCrush * 0.40, canopyCrush * 1.65, cExpL));
-          canopyExp *= cCrushGain;
-          cExpL = dot(canopyExp, LUMA);
+
+        if (uOuterEdgeDarkening > 0.01) {
+          float cDepthSeam = evalDepthSeam(uCanopyDepthTex, wBase, wCellSize, 0.0100);
+          float cSeamMix = cDepthSeam * clamp(uOuterEdgeDarkening * 0.78, 0.0, 0.85);
+          canopyCellCol = mix(canopyCellCol, vec3(0.0), cSeamMix);
         }
-        if (cExpL > 1.08) canopyExp *= 1.08 / max(cExpL, 0.0001);
-        if (canopyAlpha > 0.05 && uOuterEdgeDarkening > 0.01) {
-          vec2 canopyStep = max(vec2(2.0), wCellSize * 0.65);
-          float cDepthSeam = evalDepthSeam(uCanopyDepthTex, gl_FragCoord.xy, canopyStep, 0.024);
-          float cSeamMix = cDepthSeam * clamp(uOuterEdgeDarkening * 0.42, 0.0, 0.46);
-          vec3 seamTone = max(canopyExp * 0.42, vec3(0.022, 0.032, 0.028));
-          canopyExp = mix(canopyExp, seamTone, cSeamMix);
-        }
-        comp = mix(comp, canopyExp, canopyAlpha);
+        canopyAlpha = 1.0;
+        comp = canopyCellCol;
       }
     }
 
@@ -1329,8 +1441,8 @@ export class AsciiPostProcess {
 
   private readonly depthOnlyMaterial: THREE.MeshBasicMaterial;
   private readonly worldSolidMaskMaterial: THREE.MeshBasicMaterial;
-  private readonly playerCharMaskMaterial: THREE.MeshBasicMaterial;
-  private readonly npcCharMaskMaterial: THREE.MeshBasicMaterial;
+  private readonly playerCharMaskMaterial: THREE.ShaderMaterial;
+  private readonly npcCharMaskMaterial: THREE.ShaderMaterial;
 
   private readonly projVec = new THREE.Vector3();
   private readonly rayNear = new THREE.Vector3();
@@ -1508,6 +1620,8 @@ export class AsciiPostProcess {
         uWaterMode: { value: this.config.waterMode === 'true-ascii' ? 1 : 0 },
         uFogMode: { value: this.fogModeToInt(this.config.fogMode) },
         uAsciiStyleMode: { value: this.asciiStyleModeToInt(this.config.asciiStyleMode) },
+        uCharGlyphMode: { value: this.config.charGlyphMode === 'alphanumeric' ? 1 : 0 },
+        uAsciiClothMode: { value: 0.0 },
         uAsciiEdgeStrength: { value: this.config.asciiEdgeStrength },
         uAsciiToneSteps: { value: this.config.asciiToneSteps },
         uAsciiGlyphJitter: { value: this.config.asciiGlyphJitter },
@@ -1564,16 +1678,99 @@ export class AsciiPostProcess {
       color: 0x00ffff,
       side: THREE.DoubleSide,
     });
-    // Linear RGB channels in charMaskRT: R=1.0 marks solid char; G=1.0 = Player (player-locked),
-    // G=0.5 = Enemies/NPCs (world-locked). Constructed via (r,g,b) to bypass sRGB->linear gamma.
-    this.playerCharMaskMaterial = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(1.0, 1.0, 0.0),
+    // Mixed-material RGBA channels in charMaskRT (zero extra render passes):
+    //   RGB = one-hot material tag (R=1 Metal ASCII, G=1 Smooth/Woven Cloth, B=1 Ribbed Leather)
+    //   A   = grid-lock identity (1.0 = Player-locked, 0.5 = Enemy/NPC world-locked)
+    this.playerCharMaskMaterial = this.createCharMaskMaterial(1.0);
+    this.npcCharMaskMaterial = this.createCharMaskMaterial(0.5);
+  }
+
+  private createCharMaskMaterial(playerAlpha: number): THREE.ShaderMaterial {
+    const maskVec = new THREE.Vector4(1.0, 0.0, 0.0, playerAlpha);
+    const moveVel = new THREE.Vector2(0, 0);
+    const mat = new THREE.ShaderMaterial({
+      vertexShader: CHAR_MASK_VERTEX_SHADER,
+      fragmentShader: CHAR_MASK_FRAGMENT_SHADER,
+      uniforms: {
+        uMaskCode: { value: maskVec },
+        uCapeActive: { value: 0.0 },
+        uCapeTime: { value: 0.0 },
+        uCapeMoveVel: { value: moveVel },
+        uCapeWindSpeed: { value: 0.2 },
+        uCapeFoldDepth: { value: 1.15 },
+      },
       side: THREE.DoubleSide,
+      blending: THREE.NoBlending,
+      transparent: false,
+      depthTest: true,
+      depthWrite: true,
     });
-    this.npcCharMaskMaterial = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(1.0, 0.5, 0.0),
-      side: THREE.DoubleSide,
-    });
+
+    mat.onBeforeRender = (_renderer, _scene, _camera, _geometry, object) => {
+      let kind = object.userData.charMaterialKind as CharMaterialKind | undefined;
+      if (!kind) {
+        const meshMat = (object as THREE.Mesh).material;
+        if (meshMat && !Array.isArray(meshMat)) {
+          kind = meshMat.userData.charMaterialKind as CharMaterialKind | undefined;
+        }
+      }
+      const r = kind === 'cloth' || kind === 'leather' ? 0.0 : 1.0;
+      const g = kind === 'cloth' ? 1.0 : 0.0;
+      const b = kind === 'leather' ? 1.0 : 0.0;
+
+      const u = mat.uniforms;
+      const capeRefs = object.userData.capeAnimUniforms as CapeAnimUniformRefs | undefined;
+      let dirty = false;
+
+      if (maskVec.x !== r || maskVec.y !== g || maskVec.z !== b || maskVec.w !== playerAlpha) {
+        maskVec.set(r, g, b, playerAlpha);
+        dirty = true;
+      }
+
+      if (capeRefs) {
+        if (u.uCapeActive.value !== 1.0) {
+          u.uCapeActive.value = 1.0;
+          dirty = true;
+        }
+        const t = capeRefs.uTime.value;
+        const mv = capeRefs.uMoveVel.value;
+        const ws = capeRefs.uWindSpeed.value;
+        const fd = capeRefs.uCapeFoldDepth.value;
+        if (
+          u.uCapeTime.value !== t ||
+          moveVel.x !== mv.x ||
+          moveVel.y !== mv.y ||
+          u.uCapeWindSpeed.value !== ws ||
+          u.uCapeFoldDepth.value !== fd
+        ) {
+          u.uCapeTime.value = t;
+          moveVel.copy(mv);
+          u.uCapeWindSpeed.value = ws;
+          u.uCapeFoldDepth.value = fd;
+          dirty = true;
+        }
+      } else if (u.uCapeActive.value !== 0.0) {
+        u.uCapeActive.value = 0.0;
+        dirty = true;
+      }
+
+      if (dirty) {
+        mat.uniformsNeedUpdate = true;
+      }
+    };
+
+    return mat;
+  }
+
+  /** Switch character armor/weapon ASCII glyph set between Forged Symbols (Row 11) and Alphanumeric (Row 1/9). */
+  public setCharGlyphMode(mode: CharGlyphMode): void {
+    this.config.charGlyphMode = mode;
+    this.compositeMaterial.uniforms.uCharGlyphMode.value = mode === 'alphanumeric' ? 1 : 0;
+  }
+
+  /** Switch character cloth compositing between smooth 3D velvet/woven cloth and 2x ASCII cloth. */
+  public setCapeFinishMode(finish: CapeFinishMode): void {
+    this.compositeMaterial.uniforms.uAsciiClothMode.value = finish === 'ascii_cloth' ? 1.0 : 0.0;
   }
 
   private fogModeToInt(mode: V2RenderConfig['fogMode']): number {
@@ -1606,6 +1803,7 @@ export class AsciiPostProcess {
     u.uWaterMode.value = config.waterMode === 'true-ascii' ? 1 : 0;
     u.uFogMode.value = this.fogModeToInt(config.fogMode);
     u.uAsciiStyleMode.value = this.asciiStyleModeToInt(config.asciiStyleMode);
+    u.uCharGlyphMode.value = config.charGlyphMode === 'alphanumeric' ? 1 : 0;
     u.uAsciiEdgeStrength.value = config.asciiEdgeStrength;
     u.uAsciiToneSteps.value = config.asciiToneSteps;
     u.uAsciiGlyphJitter.value = config.asciiGlyphJitter;

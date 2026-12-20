@@ -692,9 +692,9 @@ export class LevelManager {
     this.weather?.setWeatherTint(weatherTint);
   }
 
-  /** Live-update tree foliage/canopy and trunk/bark colours. */
-  public setTreeColors(foliageHex: string, barkHex: string): void {
-    this.forest?.setTreeColors(foliageHex, barkHex);
+  /** Live-update tree bark/trunk and foliage/canopy colours. */
+  public setTreeColors(barkHex: string, foliageHex: string): void {
+    this.forest?.setTreeColors(barkHex, foliageHex);
   }
 
   /** Keep ground, grass tip-glints, forest silver contours & water reflections aligned with live moon direction. */
@@ -1105,6 +1105,11 @@ export class LevelManager {
       this.forest = new ForestLayer(placements, this.engine.renderConfig);
       this.engine.addLayer(this.forest);
     }
+    const palette = this.engine.isHoldSettingsAcrossLevels()
+      ? this.engine.getActivePalette()
+      : this.theme.palette;
+    this.forest.setTreeColors(palette.treeBarkColor, palette.treeFoliageColor);
+    this.forest.setLightingColors(hexToColor(palette.sunColor), hexToColor(palette.ambientColor));
     this.forest.setKeyLightDir(this.engine.getKeyLightDir());
   }
 

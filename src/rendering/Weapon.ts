@@ -198,6 +198,7 @@ export class Weapon {
   private comboStep = 0;
   private comboResetTimer = 0;
   private currentSwingDir: 1 | -1 = 1;
+  private chainedSwing = false;
   private activeLungeQueued = false;
   private lungeTriggeredThisSwing = false;
   private parrying = false;
@@ -342,6 +343,7 @@ export class Weapon {
     this.comboStep = 0;
     this.comboResetTimer = 0;
     this.currentSwingDir = 1;
+    this.chainedSwing = false;
     this.handPivot.rotation.y = 0;
     this.leftHandPivot.rotation.y = 0;
     this.equippedId = id;
@@ -370,6 +372,16 @@ export class Weapon {
 
   public get swingDir(): 1 | -1 {
     return this.currentSwingDir;
+  }
+
+  /** Current 0-based combo strike index (`0`, `1`, `2`) for articulated rig choreography. */
+  public get comboIndex(): number {
+    return Math.max(0, this.comboStep - 1);
+  }
+
+  /** True when the current swing chained directly from the previous swing's follow-through. */
+  public get isChainedSwing(): boolean {
+    return this.chainedSwing;
   }
 
   public update(
@@ -446,20 +458,25 @@ export class Weapon {
       const windFrac = this.windupDur / this.totalDur;
       const activeEndFrac = (this.windupDur + this.activeDur) / this.totalDur;
       const p = Math.min(1, this.swingT / this.totalDur);
-      // Complementary wrist flick synced to windup / active sweep / recovery.
+      // Complementary wrist roll synced to windup / carry-through / 45% follow-through settle.
+      const dirSign = this.currentSwingDir;
       let wrist: number;
       if (p < windFrac) {
-        wrist = -0.32 * (p / windFrac);
+        const wu = p / windFrac;
+        const startW = this.chainedSwing ? -0.46 * dirSign : 0;
+        wrist = startW + (-0.34 * dirSign - startW) * wu;
       } else if (p < activeEndFrac) {
         const a = (p - windFrac) / (activeEndFrac - windFrac);
-        wrist = -0.32 + 0.78 * a;
+        wrist = (-0.34 + 0.82 * a) * dirSign;
       } else {
         const r = (p - activeEndFrac) / (1 - activeEndFrac);
-        wrist = 0.46 * (1 - r);
+        // Hold follow-through wrist roll for first 45% of recovery before smoothly relaxing to guard.
+        const relax = r < 0.45 ? 0 : (r - 0.45) / 0.55;
+        wrist = 0.48 * dirSign * (1 - relax);
       }
       if (spec.grip === 'dual' && this.currentSwingDir < 0) {
         this.handPivot.rotation.y = 0;
-        this.leftHandPivot.rotation.y = -wrist;
+        this.leftHandPivot.rotation.y = wrist;
       } else {
         this.handPivot.rotation.y = wrist;
         this.leftHandPivot.rotation.y = 0;
@@ -531,15 +548,22 @@ export class Weapon {
 
   public swing(): boolean {
     if (this.swinging) return false;
+    const isChaining = this.comboResetTimer > 0 && this.comboStep > 0;
     this.swinging = true;
     this.swingT = 0;
     this.swingCount += 1;
     this.comboStep = (this.comboStep % 3) + 1;
     const spec = PLAYER_WEAPONS[this.equippedId];
-    if (spec.alternatingSwings) {
+    if (isChaining) {
+      // Flip swingDir directly from the previous follow-through (+110° -> -110°) for figure-eight swordsmanship!
+      this.currentSwingDir = this.currentSwingDir === 1 ? -1 : 1;
+      this.chainedSwing = true;
+    } else if (spec.alternatingSwings) {
       this.currentSwingDir = (this.swingCount & 1) === 1 ? 1 : -1;
+      this.chainedSwing = false;
     } else {
       this.currentSwingDir = 1;
+      this.chainedSwing = false;
     }
     this.comboResetTimer = COMBO_RESET_WINDOW;
     this.lungeTriggeredThisSwing = false;
@@ -589,6 +613,7 @@ export class Weapon {
     this.comboStep = 0;
     this.comboResetTimer = 0;
     this.currentSwingDir = 1;
+    this.chainedSwing = false;
     this.lungeTriggeredThisSwing = false;
     this.activeLungeQueued = false;
     this.parrying = false;

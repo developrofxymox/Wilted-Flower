@@ -499,7 +499,9 @@ export class EnemyLayer implements IRenderLayer {
     const telegraph = enemy.state === 'telegraph';
     const attacking = enemy.state === 'attack';
     const cloneVanishing = enemy.bossController?.isCloneVanishing === true;
-    const blinking = enemy.state === 'blink_out' || cloneVanishing;
+    const shadowStepVanishing = enemy.bossController?.isShadowStepVanishing === true;
+    const inQteClash = enemy.bossController?.isInQteClash === true;
+    const blinking = enemy.state === 'blink_out' || cloneVanishing || shadowStepVanishing;
     const phaseTransition = enemy.state === 'phase_transition';
     const isUtilityPulse = enemy.bossController?.isCurrentMoveUtilityPulse === true;
     const isParryableMove = enemy.bossController
@@ -510,20 +512,24 @@ export class EnemyLayer implements IRenderLayer {
       (telegraph || attacking) && enemy.bossController?.isCurrentMoveCrimsonGoldCast === true;
     const isSkyJoustCyan = enemy.bossController?.isSkyJoustCyanGlint === true;
     const isCounterRiposte = enemy.bossController?.isCurrentMoveCounterRiposte === true;
+    const isBackstabGlint = enemy.bossController?.isCurrentMoveBackstabGlint === true;
     const telegraphPulse = 0.5 + 0.5 * Math.sin(ctx.elapsed * 24);
-    const glintWindow = isCounterRiposte
-      ? Math.max(MELEE_TELEGRAPH_GLINT_WINDOW, enemy.telegraphDuration ?? 0.36)
-      : MELEE_TELEGRAPH_GLINT_WINDOW;
+    const glintWindow =
+      isCounterRiposte || isBackstabGlint
+        ? Math.max(MELEE_TELEGRAPH_GLINT_WINDOW, enemy.telegraphDuration ?? 0.44)
+        : MELEE_TELEGRAPH_GLINT_WINDOW;
     const glint =
       !blinking &&
+      !inQteClash &&
       !isSkyJoustCyan &&
       !isUtilityPulse &&
       telegraph &&
       isParryableMove &&
       enemy.stateTimer <= glintWindow;
-    const utilityTelegraph = !blinking && !isSkyJoustCyan && isUtilityPulse && (telegraph || attacking);
+    const utilityTelegraph = !blinking && !inQteClash && !isSkyJoustCyan && isUtilityPulse && (telegraph || attacking);
     const unparryableTelegraph =
       !blinking &&
+      !inQteClash &&
       !isSkyJoustCyan &&
       !isUtilityPulse &&
       telegraph &&
@@ -602,14 +608,21 @@ export class EnemyLayer implements IRenderLayer {
           const pulse = 0.55 + 0.45 * Math.sin(ctx.elapsed * 26);
           mat.emissive.setRGB(1.0, 0.90, 0.62);
           mat.emissiveIntensity = Math.min(1.02, ref.baseIntensity + 0.45 + 0.48 * pulse);
+        } else if (inQteClash) {
+          // Slow-motion Iaido Clash QTE blade-lock electric-cyan / white pulse (clamped <= 1.06 luma).
+          const qtePulse = 0.5 + 0.5 * Math.sin(ctx.elapsed * 32);
+          mat.emissive.setRGB(0.55 + 0.40 * qtePulse, 0.94, 1.0);
+          mat.emissiveIntensity = Math.min(1.06, ref.baseIntensity + (ref.isBlade ? 0.72 + 0.32 * qtePulse : 0.38 + 0.36 * qtePulse));
         } else if (blinking) {
-          // Spectral ghostfire cyan-teal (ash caster) or jade-ash vanish shimmer (Blind Gardener clone_ambush).
-          if (cloneVanishing) {
+          // Spectral ghostfire cyan-teal (ash caster), jade-ash (Blind Gardener), or crimson-white slash afterimage (Ronin Shadow-Step).
+          if (shadowStepVanishing) {
+            mat.emissive.setRGB(1.0, 0.36 + 0.58 * blinkNorm, 0.32 + 0.62 * blinkNorm);
+          } else if (cloneVanishing) {
             mat.emissive.setRGB(0.36, 0.90, 0.60);
           } else {
             mat.emissive.setRGB(0.37, 0.95, 0.90);
           }
-          mat.emissiveIntensity = Math.min(1.02, ref.baseIntensity + 0.42 + 0.56 * blinkNorm);
+          mat.emissiveIntensity = Math.min(1.04, ref.baseIntensity + 0.45 + 0.58 * blinkNorm);
         } else if (isSkyJoustCyan) {
           // Unified Electric Cyan (#7ef2ff) anti-air parryable dive glint (clamped <= 1.06 luma).
           const cyanPulse = 0.72 + 0.28 * Math.sin(ctx.elapsed * 28);
@@ -702,7 +715,7 @@ export class EnemyLayer implements IRenderLayer {
       const isMeleeArcMove =
         bc.currentState === 'active' &&
         move !== null &&
-        (move.attackKind === 'arc' || move.attackKind === 'dash_slash') &&
+        (move.attackKind === 'arc' || move.attackKind === 'dash_slash' || move.attackKind === 'aoe_slash') &&
         (move.hitRadius ?? 0) > 0.1;
       if (isMeleeArcMove) {
         const p = bc.activeProgress;
@@ -710,8 +723,11 @@ export class EnemyLayer implements IRenderLayer {
           this.roninSlashArcActiveThisFrame = true;
           const dir = bc.currentSwingDir;
           const isPhase2 = bc.currentPhaseIndex >= 1;
-          const phaseScale = isPhase2 ? 1.45 : 1.0;
-          const baseRadius = Math.max(2.35, (move.hitRadius ?? 2.55) * 1.04) * phaseScale;
+          const isAoeSlash = move.attackKind === 'aoe_slash';
+          const phaseScale = isAoeSlash ? 1.0 : isPhase2 ? 1.45 : 1.0;
+          const baseRadius = isAoeSlash
+            ? (isPhase2 ? (move.aoeRadiusP2 ?? 8.9) : (move.aoeRadius ?? 8.1)) * 0.72
+            : Math.max(2.35, (move.hitRadius ?? 2.55) * 1.04) * phaseScale;
           const sweepU = Math.max(0, Math.min(1, (p - 0.05) / 0.78));
           const alpha =
             p < 0.18

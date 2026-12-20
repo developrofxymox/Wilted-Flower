@@ -4,7 +4,7 @@ import { InputManager } from './InputManager';
 import { formatKeyCode, type KeybindAction } from './Keybinds';
 import { CollisionSystem } from './CollisionSystem';
 import { PlayerStats } from './PlayerStats';
-import { EnemyManager } from './EnemyManager';
+import { EnemyManager, type Enemy } from './EnemyManager';
 import { HazardPool, type HazardPlayerState } from '../combat/HazardPool';
 import { ProgressionSystem } from './ProgressionSystem';
 import { GlyphAtlas } from '../rendering/GlyphAtlas';
@@ -22,6 +22,7 @@ import {
   syncV2SurfacePlayer,
 } from '../rendering/ProceduralNormals';
 import { Player3D } from '../rendering/Player3D';
+import type { CharacterBodyConfig } from '../rendering/Characters';
 import { MAX_GRASS_ACTORS } from '../rendering/GrassLayer';
 import { PLAYER_WEAPONS, Weapon, type PlayerWeaponId } from '../rendering/Weapon';
 import { EnemyLayer } from '../rendering/EnemyLayer';
@@ -75,6 +76,11 @@ const HITSTOP_NORMAL = 0.050;
 const HITSTOP_HEAVY = 0.075;
 const HITSTOP_PARRY = 0.095;
 const HITSTOP_MAX = 0.14;
+const RONIN_QTE_TIME_SCALE = 0.18;
+const RONIN_QTE_P1_DURATION = 1.35;
+const RONIN_QTE_P2_BEAT1_DURATION = 0.70;
+const RONIN_QTE_P2_BEAT2_DURATION = 0.65;
+const RONIN_QTE_FAIL_HP_RATIO = 0.22;
 const SHAKE_DURATION = 0.22;
 const INPUT_BUFFER_DURATION = 0.14;
 const ATTACK_LUNGE_IMPULSE = 8.5;
@@ -267,6 +273,15 @@ export class Engine {
 
   // Combat feedback + respawn state (zero per-frame allocations).
   private hitstopTimer = 0;
+  private qteTimeScale = 1.0;
+  private qteActive = false;
+  private qteBoss: Enemy | null = null;
+  private qteBeatIndex = 0;
+  private qteTotalBeats = 1;
+  private qteTimer = 0;
+  private qteDuration = RONIN_QTE_P1_DURATION;
+  private qteSparkAccum = 0;
+  private readonly qteProjScratch = new THREE.Vector3();
   private shakeTimer = 0;
   private shakeIntensity = 0;
   private knockbackX = 0;
@@ -442,13 +457,15 @@ export class Engine {
     this.scene.background = new THREE.Color('#000000');
 
     const aspect = container.clientWidth / container.clientHeight;
+    // Generous orthographic near/far headroom (-60..160) so towering ancient trees & hillside
+    // canopies near the bottom/top of the tilted 3/4 view never slice against the near plane.
     this.camera = new THREE.OrthographicCamera(
       (-this.viewHeight * aspect) / 2,
       (this.viewHeight * aspect) / 2,
       this.viewHeight / 2,
       -this.viewHeight / 2,
-      0.1,
-      100,
+      -60,
+      160,
     );
     this.camera.position.set(0, CAMERA_HEIGHT, CAMERA_BACK);
     this.camera.lookAt(0, LOOK_HEIGHT, 0);
@@ -619,6 +636,22 @@ export class Engine {
       loadLevelFromJson: (json) => this.loadLevelFromJson(json),
       getCustomLevels: () => this.getCustomLevels(),
       playCustomLevel: (id) => this.loadLevel(id),
+      getBodyConfig: () => this.player3D.getBodyConfig(),
+      setBodyConfig: (patch) => {
+        const next = this.player3D.setBodyConfig(patch);
+        this.syncBodyRenderModes(next);
+        return next;
+      },
+      applyBodyPreset: (presetId) => {
+        const next = this.player3D.applyBodyPreset(presetId);
+        this.syncBodyRenderModes(next);
+        return next;
+      },
+      resetBodyConfig: () => {
+        const next = this.player3D.resetBodyConfig();
+        this.syncBodyRenderModes(next);
+        return next;
+      },
       returnToTitle: () => this.returnToTitle(),
       onClose: () => this.closeInventory(),
     };
@@ -1399,12 +1432,19 @@ export class Engine {
     this.sunOffset.copy(this.keyLightDirScratch).multiplyScalar(34);
   }
 
+  private syncBodyRenderModes(cfg: Readonly<CharacterBodyConfig>): void {
+    this.renderConfig.charGlyphMode = cfg.armorGlyphMode;
+    this.postProcess.setCharGlyphMode(cfg.armorGlyphMode);
+    this.postProcess.setCapeFinishMode(cfg.capeFinish);
+  }
+
   private applyRenderConfig(): void {
     this.updateSunOffsetFromConfig();
     if (!this.inDungeon) {
       this.moonLight.intensity = this.renderConfig.keyLightIntensity;
     }
     this.postProcess.setConfig(this.renderConfig, this.renderer);
+    this.syncBodyRenderModes(this.player3D.getBodyConfig());
     this.levelManager?.setRenderConfig(this.renderConfig);
     this.levelManager?.setKeyLightDir(this.keyLightDirScratch);
     syncV2SurfaceConfig(this.renderConfig);
@@ -1481,7 +1521,7 @@ export class Engine {
 
     this.levelManager?.setFoliageColors(hexToColor(p.foliageBase), hexToColor(p.foliageTip));
     this.levelManager?.setFlowerColors(flowerColor, flowerAccentColor);
-    this.levelManager?.setTreeColors(p.treeFoliageColor, p.treeBarkColor);
+    this.levelManager?.setTreeColors(p.treeBarkColor, p.treeFoliageColor);
     this.levelManager?.setLightingColors(sunColor, ambientColor);
     this.levelManager?.setFogAndWeatherColors(fogColor, weatherTintColor);
     this.levelManager?.setKeyLightDir(this.keyLightDirScratch);
@@ -1576,6 +1616,176 @@ export class Engine {
   /** True while the player's active parry window (or +30ms boss zenith grace) is open. */
   public isParryActive(withZenithGrace = false): boolean {
     return this.parryActiveTimer > 0 || (withZenithGrace && this.parryGraceTimer > 0);
+  }
+
+  public get playerAimX(): number {
+    return this.aimX;
+  }
+
+  public get playerAimY(): number {
+    return this.aimY;
+  }
+
+  /** Begin Boss 3 (The Ronin) slow-motion Iaido Clash QTE (1-beat P1, 2-beat P2, 1.35s real-time). */
+  public startRoninQteClash(boss: Enemy): void {
+    const isPhase2 = (boss.bossController?.currentPhaseIndex ?? 0) >= 1;
+    this.qteActive = true;
+    this.qteBoss = boss;
+    this.qteTimeScale = RONIN_QTE_TIME_SCALE;
+    this.qteBeatIndex = 0;
+    this.qteTotalBeats = isPhase2 ? 2 : 1;
+    this.qteDuration = isPhase2 ? RONIN_QTE_P2_BEAT1_DURATION : RONIN_QTE_P1_DURATION;
+    this.qteTimer = this.qteDuration;
+    this.qteSparkAccum = 0;
+
+    // Cleanly lock momentum & clear stale buffered inputs so the player reacts cleanly to the QTE prompt.
+    this.weapon.cancelSwing();
+    this.knockbackX = 0;
+    this.knockbackY = 0;
+    this.pushbackX = 0;
+    this.pushbackY = 0;
+    this.lungeVx = 0;
+    this.lungeVy = 0;
+    this.hitstopTimer = 0;
+    this.drainGameplayInput();
+
+    this.playParryClang();
+    this.triggerScreenFlash(0.10);
+    this.triggerShake(0.22, 0.18);
+    this.syncRoninQteHud();
+  }
+
+  /** Cleanly restore qteTimeScale = 1.0 and dismiss the QTE overlay on resolve, death, or pause. */
+  private cancelRoninQte(): void {
+    this.qteTimeScale = 1.0;
+    if (this.qteActive) {
+      this.qteActive = false;
+      if (this.qteBoss) {
+        this.enemies.cancelRoninQte(this.qteBoss);
+        this.qteBoss = null;
+      }
+      this.hud.updateQte(false);
+    }
+  }
+
+  /** Project the crossed-blade midpoint to viewport pixels and update the dirty-checked QTE HUD. */
+  private syncRoninQteHud(): void {
+    if (!this.qteActive || !this.qteBoss) {
+      this.hud.updateQte(false);
+      return;
+    }
+    const midX = (this.playerPos.x + this.qteBoss.x) * 0.5;
+    const midY = (this.playerPos.y + this.qteBoss.y) * 0.5;
+    const groundY = this.getPlayerGroundY(midX, midY);
+    this.qteProjScratch.set(midX, groundY + 2.05, -midY).project(this.camera);
+
+    const vw = this.container.clientWidth || window.innerWidth || 1280;
+    const vh = this.container.clientHeight || window.innerHeight || 720;
+    const rawX = (this.qteProjScratch.x * 0.5 + 0.5) * vw;
+    const rawY = (-this.qteProjScratch.y * 0.5 + 0.5) * vh - 14;
+    const sx = THREE.MathUtils.clamp(rawX, 240, Math.max(250, vw - 120));
+    const sy = THREE.MathUtils.clamp(rawY, 96, Math.max(110, vh - 64));
+
+    const binds = this.input.getKeybinds();
+    const isBeat1 = this.qteBeatIndex === 0;
+    const keyLabel = formatKeyCode(isBeat1 ? binds.parry : binds.dash, true);
+    const keyText = `[ ${keyLabel} ]`;
+    const actionLabel = isBeat1 ? 'DEFLECT CLASH' : 'BREAK STANCE';
+    const beatText = this.qteTotalBeats > 1 ? `${this.qteBeatIndex + 1}/${this.qteTotalBeats}` : '';
+    const frac = this.qteDuration > 0 ? this.qteTimer / this.qteDuration : 0;
+
+    this.hud.updateQte(true, keyText, actionLabel, beatText, frac, sx, sy);
+  }
+
+  /** Real-time countdown & input resolution for The Ronin's slow-motion Iaido Clash QTE. */
+  private updateRoninQte(realDt: number): void {
+    if (!this.qteActive) {
+      this.qteTimeScale = 1.0;
+      return;
+    }
+    const boss = this.qteBoss;
+    if (!boss || boss.hp <= 0) {
+      this.cancelRoninQte();
+      return;
+    }
+
+    this.qteTimeScale = RONIN_QTE_TIME_SCALE;
+
+    // Intercept combat inputs cleanly during blade-lock so LMB mashing cannot skip or misfire.
+    const wantParry = this.input.consumeParry();
+    const wantDash = this.input.consumeDash();
+    this.input.takeAttack();
+    this.input.consumeLightAbility();
+    this.input.consumeInteract();
+    this.input.consumeHeal();
+    this.bufferedAction = 'none';
+    this.bufferTimer = 0;
+
+    // Periodic crackling sparks between the crossed blades in slow motion.
+    this.qteSparkAccum += realDt;
+    if (this.qteSparkAccum >= 0.20) {
+      this.qteSparkAccum -= 0.20;
+      this.enemies.spawnRoninQteClashSparks(boss, this.playerPos.x, this.playerPos.y);
+    }
+
+    const hitRequired = this.qteBeatIndex === 0 ? wantParry : wantDash;
+    if (hitRequired) {
+      if (this.qteBeatIndex + 1 < this.qteTotalBeats) {
+        // Phase 2 Beat 1 cleared -> snap sparks + clang into Beat 2!
+        this.qteBeatIndex += 1;
+        this.qteDuration = RONIN_QTE_P2_BEAT2_DURATION;
+        this.qteTimer = this.qteDuration;
+        this.enemies.spawnRoninQteClashSparks(boss, this.playerPos.x, this.playerPos.y);
+        this.playParryClang();
+        this.triggerScreenFlash(0.11);
+        this.triggerShake(0.20, 0.14);
+        this.syncRoninQteHud();
+        return;
+      }
+
+      // QTE Success: electric-cyan burst, instant 1.6s Stagger, +1.0 Ember Lance charge, clean punish opening!
+      this.qteTimeScale = 1.0;
+      this.qteActive = false;
+      this.qteBoss = null;
+      this.hud.updateQte(false);
+
+      this.emberCharges = Math.min(EMBER_LANCE_MAX_CHARGES, this.emberCharges + 1.0);
+      this.stats.restoreStamina(PARRY_STAMINA_REFUND);
+      this.weapon.triggerParrySuccessFlash();
+      this.triggerScreenFlash(0.16);
+      this.triggerHitstop(HITSTOP_PARRY);
+      this.triggerShake(0.28, 0.22);
+      this.playParryClang();
+      this.enemies.resolveRoninQteSuccess(boss, this.playerPos.x, this.playerPos.y);
+      this.hud.showToast('IAIDO CLASH BROKEN — STAGGER!');
+      return;
+    }
+
+    this.qteTimer -= realDt;
+    if (this.qteTimer <= 0) {
+      // QTE Failure / Timeout: Ronin wins the lock, dealing ~22% HP non-instakill + launching player back.
+      this.qteTimeScale = 1.0;
+      this.qteActive = false;
+      this.qteBoss = null;
+      this.hud.updateQte(false);
+
+      const dx = this.playerPos.x - boss.x;
+      const dy = this.playerPos.y - boss.y;
+      const d = Math.hypot(dx, dy);
+      const nx = d > 0.001 ? dx / d : 0;
+      const ny = d > 0.001 ? dy / d : 1;
+      const failDmg = Math.max(1, Math.round(this.stats.maxHealth * RONIN_QTE_FAIL_HP_RATIO));
+      this.stats.takeDamage(failDmg);
+      this.applyPlayerPushback(nx * 46.0, ny * 46.0);
+      this.applyPlayerKnockback(nx * 24.0, ny * 24.0);
+      this.triggerCameraPunch(nx, ny, 0.34);
+      this.triggerShake(0.30, 0.24);
+      this.playParryClang();
+      this.enemies.resolveRoninQteFailure(boss, this.playerPos.x, this.playerPos.y);
+      return;
+    }
+
+    this.syncRoninQteHud();
   }
 
   /** Parry payoff: refund stamina, restore +1.0 Ember charge, cut cooldown, 95ms hitstop + flash + glint. */
@@ -1929,6 +2139,7 @@ export class Engine {
 
   /** Reset transient combat state when (re)loading a level. */
   public resetCombatState(): void {
+    this.cancelRoninQte();
     this.hitstopTimer = 0;
     this.shakeTimer = 0;
     this.shakeIntensity = 0;
@@ -2089,7 +2300,7 @@ export class Engine {
       // Guarantee camera world matrices are up-to-date after follow/damping/zoom
       // before surface uniforms, reflections, grid-lock offsets, or scene RTs run.
       this.camera.updateMatrixWorld(true);
-      syncV2SurfacePlayer(this.playerPos, this.camera, this.getPlayerGroundY());
+      syncV2SurfacePlayer(this.playerPos, this.camera, this.getPlayerGroundY(), elapsed);
 
       this.player3D.renderPortrait(
         this.renderer,
@@ -2318,12 +2529,14 @@ export class Engine {
 
     if (this.isTransitioning) {
       // Locked during smooth fade-to-black portal / menu level transitions.
+      this.cancelRoninQte();
       this.drainGameplayInput();
       this.input.consumeHeal();
       this.input.consumeInventory();
       this.updateLevelTransition(dt);
     } else if (this.deathScreenActive || this.victoryScreenActive) {
       // Fully frozen: pause movement, AI, regen and menus while the overlay shows.
+      this.cancelRoninQte();
       // When inspecting an Ending Preview from the drawer, Esc cleanly closes the preview.
       if (this.victoryPreviewActive && this.input.consumeCancel()) {
         this.closeEndingPreview();
@@ -2333,18 +2546,21 @@ export class Engine {
       this.input.consumeInventory();
     } else if (this.checkpointRespawnPhase !== 'none') {
       // Smooth 0.35s fade-to-black instant boss-door respawn at the kindled Ember Brazier.
+      this.cancelRoninQte();
       this.drainGameplayInput();
       this.input.consumeHeal();
       this.input.consumeInventory();
       this.updateCheckpointRespawn(dt);
     } else if (this.dungeonFadePhase !== 'none') {
       // Smooth 0.30s fade-to-black archway teleport into/out of the off-map Mini-Dungeon.
+      this.cancelRoninQte();
       this.drainGameplayInput();
       this.input.consumeHeal();
       this.input.consumeInventory();
       this.updateDungeonFade(dt);
     } else if (this.startScreenActive) {
       // Title screen: the world keeps breathing, but gameplay stays frozen.
+      this.cancelRoninQte();
       if (this.inventoryOpen) {
         this.updateInventory();
       } else {
@@ -2354,15 +2570,20 @@ export class Engine {
       }
     } else if (this.input.consumeInventory()) {
       // I / Tab toggles the inventory & quest screen.
+      this.cancelRoninQte();
       this.toggleInventory();
     } else if (this.dialogueOpen) {
+      this.cancelRoninQte();
       this.updateDialogue();
     } else if (this.inventoryOpen) {
+      this.cancelRoninQte();
       this.updateInventory();
     } else if (this.input.consumeCancel()) {
       // Esc opens the gear/quest/settings screen when no dialogue is active.
+      this.cancelRoninQte();
       this.toggleInventory();
     } else if (this.editorMode) {
+      this.cancelRoninQte();
       this.input.takeAttack();
       this.input.consumeHeal();
       this.panEditorCamera(dt, state);
@@ -2375,10 +2596,19 @@ export class Engine {
       this.updateFollowCamera(dt, state.moveX, false);
     } else {
       try {
-        this.updateGameplay(dt, state);
+        if (this.qteActive) {
+          this.updateRoninQte(dt);
+        }
+        const simDt = dt * this.qteTimeScale;
+        this.updateGameplay(simDt, state);
+        if (this.qteActive) {
+          // Keep QTE prompt tightly glued above the crossed blades after camera settle.
+          this.syncRoninQteHud();
+        }
       } catch (err) {
         // Failsafe: never allow an unexpected gameplay exception to abort layers.update() or render().
         console.error('[Engine] Recovered from gameplay tick error:', err);
+        this.cancelRoninQte();
         this.hitstopTimer = 0;
         this.knockbackX = 0;
         this.knockbackY = 0;
@@ -2390,7 +2620,7 @@ export class Engine {
     }
 
     const ctx = this.frameCtx;
-    ctx.dt = dt;
+    ctx.dt = dt * this.qteTimeScale;
     ctx.elapsed = elapsed;
     ctx.playerPos.x = this.playerPos.x;
     ctx.playerPos.y = this.playerPos.y;
@@ -2814,7 +3044,7 @@ export class Engine {
     const emberCastProgress =
       this.emberCastTimer > 0 ? 1 - this.emberCastTimer / EMBER_LANCE_CAST_DURATION : 0;
     this.weapon.update(dt, aimX, aimY, this.playerPos.x, this.playerPos.y);
-    this.player3D.setParrying(this.parryActiveTimer > 0);
+    this.player3D.setParrying(this.parryActiveTimer > 0 || this.qteActive);
     this.player3D.update(
       dt,
       state.moveX,
@@ -2835,6 +3065,8 @@ export class Engine {
       this.stats.dodgeIFrameRatio,
       this.weapon.swingDir,
       emberCastProgress,
+      this.weapon.comboIndex,
+      this.weapon.isChainedSwing,
     );
 
     this.levelManager?.getPuzzleSystem()?.setPlayerState(
@@ -4206,6 +4438,7 @@ export class Engine {
 
   /** Handle player death: record per-boss death count and either instant-respawn at checkpoint or open Death Screen. */
   private handlePlayerDeath(): void {
+    this.cancelRoninQte();
     if (this.enemies.isBossAggroed() || this.deathContext !== null) {
       const lvlId = this.activeTheme.id;
       this.bossDeaths[lvlId] = (this.bossDeaths[lvlId] ?? 0) + 1;
